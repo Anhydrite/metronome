@@ -22,13 +22,14 @@
 -- `running` task into the `stalled` status (a legal transition) and flags the
 -- others suspect, because their status has no `stalled` edge.
 --
--- A failure is not a scheduling dead end. A `failed` task that carries a
--- transient diagnosis, is under its attempt bound and whose backoff has elapsed
--- is a retry candidate exactly like a `ready` task: `retry_ready()` selects it,
--- `tick()` starts it again through the legal `failed -> running` edge, and a
--- dependent waits for it ("retrying") instead of being declared blocked. The
--- module stays pure Lua: the clock comes from `opts.now` and the recovery
--- policy from `opts.recover` (falling back to the `recover` module).
+-- A failure is not a scheduling dead end. A `failed` task the recovery policy
+-- retries (every cause but the terminal ones), is under its attempt bound and
+-- whose backoff has elapsed is a retry candidate exactly like a `ready` task:
+-- `retry_ready()` selects it, `tick()` starts it again through the legal
+-- `failed -> running` edge and appends the `automatic retry:` note that proves
+-- it, and a dependent waits for it ("retrying") instead of being declared
+-- blocked. The module stays pure Lua: the clock comes from `opts.now` and the
+-- recovery policy from `opts.recover` (falling back to the `recover` module).
 
 local M = {}
 
@@ -162,10 +163,28 @@ local function failure_due(failure, now)
   return now >= next_at
 end
 
--- Is the task allowed to retry at all (ignoring the backoff clock)? A transient
--- cause under the attempt bound. Uses recover.decide when the module is
--- available so the policy has a single authority, and falls back to the
--- persisted failure fields otherwise.
+-- Is the task allowed to retry at all (ignoring the backoff clock)? The
+-- unified policy decides: every cause but the terminal ones (`auth`,
+-- `nothing_to_commit`) is retried while the attempt budget is not spent,
+-- including the repairable ones (a red check, a conflict, an unknown, a review
+-- escalation) whose retry re-runs the step that repairs them. Uses
+-- `recover.policy` when the module is available so the policy has a single
+-- authority, and falls back to the persisted failure fields otherwise.
+--
+-- A non-positive bound disables automatic retries outright: the caller that
+-- runs the drain beside the runtime's `schedule_retry` passes `max_attempts = 0`
+-- precisely so `retry_ready` selects nothing. The unified policy clamps its own
+-- bound up to 1, so the zero must be honoured here, before the policy is asked,
+-- or the documented "a zero bound makes retry_ready select nothing" would be
+-- false and the drain would dispatch a task the runtime owns.
+--
+-- A `slot_wait` task is only an automatic-retry candidate when it carries a
+-- genuine retry record (a counted attempt and a planned deadline). A human
+-- relaunch parks the task with `slot_wait` too, but zeroes the attempt budget
+-- and drops the deadline; treating that as an automatic retry would journal a
+-- fake `automatic retry: attempt=0/0` line and re-reset a review budget that is
+-- already fresh. Such a task still dispatches — through the plain `slot_wait`
+-- candidate path, not through `retry_ready`.
 local function retryable(task, opts)
   if type(task) ~= "table" or task.status ~= "failed" then
     return false
@@ -175,8 +194,26 @@ local function retryable(task, opts)
     return false
   end
   local limit = max_attempts(opts)
+  if limit <= 0 then
+    return false
+  end
+  if task.slot_wait then
+    local attempts = tonumber(failure.attempts) or 0
+    if attempts < 1 or tonumber(failure.next_retry_at) == nil then
+      -- A human relaunch, not a scheduled retry.
+      return false
+    end
+  end
   local rec = recover_module(opts)
+  if rec and type(rec.policy) == "function" then
+    local decision = rec.policy(failure, { max_attempts = limit })
+    if type(decision) ~= "table" or decision.action ~= "auto_retry" then
+      return false
+    end
+    return true
+  end
   if rec and type(rec.decide) == "function" then
+    -- No variant flag: `decide` *is* the unified policy (single authority).
     local decision = rec.decide(failure, { max_attempts = limit })
     if type(decision) ~= "table" or decision.action ~= "auto_retry" then
       return false
@@ -184,10 +221,35 @@ local function retryable(task, opts)
     return true
   end
   if failure.transient ~= true then
-    return false
+    -- Without the policy module the scheduler still retries the repairable
+    -- causes: their record is non-transient by classification, and their retry
+    -- re-runs the step that repairs them. Kept in step with `recover.REPAIRABLE`.
+    local cause = tostring(failure.cause or "unknown")
+    if cause ~= "conflict" and cause ~= "checks_failed" and cause ~= "unknown"
+      and cause ~= "review_escalated" then
+      return false
+    end
   end
   local attempts = tonumber(failure.attempts) or 0
   return attempts < limit
+end
+
+-- Was this task parked by an automatic retry rather than by a human relaunch?
+-- `schedule_retry` persists a counted attempt and a planned deadline beside the
+-- wait; a human relaunch zeroes the attempts and drops the deadline (see
+-- `retryable`). Keyed on that record alone, so it answers for a parked retry
+-- even when the attempt bound is spent or the caller passes `max_attempts = 0`
+-- — exactly the drain that starts a retry the runtime had to park.
+local function parked_retry(task)
+  if type(task) ~= "table" or not task.slot_wait then
+    return false
+  end
+  local failure = task.failure
+  if type(failure) ~= "table" then
+    return false
+  end
+  local attempts = tonumber(failure.attempts) or 0
+  return attempts >= 1 and tonumber(failure.next_retry_at) ~= nil
 end
 
 -- A failed task whose review loop escalated: a human relaunch grants it a
@@ -671,9 +733,70 @@ end
 
 -- One scheduling tick -------------------------------------------------------
 
--- Load the state, mark stalls, then start what may start. With `apply = false`
--- it only reports the decision, which is what the tests and a dry run use.
-function M.tick(opts)
+-- Journal one task-scoped note, never raising: an incident (a crashed tick, a
+-- stranded dispatch) and an automatic retry must leave a trace an external
+-- verifier can find, and a journal that cannot take the note must not turn the
+-- incident into a second one.
+--
+-- The note is scoped to the task it describes. A `note` is a task-scoped event
+-- in the journal (`schemas/event.schema.json`), so it must carry a `task_id`:
+-- an unscoped note would be rejected by the schema and dropped by
+-- `state.replay`, which is exactly the silent gap the trace exists to close.
+-- When no task is known yet (the crash happened while loading the projection)
+-- there is nothing to scope the note to: the incident is reported by the
+-- returned result and the runtime log instead of writing a schema-invalid line.
+local function journal_note(state, root, text, task_id)
+  if type(state) ~= "table" or type(state.append) ~= "function" then
+    return false
+  end
+  if not is_non_empty(task_id) then
+    return false
+  end
+  -- `state.append` signals a refused append by returning `nil, err` without
+  -- raising: the pcall status alone would report a refused note as journaled.
+  -- The returned state is the proof the note was written.
+  local ok, appended = pcall(state.append, root, {
+    kind = "note",
+    task_id = task_id,
+    text = text,
+  })
+  return (ok and appended ~= nil and appended ~= false) and true or false
+end
+
+-- The one machine-readable line an automatic retry appends to the journal
+-- (`automatic retry: cause=<cause> attempt=<n>/<max> delay=<d>s phase=<p>`).
+-- Its shape is the one the runtime's scheduled retry writes, so an external
+-- verifier reads the same fields whether the retry went through the drain
+-- (`pipeline.tick`) or through the runtime job. The delay is the backoff the
+-- policy planned for that attempt (`next_retry_at - at`), falling back to the
+-- policy's own backoff when the record predates the deadline.
+local function retry_note_text(task, phase, opts)
+  local failure = type(task) == "table" and type(task.failure) == "table" and task.failure or {}
+  local cause = tostring(is_non_empty(failure.cause) and failure.cause or "unknown")
+  local attempt = tonumber(failure.attempts) or 1
+  local at = tonumber(failure.at)
+  local next_at = tonumber(failure.next_retry_at)
+  local delay
+  if at ~= nil and next_at ~= nil then
+    delay = math.floor(next_at - at)
+  end
+  if delay == nil or delay < 0 then
+    local rec = recover_module(opts)
+    delay = 0
+    if rec and type(rec.backoff_secs) == "function" then
+      local ok, planned = pcall(rec.backoff_secs, attempt, opts)
+      if ok then
+        delay = math.max(0, math.floor(tonumber(planned) or 0))
+      end
+    end
+  end
+  return string.format("automatic retry: cause=%s attempt=%d/%d delay=%ds phase=%s",
+    cause, attempt, max_attempts(opts), delay, tostring(phase))
+end
+
+-- The body of one tick. Split from `M.tick` so the scheduler entry point can
+-- wrap it: a step that raises must never escape into the loop.
+local function tick_once(opts)
   opts = type(opts) == "table" and opts or {}
   local state = opts.state
   local root = opts.root
@@ -730,7 +853,16 @@ function M.tick(opts)
   -- The field is what marks it parked, so it must be picked here — and nowhere
   -- else — once a slot is free.
   local retries = M.retry_ready(loaded.tasks, schedule_opts)
+  -- A retry is a retry whatever its parking flag: a due automatic retry that
+  -- the runtime had to park for want of a slot keeps `slot_wait = true`, and
+  -- the drain starting it must still grant its remedy (the review budget
+  -- reset) and resume in the phase the failure named. Its retry trace was
+  -- already journaled by `schedule_retry` when it was scheduled. The flag only
+  -- decides *where* the candidate enters the list below.
   local retry_ids = {}
+  for _, task in ipairs(retries) do
+    retry_ids[task.id] = true
+  end
   local candidates = {}
   for _, task in ipairs(M.collect(loaded.tasks)) do
     if task.slot_wait and not NO_DISPATCH[task.status] then
@@ -740,8 +872,9 @@ function M.tick(opts)
     end
   end
   for _, task in ipairs(retries) do
+    -- A parked retry is already a candidate through the branch above; adding
+    -- it twice would let one task take two slots in the same tick.
     if not task.slot_wait then
-      retry_ids[task.id] = true
       candidates[#candidates + 1] = task
     end
   end
@@ -750,8 +883,34 @@ function M.tick(opts)
 
   if opts.apply ~= false then
     for _, task in ipairs(started) do
+      -- Remember the task in flight so a raise below can be journaled on its
+      -- scope (a `note` needs a `task_id`); `M.tick` reads this on a crash.
+      if type(opts._trace) == "table" then
+        opts._trace.task_id = task.id
+      end
+      -- A review escalation retried by the tick is granted the same fresh
+      -- review round budget the runtime's scheduled retry grants: without the
+      -- reset the new attempt would escalate again on its very first round.
+      -- A refused grant is not fatal — the bounded retry still escalates, so
+      -- the task can never loop — and the transition below carries on.
+      --
+      -- The condition cannot key on `retry_ids` alone: a retry the runtime had
+      -- to park for want of a slot is started by the drain, which runs with
+      -- `max_attempts = 0`, so `retry_ready` names nothing and `retry_ids` is
+      -- empty. The parking record is the authority there — `schedule_retry`
+      -- parks *before* granting the remedy, so the reset must still land when
+      -- the drain resumes the parked task, or the resumed attempt spends an
+      -- already-spent budget and re-escalates without performing a review.
+      local retried = retry_ids[task.id] or parked_retry(task)
+      if retried and type(task.failure) == "table"
+        and task.failure.cause == "review_escalated" then
+        local reset = review_reset(task, opts)
+        if reset then
+          apply_review_reset(state, root, { id = task.id, review_reset = reset })
+        end
+      end
       local phase = "implement"
-      if retry_ids[task.id] and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
+      if retried and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
         phase = task.failure.phase
       elseif task.slot_wait and is_non_empty(task.phase) then
         phase = task.phase
@@ -781,8 +940,43 @@ function M.tick(opts)
         -- A task that cannot move is reported, never fatal: the tick succeeded
         -- and the next one can try again.
         skipped[#skipped + 1] = { id = task.id, reason = merr }
-      elseif type(opts.dispatch) == "function" then
-        pcall(opts.dispatch, moved, phase)
+      else
+        -- The retry really started: leave the machine-readable trace an
+        -- external verifier reads to prove a failed task was retried instead
+        -- of inferring it from a silent gap. Journaled after the move, so a
+        -- note never announces a retry the state refused. A parked retry was
+        -- also announced when it was scheduled; this second note marks the
+        -- moment it actually entered the pipeline, with the same fields.
+        --
+        -- Scope: the runtime's own drain is *not* this note's driver. It calls
+        -- `M.tick` with `max_attempts = 0` because `schedule_retry` owns the
+        -- automatic retries there, so `retry_ready` selects nothing and the
+        -- production trace for a runtime retry is the `automatic retry:` note
+        -- `schedule_retry` writes (same fields). This branch is the trace for a
+        -- caller that runs the drain as the sole dispatch authority (a host
+        -- without the runtime's scheduler job, the recover-policy tests), where
+        -- `retry_ready` is what re-dispatches the failed task. Both paths share
+        -- `slot_wait` admission and `retry_note_text`, so the contract (task id,
+        -- typed cause, attempt, delay) is identical whichever wrote it.
+        if retry_ids[task.id] then
+          local text = retry_note_text(task, phase, schedule_opts)
+          journal_note(state, root, text, task.id)
+        end
+        if type(opts.dispatch) == "function" then
+          local called, derr = pcall(opts.dispatch, moved, phase)
+          if not called then
+            -- A raising dispatch leaves a task `running` with no worker: that
+            -- is the orphaned in-flight incident this scheduler must make
+            -- visible. The tick still succeeds (the next one, or the stall
+            -- detector, picks the task up) and the incident is journaled on
+            -- the task's scope.
+            local text = string.format(
+              "dispatch of task %s failed after the move to %s: %s",
+              tostring(task.id), tostring(phase), tostring(derr))
+            journal_note(state, root, text, task.id)
+            skipped[#skipped + 1] = { id = task.id, reason = text, dispatch_failed = true }
+          end
+        end
       end
     end
   end
@@ -794,6 +988,53 @@ function M.tick(opts)
     stalled = stalled,
     retrying = retries,
     running = running,
+  }
+end
+
+-- The scheduler's tick. Load the state, mark stalls, then start what may start.
+-- With `apply = false` it only reports the decision, which is what the tests and
+-- a dry run use.
+--
+-- A tick is the loop's heartbeat: nothing a step raises may escape it. A raise
+-- is caught, journaled as a note on the task in flight (so an external verifier
+-- sees the scheduler hit an incident instead of guessing from a silent stop)
+-- and returned as a failed result — the loop reads `ok = false`, logs it and
+-- runs the next tick. The tasks are untouched: an exception is a defect of the
+-- step, never a verdict on the work in flight, so no task is failed for it.
+function M.tick(opts)
+  opts = type(opts) == "table" and opts or {}
+  -- A private trace the body fills as it walks the tasks: it is how a raise
+  -- knows which task to scope the incident note to. The caller's table is
+  -- copied, never mutated.
+  local trace = {}
+  local call = {}
+  for key, value in pairs(opts) do
+    call[key] = value
+  end
+  call._trace = trace
+  local ok, result = pcall(tick_once, call)
+  if ok and type(result) == "table" then
+    return result
+  end
+  local message
+  if ok then
+    message = "the tick returned no result"
+  else
+    message = tostring(result)
+  end
+  local text = "scheduler tick crashed: " .. message
+  local journaled = journal_note(opts.state, opts.root, text, trace.task_id)
+  return {
+    ok = false,
+    error = text,
+    caught = true,
+    journaled = journaled,
+    task_id = trace.task_id,
+    started = {},
+    skipped = {},
+    stalled = {},
+    retrying = {},
+    running = {},
   }
 end
 
