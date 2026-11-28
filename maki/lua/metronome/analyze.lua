@@ -304,6 +304,7 @@ function M.analyze(tasks, opts)
   local ids = {}
   local titles = {}
   local filesets = {}
+  local maychangesets = {}
   local unchangedsets = {}
   local checksets = {}
   local keys = {}
@@ -318,6 +319,10 @@ function M.analyze(tasks, opts)
     id_set[id] = true
     titles[i] = M.normalize_title(task.title)
     filesets[i] = dedupe_sorted(string_list(task.files))
+    -- `may_change` is read for the exclusivity contract only. It never joins
+    -- `filesets`, so it creates no dependency edge, no overlap and no size
+    -- pressure: a repercussion is a permission, not a task of its own.
+    maychangesets[i] = dedupe_sorted(string_list(task.may_change))
     unchangedsets[i] = dedupe_sorted(string_list(task.unchanged_files))
     checksets[i] = string_list(task.checks)
     keys[i] = table.concat(filesets[i], ",")
@@ -554,21 +559,34 @@ function M.analyze(tasks, opts)
   end
 
   -- file_in_both_lists: the sheet contradicts itself. `files` is what the
-  -- branch must change; `unchanged_files` is what it must leave alone. A path
-  -- in both lists can never satisfy the contract: converge either reports a
-  -- missing change or an unexpected one. Report every duplicated path
-  -- separately so the operator sees each contradiction by name.
-  for i = 1, #ids do
-    for _, file in ipairs(intersection(filesets[i], unchangedsets[i])) do
-      findings[#findings + 1] = {
-        severity = "blocking",
-        rule = "file_in_both_lists",
-        message = string.format(
-          "task %s declares %s in both files and unchanged_files; a file can only be declared in one of the two lists",
-          ids[i], file
-        ),
-        tasks = { ids[i] },
-      }
+  -- branch must change; `may_change` is what it may touch as a repercussion;
+  -- `unchanged_files` is what it must leave alone. A path may be declared in
+  -- exactly one of the three: in two, converge either reports a missing change
+  -- or an unexpected one, and nothing the branch does can satisfy both lists.
+  -- Report every duplicated path separately, naming the two lists that claim
+  -- it, so the operator sees each contradiction by name.
+  --
+  -- The files/unchanged_files pair keeps its historical rule and wording; the
+  -- may_change pairs reuse the same rule with the two list names swapped.
+  local list_pairs = {
+    { "files", filesets, "may_change", maychangesets },
+    { "files", filesets, "unchanged_files", unchangedsets },
+    { "may_change", maychangesets, "unchanged_files", unchangedsets },
+  }
+  for _, pair in ipairs(list_pairs) do
+    local first_name, first_sets, second_name, second_sets = pair[1], pair[2], pair[3], pair[4]
+    for i = 1, #ids do
+      for _, file in ipairs(intersection(first_sets[i], second_sets[i])) do
+        findings[#findings + 1] = {
+          severity = "blocking",
+          rule = "file_in_both_lists",
+          message = string.format(
+            "task %s declares %s in both %s and %s; a file can only be declared in one of the two lists",
+            ids[i], file, first_name, second_name
+          ),
+          tasks = { ids[i] },
+        }
+      end
     end
   end
 
@@ -762,6 +780,8 @@ function M.semantic_prompt(intention, tasks, opts)
     line("- id: " .. id)
     line("- title: " .. tostring(task.title or ""))
     line("- files: " .. concat_list(task.files))
+    line("- may_change: " .. concat_list(task.may_change))
+    line("- unchanged_files: " .. concat_list(task.unchanged_files))
     line("- checks: " .. concat_list(task.checks))
     line("- depends_on: " .. concat_list(task.depends_on))
 
@@ -1144,6 +1164,10 @@ local function input_fingerprint(tasks, tasks_dir, extra)
       tostring(task.title or ""),
       tostring(task.base_ref or ""),
       table.concat(dedupe_sorted(string_list(task.files)), ","),
+      -- `may_change` and `unchanged_files` decide whether `file_in_both_lists`
+      -- fires: a sheet that gains or alters an entry must miss the cache rather
+      -- than replay a now-stale finding list.
+      table.concat(dedupe_sorted(string_list(task.may_change)), ","),
       -- `unchanged_files` decides whether `file_in_both_lists` fires: a sheet
       -- that gains or alters an entry without touching files/acceptance/sheet
       -- text must miss the cache, not replay a now-stale clean finding list.
@@ -1254,9 +1278,17 @@ local function relocate_contradictions(state, root, task)
     return nil
   end
 
+  -- A path the sheet also declares in `may_change` is ambiguous on purpose:
+  -- moving it to `unchanged_files` would silently withdraw a declared
+  -- permission. Leave it in place; `file_in_both_lists` reports it by name.
+  local may_change = {}
+  for _, path in ipairs(string_list(task.may_change)) do
+    may_change[path] = true
+  end
+
   local move = {}
   for _, path in ipairs(overlap) do
-    if acceptance_marks_unchanged(task.acceptance, path) then
+    if not may_change[path] and acceptance_marks_unchanged(task.acceptance, path) then
       move[#move + 1] = path
     end
   end

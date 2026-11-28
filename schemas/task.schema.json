@@ -250,7 +250,15 @@
     },
     "unchanged_files": {
       "type": "array",
-      "description": "Files the task touches conceptually but must NOT modify: the counterpart of `files`, which stays the list of files the branch must change. A file belongs to at most one of the two lists.",
+      "description": "Files the task touches conceptually but must NOT modify: the counterpart of `files`, which stays the list of files the branch must change. A file belongs to at most one of the three lists.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "may_change": {
+      "type": "array",
+      "description": "Files the task MAY touch as a predictable repercussion: the module's existing test suite, a direct consumer named in the checks or acceptance. A may_change path that changes is treated as declared, exactly like a `files` path; its absence from the diff is not a `missing_file`. A path outside files ∪ may_change stays blocking when it changes: this list never widens the scope by itself. A path belongs to at most one of files, may_change and unchanged_files.",
       "items": {
         "type": "string",
         "minLength": 1

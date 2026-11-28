@@ -100,6 +100,21 @@ cat >"$TMP/unchanged-nonstring.json" <<'JSON'
 JSON
 reject unchanged-files-nonstring "$TMP/unchanged-nonstring.json" "unchanged_files"
 
+# may_change is the third list: the files the branch MAY touch as a
+# repercussion (the module's existing test suite, a direct consumer). A task
+# carrying it is a valid task.
+cat >"$TMP/may-change.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["src/export.ts"],"may_change":["tests/export_test.ts"],"checks":["c"]}
+JSON
+accept may-change "$TMP/may-change.json"
+
+# Every may_change entry is a non-empty string: a number is drift on the schema
+# and the error must name the field.
+cat >"$TMP/may-change-nonstring.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"may_change":["ok",42]}
+JSON
+reject may-change-nonstring "$TMP/may-change-nonstring.json" "may_change"
+
 # An id that does not match the pattern is refused.
 cat >"$TMP/bad-id.json" <<'JSON'
 {"id":"bad","title":"x","status":"draft"}

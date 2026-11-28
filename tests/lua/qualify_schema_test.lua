@@ -73,6 +73,102 @@ return function()
   eq(uok, true, "the real validator accepts a projection with unchanged_files: " .. tostring(uerr))
   eq(uerr, nil, "unchanged_files is schema-legal")
 
+  -- may_change is the third list, symmetric of unchanged_files: a path the
+  -- branch MAY touch as a repercussion. It is emitted like unchanged_files
+  -- (present when non-empty, absent otherwise) and legal for the real schema.
+  local may_proj = q.task_projection({
+    title = "t",
+    files = { "src/app.js" },
+    may_change = { "tests/lua/app_test.lua" },
+    checks = { "c" },
+  })
+  eq(may_proj.may_change and may_proj.may_change[1], "tests/lua/app_test.lua",
+    "the projection keeps a non-empty may_change")
+
+  -- An explicitly empty may_change must be omitted too: emitting `may_change =
+  -- {}` would encode as `{}` where the schema expects an array.
+  local empty_may_proj = q.task_projection({
+    title = "t",
+    files = { "src/app.js" },
+    may_change = {},
+    checks = { "c" },
+  })
+  eq(empty_may_proj.may_change, nil, "an explicitly empty may_change is omitted from the projection")
+
+  local mok, merr = q.validate_projection(may_proj, { tmp_dir = validate_tmp })
+  eq(mok, true, "the real validator accepts a projection with may_change: " .. tostring(merr))
+  eq(merr, nil, "may_change is schema-legal")
+
+  -- normalize keeps the same shape contract: may_change is trimmed, stored
+  -- only when non-empty, and a non-array declaration is a repairable error
+  -- rather than a silently dropped list. A JSON object decodes as a
+  -- string-keyed table, which an ipairs-only check would read as empty.
+  local function normalize_may(value)
+    local task = { title = "t", intent = "i", files = { "src/app.js" }, checks = { "c" } }
+    if value ~= nil then
+      task.may_change = value
+    end
+    return q.normalize({ tasks = { task } }, {})
+  end
+  local trimmed, terr = normalize_may({ " tests/lua/app_test.lua " })
+  eq(type(trimmed), "table", "normalize accepts a may_change array: " .. tostring(terr))
+  eq(trimmed.tasks[1].may_change and trimmed.tasks[1].may_change[1], "tests/lua/app_test.lua",
+    "normalize trims may_change entries")
+  local absent = normalize_may(nil)
+  eq(absent.tasks[1].may_change, nil, "a task without may_change gets no key")
+  local blank = normalize_may({})
+  eq(blank.tasks[1].may_change, nil, "an empty may_change is never stored")
+  local as_obj, objerr = normalize_may({ a = "b" })
+  eq(as_obj, nil, "normalize rejects a may_change that is not an array")
+  has(objerr or "", "may_change", "the non-array rejection names may_change")
+  local with_num, numerr = normalize_may({ 42 })
+  eq(with_num, nil, "normalize rejects a non-string may_change entry")
+  has(numerr or "", "may_change", "the non-string rejection names may_change")
+
+  -- Epic aggregation keeps the three lists disjoint with required changes
+  -- winning: a path one subtask requires in `files` must not be demoted to the
+  -- epic's may_change just because another subtask lists it as optional.
+  local state_mod = load_module("state")
+  local epic_root = maki.fs.joinpath(base, "epic-state")
+  maki.fs.mkdir(epic_root, { parents = true })
+  local epic_result = {
+    ok = true,
+    tasks = {
+      {
+        title = "Required",
+        intent = "r",
+        files = { "src/shared.lua" },
+        may_change = { "tests/lua/shared_test.lua" },
+        checks = { "c" },
+      },
+      {
+        title = "Repercussion",
+        intent = "p",
+        files = { "src/other.lua" },
+        may_change = { "src/shared.lua", "tests/lua/shared_test.lua" },
+        checks = { "c" },
+      },
+    },
+    questions = {},
+    truncated_questions = 0,
+  }
+  local epic_applied, epic_err = q.apply(state_mod, epic_root, epic_result, {
+    epic = { branch = "metronome/epic/demo-0001", base = "main" },
+  })
+  eq(epic_err, nil, "apply with epic options has no error")
+  local epic = epic_applied and epic_applied.epic
+  local epic_files, epic_may = {}, {}
+  for _, path in ipairs(epic and epic.files or {}) do
+    epic_files[path] = true
+  end
+  for _, path in ipairs(epic and epic.may_change or {}) do
+    epic_may[path] = true
+  end
+  eq(epic_files["src/shared.lua"], true, "a required change stays in the epic files")
+  eq(epic_files["src/other.lua"], true, "every subtask file is in the epic files")
+  eq(epic_may["src/shared.lua"], nil, "a required change is never demoted to may_change")
+  eq(epic_may["tests/lua/shared_test.lua"], true, "the epic unions the subtasks' may_change")
+
   local bad_unchanged = {
     id = "T-20261114-abcd",
     title = "t",

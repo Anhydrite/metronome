@@ -443,6 +443,150 @@ return function()
   eq(neither_list.verdict, "blocked",
     "the neither-list verdict is blocked solely because there is no file to change")
 
+  -- analyze: may_change -----------------------------------------------------
+
+  -- Kept in its own scope: this test function is already at Lua 5.1's 200-local
+  -- ceiling, and block-scoped locals reuse the same registers.
+  do
+
+  -- `may_change` is the third list: paths the branch may touch as a
+  -- repercussion. A populated `may_change` alone declares no work to do, so it
+  -- must not silence `empty_files`; and it is not `files`, so it never feeds
+  -- the overlap, duplicate or existence rules.
+  local may_alone = analyze.analyze({
+    { id = "T-20261114-m001", title = "Deploy with a test suite",
+      files = { "src/deploy.lua" },
+      may_change = { "tests/deploy_test.lua" },
+      checks = { "make test" } },
+  })
+  eq(may_alone.ok, true, "a may_change path alongside files analyzes cleanly")
+  eq(#may_alone.findings, 0, "a may_change path produces no finding on its own")
+  eq(count_rule(may_alone, "empty_files"), 0,
+    "a populated files list is not empty because may_change exists")
+
+  local may_only = analyze.analyze({
+    { id = "T-20261114-m002", title = "Only repercussions",
+      files = {},
+      may_change = { "tests/deploy_test.lua" },
+      checks = { "make test" } },
+  })
+  local may_empty = find_rule(may_only, "empty_files")
+  eq(may_empty ~= nil, true, "a may_change-only sheet still trips empty_files")
+  eq(may_empty and may_empty.tasks[1], "T-20261114-m002",
+    "empty_files names the may_change-only task")
+  eq(may_only.verdict, "blocked", "a may_change-only sheet stays blocked")
+
+  -- Exclusivity: a path may live in one list only. Each dup reports the path
+  -- and the two lists that both claim it.
+  local may_files = analyze.analyze({
+    { id = "T-20261114-m003", title = "Repercussion claimed as work",
+      files = { "src/a.lua", "src/b.lua" },
+      may_change = { "src/b.lua" },
+      checks = { "make test" } },
+  })
+  local may_files_finding = find_rule(may_files, "file_in_both_lists")
+  eq(may_files_finding ~= nil, true, "files and may_change cannot share a path")
+  eq(may_files_finding and may_files_finding.severity, "blocking",
+    "the files/may_change contradiction is blocking")
+  eq(may_files_finding and may_files_finding.tasks[1], "T-20261114-m003",
+    "the files/may_change contradiction names the task")
+  has(may_files_finding and may_files_finding.message or "", "src/b.lua",
+    "the files/may_change contradiction names the path")
+  has(may_files_finding and may_files_finding.message or "", "files",
+    "the files/may_change contradiction names the files list")
+  has(may_files_finding and may_files_finding.message or "", "may_change",
+    "the files/may_change contradiction names the may_change list")
+  eq(may_files.ok, false, "the files/may_change contradiction blocks")
+
+  local may_unchanged = analyze.analyze({
+    { id = "T-20261114-m004", title = "Repercussion claimed as untouched",
+      files = { "src/a.lua" },
+      may_change = { "tests/a_test.lua" },
+      unchanged_files = { "tests/a_test.lua" },
+      checks = { "make test" } },
+  })
+  local may_unchanged_finding = find_rule(may_unchanged, "file_in_both_lists")
+  eq(may_unchanged_finding ~= nil, true, "may_change and unchanged_files cannot share a path")
+  eq(may_unchanged_finding and may_unchanged_finding.severity, "blocking",
+    "the may_change/unchanged_files contradiction is blocking")
+  has(may_unchanged_finding and may_unchanged_finding.message or "", "tests/a_test.lua",
+    "the may_change/unchanged_files contradiction names the path")
+  has(may_unchanged_finding and may_unchanged_finding.message or "", "may_change",
+    "the may_change/unchanged_files contradiction names the may_change list")
+  has(may_unchanged_finding and may_unchanged_finding.message or "", "unchanged_files",
+    "the may_change/unchanged_files contradiction names the unchanged_files list")
+
+  -- Parallelism: a shared may_change path is a shared repercussion, not a
+  -- conflict. It creates no dependency edge and no finding, so the two tasks
+  -- stay dispatchable in parallel. The suites both tasks run are deliberately
+  -- named in the other's checks to prove may_change is not a fileset.
+  local may_parallel = analyze.analyze({
+    { id = "T-20261114-m005", title = "Change recover",
+      files = { "src/recover.lua" },
+      may_change = { "tests/recover_test.lua" },
+      checks = { "make test" } },
+    { id = "T-20261114-m006", title = "Change review",
+      files = { "src/review.lua" },
+      may_change = { "tests/recover_test.lua" },
+      checks = { "make test" } },
+  })
+  eq(may_parallel.ok, true, "two tasks sharing a may_change path stay ok")
+  eq(#may_parallel.findings, 0,
+    "a shared may_change path produces no overlap, duplicate or dependency finding")
+  eq(count_rule(may_parallel, "file_overlap"), 0,
+    "may_change is excluded from file_overlap")
+  eq(count_rule(may_parallel, "duplicate_files"), 0,
+    "may_change is excluded from duplicate_files")
+
+  local may_identical = analyze.analyze({
+    { id = "T-20261114-m007", title = "First repercussion",
+      files = { "src/one.lua" },
+      may_change = { "tests/shared_test.lua", "tests/one_test.lua" },
+      checks = { "make test" } },
+    { id = "T-20261114-m008", title = "Second repercussion",
+      files = { "src/two.lua" },
+      may_change = { "tests/shared_test.lua", "tests/one_test.lua" },
+      checks = { "make test" } },
+  })
+  eq(count_rule(may_identical, "duplicate_files"), 0,
+    "identical may_change lists are not duplicate files")
+  eq(count_rule(may_identical, "file_overlap"), 0,
+    "identical may_change lists are not a file overlap")
+
+  local may_named_elsewhere = analyze.analyze({
+    { id = "T-20261114-m009", title = "Owner of a repercussion",
+      files = { "src/owner.lua" },
+      may_change = { "tests/owner_test.lua" },
+      checks = { "make test" } },
+    { id = "T-20261114-m010", title = "Consumer of the repercussion",
+      files = { "src/consumer.lua" },
+      checks = { "grep -q 'tests/owner_test.lua' src/consumer.lua" } },
+  })
+  eq(count_rule(may_named_elsewhere, "undeclared_file_dependency"), 0,
+    "a may_change path named by another sheet creates no dependency edge")
+
+  -- may_change is excluded from the existence check and from the size cap: it
+  -- is a declaration of intent, not a file the branch must own.
+  local may_existence = analyze.analyze({
+    { id = "T-20261114-m011", title = "Repercussion not yet on disk",
+      files = { "src/exists.lua" },
+      may_change = { "src/not_yet_there.lua" },
+      checks = { "make test" } },
+  }, { repo = repo })
+  eq(find_rule(may_existence, "unknown_file"), nil,
+    "a may_change path is excluded from the existence check")
+
+  local may_cap = analyze.analyze({
+    { id = "T-20261114-m012", title = "Small change, many repercussions",
+      files = { "src/a.lua" },
+      may_change = { "tests/a_test.lua", "tests/b_test.lua", "tests/c_test.lua" },
+      checks = { "make test" } },
+  }, { max_files_per_task = 2 })
+  eq(find_rule(may_cap, "oversized"), nil,
+    "may_change entries are excluded from the oversized count")
+
+  end
+
   -- analyze: empty_files and empty_checks ---------------------------------
 
   local no_files = analyze.analyze({
@@ -551,12 +695,15 @@ return function()
 
   local prompt = analyze.semantic_prompt("Add a login page", {
     task("T-20261114-j001", "Add login", { "src/login.lua" }),
-    task("T-20261114-j002", "Add logout", { "src/logout.lua" }, nil, { "T-20261114-j001" }),
+    { id = "T-20261114-j002", title = "Add logout", files = { "src/logout.lua" },
+      may_change = { "tests/logout_test.lua" },
+      checks = { "make test" }, depends_on = { "T-20261114-j001" } },
   }, { tasks_dir = tasks_dir })
   has(prompt, "Add a login page", "semantic_prompt carries the intention verbatim")
   has(prompt, "T-20261114-j001", "semantic_prompt names the first task")
   has(prompt, "T-20261114-j002", "semantic_prompt names the second task")
   has(prompt, "src/login.lua", "semantic_prompt carries the files")
+  has(prompt, "may_change: tests/logout_test.lua", "semantic_prompt names the may_change list")
   has(prompt, "make test", "semantic_prompt carries the checks")
   has(prompt, "Acceptance: login works.", "semantic_prompt includes the sheet text when it exists")
   has(prompt, '"findings":[', "semantic_prompt states the JSON contract")
@@ -1089,6 +1236,42 @@ return function()
   eq(near_gate and near_gate.blocked["T-20261114-s003"] ~= nil, true,
     "the near-path task is quarantined, not moved")
 
+  -- gate: a may_change contradiction is never relocated --------------------
+
+  do
+  -- The acceptance says the path is unchanged, but the sheet also declares it
+  -- as a may_change repercussion. Moving it to unchanged_files would silently
+  -- drop a declared permission, so the gate keeps it where it is and the
+  -- explicit file_in_both_lists finding blocks the task.
+  local may_root = maki.fs.joinpath(base, "may-change-relocate")
+  state.create(may_root, {
+    id = "T-20261114-s004",
+    title = "Repercussion declared as untouched",
+    files = { "src/s4.lua", "tests/s4_test.lua" },
+    may_change = { "tests/s4_test.lua" },
+    unchanged_files = { "tests/s4_test.lua" },
+    checks = { "make test" },
+    acceptance = { "tests/s4_test.lua is unchanged and stays green" },
+    status = "qualifying",
+  })
+
+  local may_gate = analyze.gate(state, may_root, {
+    intention = "may change relocate",
+    now = "2026-11-14T00:09:00Z",
+  })
+  eq(may_gate and #may_gate.relocated, 0,
+    "a may_change path involved in a contradiction is never relocated")
+  eq(find_rule(may_gate, "file_in_both_lists") ~= nil, true,
+    "the may_change contradiction stays an explicit blocking finding")
+  local may_after = state.load(may_root)
+  eq(table.concat(may_after.tasks["T-20261114-s004"].files, ","),
+    "src/s4.lua,tests/s4_test.lua",
+    "the may_change path stays in files")
+  eq(table.concat(may_after.tasks["T-20261114-s004"].may_change, ","),
+    "tests/s4_test.lua",
+    "the may_change path stays in may_change")
+  end
+
   -- gate: the fingerprint cache -------------------------------------------
 
   local cache_root = maki.fs.joinpath(base, "cache")
@@ -1202,10 +1385,25 @@ return function()
   eq(cache_both and find_rule(cache_both, "file_in_both_lists") ~= nil, true,
     "the contradictions introduced by unchanged_files are reported after the cache miss")
 
-  -- Clear the injected contradiction so the later clean re-analysis sees a
+  -- `may_change` feeds `file_in_both_lists` too: a sheet that gains or alters
+  -- it must miss the cache, or the findings list would never reflect it. q002
+  -- gains its changed path in `may_change` while it is still in
+  -- `unchanged_files`, so the new miss must report the contradiction.
+  state.set_fields(cache_root, "T-20261114-q002", { may_change = { "src/q2.lua" } })
+  local cache_may = analyze.gate(state, cache_root, {
+    intention = "cache",
+    runner = cache_runner,
+    session_opts = session_opts,
+    tasks_dir = cache_tasks_dir,
+  })
+  eq(cache_calls, 6, "changing may_change invalidates the cache")
+  eq(cache_may and find_rule(cache_may, "file_in_both_lists") ~= nil, true,
+    "the contradiction introduced by may_change is reported after the cache miss")
+
+  -- Clear the injected contradictions so the later clean re-analysis sees a
   -- genuinely clean q002. This is a state write, not a gate call, so the
   -- runner-call count is untouched.
-  state.set_fields(cache_root, "T-20261114-q002", { unchanged_files = {} })
+  state.set_fields(cache_root, "T-20261114-q002", { unchanged_files = {}, may_change = {} })
 
   -- Edit the finding the cache stores: the signature no longer matches, so the
   -- gate cannot trust the cache and asks the analyst again.
@@ -1221,7 +1419,7 @@ return function()
     session_opts = session_opts,
     tasks_dir = cache_tasks_dir,
   })
-  eq(cache_calls, 6, "changing a finding invalidates the cache")
+  eq(cache_calls, 7, "changing a finding invalidates the cache")
 
   -- A malformed cache (a findings entry that is not a table, as a hand-edited
   -- or half-written file can produce) is a cache miss, never a crash: the gate
@@ -1237,7 +1435,7 @@ return function()
     session_opts = session_opts,
     tasks_dir = cache_tasks_dir,
   })
-  eq(cache_calls, 7, "a malformed cache entry is a miss and retries the analyst")
+  eq(cache_calls, 8, "a malformed cache entry is a miss and retries the analyst")
   eq(malformed and malformed.cached, false, "a malformed cache is not served")
 
   -- A re-analysis that finds the quarantined tasks clean lifts the markers and
