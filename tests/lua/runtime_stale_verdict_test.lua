@@ -33,6 +33,34 @@
 -- The cases live in top-level functions (Lua 5.1 caps a function at 200
 -- locals) and share the fixtures through `env`.
 
+-- Age in whole minutes of a UTC journal stamp, computed the same way the
+-- runtime does (the fields are UTC, `os.time(table)` reads them as local, so
+-- the host's offset has to come back off). The fallback case derives its
+-- expected age from this instead of pinning a literal, so the assertion holds
+-- on a non-UTC host too.
+local function utc_age_minutes(stamp)
+  local year, month, day, hour, minute, second =
+    tostring(stamp or ""):match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
+  if not year then
+    return nil
+  end
+  local as_local = os.time({
+    year = tonumber(year), month = tonumber(month), day = tonumber(day),
+    hour = tonumber(hour), min = tonumber(minute), sec = tonumber(second),
+    isdst = false,
+  })
+  local utc = os.date("!*t", as_local)
+  local round_trip = os.time({
+    year = utc.year, month = utc.month, day = utc.day,
+    hour = utc.hour, min = utc.min, sec = utc.sec, isdst = false,
+  })
+  local age = math.floor(os.difftime(os.time(), as_local + os.difftime(as_local, round_trip)) / 60)
+  if age < 0 then
+    age = 0
+  end
+  return age
+end
+
 local function case_stale_verdict_running(env)
   local runtime = env.runtime
   local paths = env.paths("stale-running")
@@ -795,7 +823,15 @@ local function case_refused_ticket_stalls(env)
   has(log_text, "pilot returned with task T1 still in running: releasing",
     "runtime.log names the fallback action")
   has(log_text, "stale review verdict", "the fallback line names the cause")
-  has(log_text, "age 95 minutes", "the fallback line names the age of the frozen task")
+  -- Derived from `updated_at`, never pinned: the literal only held on a UTC
+  -- host (the parsed stamp used to be off by the host's UTC offset).
+  local expected_age = utc_age_minutes(tasks.T1.updated_at)
+  local logged_age = tonumber((log_text:match("age (%d+) minutes")))
+  eq(logged_age ~= nil, true, "the fallback line names the age of the frozen task in minutes")
+  eq(expected_age ~= nil and logged_age ~= nil
+      and math.abs(logged_age - expected_age) <= 1, true,
+    "the logged age is the age from updated_at (expected " .. tostring(expected_age)
+      .. ", got " .. tostring(logged_age) .. ")")
   eq(tasks.T1.failure, nil, "no failure record is written")
   eq(tasks.T1.failure_reason, nil, "no failure reason is written")
 end

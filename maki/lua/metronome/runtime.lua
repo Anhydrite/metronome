@@ -1607,19 +1607,37 @@ function M.new(deps)
   local arm_drain
 
   -- Parse the journal's UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) into an epoch
-  -- `os.time` can subtract from. Both ends are read with the same timezone, so
-  -- the difference is the real one whatever the host's zone is.
+  -- `os.time()` can subtract from. The journal writes UTC (`os.date("!...")`)
+  -- but `os.time(table)` reads its fields as *local* time, so the raw value is
+  -- off by the host's UTC offset: `os.time()` returns an absolute epoch while
+  -- the parsed table is shifted. Correct it with the offset read at that same
+  -- instant, exactly as `pipeline.parse_utc` does, so the age is right on any
+  -- host zone instead of `95 min ± tz_offset`.
   local function utc_epoch(stamp)
     local year, month, day, hour, minute, second =
       tostring(stamp or ""):match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
     if not year then
       return nil
     end
-    return os.time({
+    local as_local = os.time({
       year = tonumber(year), month = tonumber(month), day = tonumber(day),
       hour = tonumber(hour), min = tonumber(minute), sec = tonumber(second),
       isdst = false,
     })
+    if not as_local then
+      return nil
+    end
+    -- `os.time` on the UTC breakdown of `as_local`, interpreted as local, is
+    -- `as_local - offset`; the difference is the host's offset at that instant.
+    local utc = os.date("!*t", as_local)
+    local round_trip = os.time({
+      year = utc.year, month = utc.month, day = utc.day,
+      hour = utc.hour, min = utc.min, sec = utc.sec, isdst = false,
+    })
+    if not round_trip then
+      return nil
+    end
+    return as_local + os.difftime(as_local, round_trip)
   end
 
   -- Age of the task's last journal write, in whole minutes: the release note
