@@ -12,6 +12,7 @@
 return function()
   local q = load_module("qualify")
   local state = load_module("state")
+  local analyze = load_module("analyze")
 
   local base = test_dir("qualify-checks")
 
@@ -25,6 +26,9 @@ return function()
     { "Vérifier que le fichier est présent", "accented prose" },
     { "Check the file exists", "capitalised prose" },
     { "the build must pass", "prose led by an article" },
+    { "run the tests", "prose whose first word looks like a program" },
+    { "make sure the build passes", "prose after a make-like program word" },
+    { "server must start", "prose after a server-like program word" },
     { 'echo "hello', "an unbalanced double quote" },
     { "echo 'hello", "an unbalanced single quote" },
     { "echo $(git status", "an unbalanced parenthesis" },
@@ -53,6 +57,13 @@ return function()
     { "make test && ./tests/run-lua.sh", "a composed command" },
     { "PORT=0 npm start & wait", "a background job whose variable is assigned" },
     { "cd src && npm run build", "a chained composition" },
+    -- A trailing sentence mark is not prose when the tokens prove a command:
+    -- these are all real checks a shell runs.
+    { "go test ./...", "a command ending with a dot path" },
+    { "ls -la .", "a command ending with a dot argument" },
+    { "pytest .", "a bare dot argument after a program" },
+    { "eslint .", "a linter over the current directory" },
+    { "grep -r foo .", "a recursive grep ending with a dot" },
     -- A program that is not installed here is not a shape problem.
     { "terraform apply -auto-approve", "a plausible program word" },
   }
@@ -80,6 +91,31 @@ return function()
   eq(#w2, 1, "an unresolvable program word is reported as a warning")
   eq(w2[1] and w2[1].severity ~= "blocking", true, "the warning is not blocking")
   eq(w2[1] and w2[1].rule, "unresolved_program", "the warning names its rule")
+
+  -- normalize wires the resolver and surfaces the non-blocking warning ------
+
+  local warned, werr = q.normalize({
+    tasks = {
+      {
+        title = "warning sheet",
+        intent = "apply infra",
+        files = { "infra/main.tf" },
+        checks = { "terraform apply -auto-approve" },
+      },
+    },
+  }, {
+    resolve_program = function(name)
+      return name ~= "terraform"
+    end,
+  })
+  eq(werr, nil, "normalize accepts a sheet whose program is absent here")
+  local warned_task = warned and warned.tasks[1]
+  eq(warned_task and warned_task.quarantine, nil, "an unresolved program does not quarantine")
+  eq(type(warned_task and warned_task.warnings), "table", "the task carries the warning")
+  eq(warned_task and warned_task.warnings[1] and warned_task.warnings[1].rule, "unresolved_program",
+    "the per-task warning names its rule")
+  eq(warned and warned.warnings[1] and warned.warnings[1].rule, "unresolved_program",
+    "the batch result surfaces the warning")
 
   -- normalize: a broken check quarantines the whole sheet -------------------
 
@@ -160,6 +196,31 @@ return function()
   local replayed = state.load(root)
   eq(replayed.tasks[broken_id] and replayed.tasks[broken_id].quarantine ~= nil, true,
     "a replay keeps the quarantine")
+
+  -- The analysis gate runs right after qualification: a clean analysis must
+  -- not lift the qualifier's marker and must not move the task to ready.
+  local gate = analyze.gate(state, root, { intention = "serve" })
+  eq(type(gate), "table", "the analysis gate runs on the quarantined state")
+  local promoted = false
+  for _, id in ipairs(gate and gate.tasks or {}) do
+    if id == broken_id then
+      promoted = true
+    end
+  end
+  eq(promoted, false, "the gate never promotes a task with an unexecutable check")
+  local listed = false
+  for _, id in ipairs(gate and gate.quarantined or {}) do
+    if id == broken_id then
+      listed = true
+    end
+  end
+  eq(listed, true, "the gate reports the qualifier quarantine")
+  local after_gate = state.load(root)
+  eq(after_gate.tasks[broken_id] and after_gate.tasks[broken_id].status, "qualifying",
+    "the gate leaves the quarantined task in qualifying")
+  eq(after_gate.tasks[broken_id] and after_gate.tasks[broken_id].quarantine
+    and after_gate.tasks[broken_id].quarantine.reason, "unexecutable_check",
+    "the gate preserves the qualifier reason")
 
   -- The existing clear_quarantine contract is untouched: lifting the marker
   -- does not change the status, and the task then reads as not quarantined.

@@ -577,7 +577,84 @@ local PROSE_LEADERS = {
   ["vérifier"] = true, ["verifier"] = true,
 }
 
+-- Grammatical words that betray a sentence rather than a command. They only
+-- count inside a run of bare words: a flag, a path, an assignment or a quote
+-- breaks the run, so `grep -r the src` and `go test ./...` stay commands. The
+-- set deliberately omits words that are common command arguments (`run`,
+-- `build`, `test`, `start`, `a`, `an`): a false refusal would block a
+-- legitimate check, which is worse than letting a rare sentence through.
+local PROSE_STOPWORDS = {
+  ["the"] = true, ["this"] = true, ["that"] = true, ["these"] = true,
+  ["those"] = true, ["all"] = true, ["every"] = true, ["each"] = true,
+  ["it"] = true, ["we"] = true, ["you"] = true, ["they"] = true,
+  ["he"] = true, ["she"] = true, ["must"] = true, ["should"] = true,
+  ["shall"] = true, ["will"] = true, ["would"] = true, ["can"] = true,
+  ["could"] = true, ["is"] = true, ["are"] = true, ["was"] = true,
+  ["were"] = true, ["be"] = true, ["been"] = true, ["being"] = true,
+  ["has"] = true, ["have"] = true, ["had"] = true, ["do"] = true,
+  ["does"] = true, ["did"] = true, ["and"] = true, ["or"] = true,
+  ["not"] = true, ["of"] = true, ["to"] = true, ["in"] = true,
+  ["on"] = true, ["at"] = true, ["for"] = true, ["with"] = true,
+  ["from"] = true, ["by"] = true, ["as"] = true, ["when"] = true,
+  ["if"] = true, ["then"] = true, ["there"] = true, ["sure"] = true,
+  ["ensure"] = true, ["verify"] = true, ["passes"] = true,
+  ["starts"] = true, ["works"] = true, ["exists"] = true,
+  ["le"] = true, ["la"] = true, ["les"] = true, ["des"] = true,
+  ["du"] = true, ["ce"] = true, ["cette"] = true, ["ces"] = true,
+  ["il"] = true, ["elle"] = true, ["on"] = true, ["doit"] = true,
+  ["doivent"] = true, ["est"] = true, ["sont"] = true, ["et"] = true,
+  ["ou"] = true, ["ne"] = true, ["pas"] = true, ["pour"] = true,
+  ["dans"] = true, ["sur"] = true, ["avec"] = true, ["sans"] = true,
+  ["quand"] = true, ["si"] = true, ["alors"] = true,
+}
+
 local SHELL_SEP = "\0sep"
+
+-- A bare word is plain letters (optionally hyphenated): no flag, path,
+-- assignment, variable or punctuation. Only bare words can form a sentence.
+local function is_bare_word(word)
+  return type(word) == "string" and word:match("^[%a][%a%-]*$") ~= nil
+end
+
+-- True when the command reads like a sentence rather than a program call: a
+-- run of bare words where the word right after the program is grammatical
+-- ("run the tests", "server must start", "make sure the build passes"), or a
+-- run holding two grammatical words. A run is reset by any non-bare token, so
+-- trailing sentence marks and paths (`go test ./...`, `pytest .`) never make a
+-- command prose on their own.
+local function looks_like_prose(words, program_index)
+  if not program_index then
+    return false
+  end
+  local run, runs = {}, {}
+  for i = program_index, #words do
+    local word = words[i]
+    if is_bare_word(word) then
+      run[#run + 1] = word
+    else
+      if #run > 0 then
+        runs[#runs + 1] = run
+      end
+      run = {}
+    end
+  end
+  if #run > 0 then
+    runs[#runs + 1] = run
+  end
+  for _, words_run in ipairs(runs) do
+    local stops = 0
+    for _, word in ipairs(words_run) do
+      if PROSE_STOPWORDS[word:lower()] then
+        stops = stops + 1
+      end
+    end
+    local after_program = words_run[2]
+    if (after_program and PROSE_STOPWORDS[after_program:lower()]) or stops >= 2 then
+      return true
+    end
+  end
+  return false
+end
 
 -- A program word is a bare executable name or a path. Capitalised words and
 -- accented words are prose: shell programs are lowercase by convention, and
@@ -848,11 +925,13 @@ function M.validate_check(command)
     return false, serr
   end
 
-  -- Prose ends with a sentence mark and has no flag to prove it is a command.
+  -- Prose detection: a sentence, not a command. It runs on the token stream
+  -- so flags, paths and quotes can prove the check is a real command.
   local words = shell_words(text)
   local program = nil
+  local program_index = nil
   local saw_assignment = false
-  for _, word in ipairs(words) do
+  for index, word in ipairs(words) do
     if word == SHELL_SEP then
       if not program then
         return false, "command starts with a shell operator"
@@ -864,12 +943,8 @@ function M.validate_check(command)
         -- A leading redirection is not the program word.
       else
         program = word
+        program_index = index
         if not is_program_word(program) then
-          return false, "no program word in check (prose, not a command)"
-        end
-        -- A multi-word sentence ending with "." or "!" is prose: a shell
-        -- command that long almost always carries a flag or a path instead.
-        if #words > 1 and text:match("[%.,!?]$") then
           return false, "no program word in check (prose, not a command)"
         end
       end
@@ -881,6 +956,10 @@ function M.validate_check(command)
       return false, "check assigns variables but runs no program"
     end
     return false, "check has no program word"
+  end
+
+  if looks_like_prose(words, program_index) then
+    return false, "no program word in check (prose, not a command)"
   end
 
   -- A background composition is where a temporary environment assignment is
@@ -965,6 +1044,24 @@ function M.check_findings(checks, opts)
   return blocking, warnings
 end
 
+-- The default program resolver for a real qualification run: a bare name is
+-- probed on PATH, a path is left alone (it may be relative to the worktree at
+-- execution time). The verdict is only ever used for a non-blocking warning,
+-- so an inconclusive probe stays silent.
+local function default_resolve_program(program)
+  if type(program) ~= "string" or program == "" then
+    return nil
+  end
+  if program:find("[/\\]") then
+    return nil
+  end
+  local ok, executable = pcall(maki.fn.executable, program)
+  if not ok then
+    return nil
+  end
+  return executable == 1
+end
+
 -- Normalization --------------------------------------------------------------
 
 local function non_empty_strings(value)
@@ -1021,6 +1118,10 @@ function M.normalize(parsed, opts)
   -- `validate = false` is the explicit opt-out, even with a validator.
   local should_validate = opts.validate == true
     or (type(opts.validator) == "function" and opts.validate ~= false)
+
+  -- Non-blocking check findings (rule=unresolved_program), aggregated for the
+  -- caller so a check naming a tool absent from this worktree is visible.
+  local warnings = {}
 
   local function normalize_questions(list, index)
     local out = {}
@@ -1108,13 +1209,23 @@ function M.normalize(parsed, opts)
     -- failed run: it is a sheet that must never be dispatched. The task keeps
     -- the analysis quarantine contract ({reason, rules, findings}) so a human
     -- sees the offending command verbatim and the panel reads one shape.
-    local blocking_checks = M.check_findings(checks, opts)
+    local blocking_checks, check_warnings = M.check_findings(checks, opts)
     if #blocking_checks > 0 then
       task.quarantine = {
         reason = "unexecutable_check",
         rules = { "unexecutable_check" },
         findings = blocking_checks,
       }
+    end
+    -- A program word that merely does not resolve here is not blocking: the
+    -- check may be legitimate on the deploy machine. The warning is carried
+    -- on the task and in the batch result so a caller can surface it instead
+    -- of losing it (the resolver itself is injected through opts).
+    if #check_warnings > 0 then
+      task.warnings = check_warnings
+      for _, warning in ipairs(check_warnings) do
+        warnings[#warnings + 1] = warning
+      end
     end
     tasks[i] = task
 
@@ -1175,6 +1286,7 @@ function M.normalize(parsed, opts)
     tasks = tasks,
     questions = kept,
     truncated_questions = total - #kept,
+    warnings = warnings,
   }
 end
 
@@ -1291,6 +1403,10 @@ function M.run(opts)
       tools_dir = opts.tools_dir,
       tmp_dir = opts.tmp_dir,
       timeout_ms = opts.timeout_ms,
+      -- Wire the resolver: a program word missing from this machine is a
+      -- non-blocking warning, never a refusal (it may exist on the deploy
+      -- machine). An injected resolver wins.
+      resolve_program = opts.resolve_program or default_resolve_program,
     })
     if parsed then
       return {
@@ -1298,6 +1414,7 @@ function M.run(opts)
         tasks = parsed.tasks,
         questions = parsed.questions,
         truncated_questions = parsed.truncated_questions,
+        warnings = parsed.warnings,
         attempts = attempt,
         cost = total_cost,
         text = result.text,
@@ -1731,6 +1848,7 @@ function M.apply(state, root, result, opts)
     epic = epic_task,
     questions = result.questions or {},
     truncated_questions = result.truncated_questions or 0,
+    warnings = result.warnings or {},
     quarantined = quarantined,
   }
 end
