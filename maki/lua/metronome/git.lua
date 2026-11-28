@@ -600,6 +600,444 @@ function M.worktree_list(repo)
   return paths
 end
 
+-- Residue --------------------------------------------------------------------
+--
+-- A run killed mid-rebase, mid-merge or mid-cherry-pick leaves a marker behind
+-- (REBASE_HEAD, MERGE_HEAD, CHERRY_PICK_HEAD), a crashed git leaves an
+-- orphan .git/index.lock, and a vanished task leaves a registered worktree. None
+-- of them blocks a fresh task by itself, but together they make `git worktree
+-- add` refuse a path and `git rebase` refuse to start, so a parallel run that
+-- hits them appears wedged.
+--
+-- The rule this section never breaks: a worktree, a branch or a checkpoint that
+-- belongs to a task still resumable is *reported*, never deleted. Only the
+-- residue of a task that finished (merged/deployed) or of no task at all is
+-- cleaned. Branches and checkpoints are never touched here at all -- deleting
+-- them is the merger's call, not cleanup's.
+
+local RESIDUE_MARKERS = {
+  { file = "REBASE_HEAD", kind = "rebase_head" },
+  { file = "MERGE_HEAD", kind = "merge_head" },
+  { file = "CHERRY_PICK_HEAD", kind = "cherry_pick_head" },
+}
+
+-- A task in one of these statuses has nothing left to protect. Every other
+-- status -- running, verifying, failed, stalled, abandoned, ... -- is either
+-- active or resumable, so its worktree is off limits.
+local RESIDUE_DONE = { merged = true, deployed = true }
+
+local RESIDUE_KINDS = {
+  rebase_head = true,
+  merge_head = true,
+  cherry_pick_head = true,
+  index_lock = true,
+}
+
+local function residue_exists(path)
+  return path ~= nil and maki.fs.metadata(path) ~= nil
+end
+
+local function residue_absolute(repo, path)
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  if path:sub(1, 1) == "/" then
+    return path
+  end
+  return maki.fs.joinpath(repo, path)
+end
+
+local function residue_read_line(path)
+  local text = maki.fs.read(path)
+  if type(text) ~= "string" then
+    return nil
+  end
+  return text:match("^%s*(.-)%s*$")
+end
+
+-- Task ids are the one stable token a worktree path, a branch and a journal all
+-- share; recovering it from either name is enough to associate residue with its
+-- task even when the caller passes no task list at all.
+local function residue_task_id(text)
+  if type(text) ~= "string" then
+    return nil
+  end
+  return text:match("(T%-%d+%-%d+)")
+end
+
+local function residue_short_branch(ref)
+  if type(ref) ~= "string" or ref == "" then
+    return nil
+  end
+  return (ref:gsub("^refs/heads/", ""))
+end
+
+-- Index tasks by every name a worktree or marker uses to point at them. A map
+-- keyed by id and an array are both accepted, because the journal holds one and
+-- a caller building a small list reaches for the other.
+local function residue_tasks(opts)
+  local lookup = { by_id = {}, by_worktree = {}, by_branch = {} }
+  local tasks = opts.tasks
+  if type(tasks) ~= "table" then
+    return lookup
+  end
+  for key, task in pairs(tasks) do
+    if type(task) == "table" then
+      -- The journal keys the map by id and a task always carries it; a caller
+      -- may also hand us `{ [id] = { status = ... } }` without repeating it.
+      local id = type(task.id) == "string" and task.id or nil
+      if not id and type(key) == "string" then
+        id = key
+      end
+      if id and id ~= "" then
+        lookup.by_id[id] = task
+      end
+      if type(task.worktree) == "string" and task.worktree ~= "" then
+        lookup.by_worktree[task.worktree:gsub("/+$", "")] = task
+      end
+      if type(task.branch) == "string" and task.branch ~= "" then
+        lookup.by_branch[task.branch] = task
+        lookup.by_branch[residue_short_branch(task.branch)] = task
+      end
+    end
+  end
+  return lookup
+end
+
+local function residue_associate(lookup, worktree, branch)
+  if type(worktree) == "string" and worktree ~= "" then
+    local task = lookup.by_worktree[worktree:gsub("/+$", "")]
+    if task then
+      return task
+    end
+    local id = residue_task_id((worktree:gsub("/+$", ""):match("([^/]+)$")))
+    if id and lookup.by_id[id] then
+      return lookup.by_id[id]
+    end
+  end
+  if type(branch) == "string" and branch ~= "" then
+    local task = lookup.by_branch[branch] or lookup.by_branch[residue_short_branch(branch)]
+    if task then
+      return task
+    end
+    local id = residue_task_id(branch)
+    if id and lookup.by_id[id] then
+      return lookup.by_id[id]
+    end
+  end
+  return nil
+end
+
+-- The facts a residue entry carries about its owner: the id, the status and
+-- whether the work must be preserved.
+local function residue_owner(lookup, worktree, branch)
+  local task = residue_associate(lookup, worktree, branch)
+  local id = task and task.id
+    or residue_task_id(type(worktree) == "string" and (worktree:gsub("/+$", ""):match("([^/]+)$")))
+    or residue_task_id(branch)
+  local status = task and task.status or nil
+  -- No task record means no active or resumable task owns the worktree, which
+  -- is exactly the "registered but owned by nobody" residue cleanup targets.
+  local protected = false
+  if task then
+    protected = RESIDUE_DONE[tostring(status)] ~= true
+  end
+  return id, status, protected
+end
+
+local function residue_expected(paths, path)
+  if type(paths) ~= "table" or type(path) ~= "string" then
+    return false
+  end
+  local wanted = path:gsub("/+$", "")
+  for _, candidate in ipairs(paths) do
+    if type(candidate) == "string" and candidate:gsub("/+$", "") == wanted then
+      return true
+    end
+  end
+  return false
+end
+
+-- The git dirs of every checkout a repository knows: the main one plus each
+-- worktree still registered under <common>/worktrees/<name>. Enumerating the
+-- registrations rather than `worktree list` (which drops a checkout whose
+-- directory is gone) is what lets cleanup see the dead ones too.
+local function residue_git_dirs(repo)
+  local main_res = run({ "git", "-C", repo, "rev-parse", "--absolute-git-dir" })
+  if not main_res or not main_res.ok then
+    return nil, "not a git repository"
+  end
+  local main_dir = main_res.stdout:match("^%s*(.-)%s*$")
+  if not main_dir or main_dir == "" then
+    return nil, "not a git repository"
+  end
+
+  local common_res = run({ "git", "-C", repo, "rev-parse", "--git-common-dir" })
+  local common = common_res and common_res.ok and common_res.stdout:match("^%s*(.-)%s*$") or nil
+  common = residue_absolute(repo, common or main_dir) or main_dir
+
+  local top_res = run({ "git", "-C", repo, "rev-parse", "--show-toplevel" })
+  local toplevel = top_res and top_res.ok and top_res.stdout:match("^%s*(.-)%s*$") or nil
+  if not toplevel or toplevel == "" then
+    toplevel = repo
+  end
+
+  local dirs, seen = {}, {}
+  local function add(dir, worktree, main)
+    if type(dir) ~= "string" or dir == "" or seen[dir] then
+      return
+    end
+    seen[dir] = true
+    dirs[#dirs + 1] = { dir = dir, worktree = worktree, main = main == true }
+  end
+
+  add(main_dir, toplevel, main_dir == common)
+  local wt_root = maki.fs.joinpath(common, "worktrees")
+  local entries = maki.fs.dir(wt_root)
+  if type(entries) == "table" then
+    for _, entry in ipairs(entries) do
+      local name, kind = entry[1], entry[2]
+      if type(name) == "string" and kind == "directory" then
+        local dir = maki.fs.joinpath(wt_root, name)
+        -- The registration names the checkout it belongs to in its `gitdir`
+        -- file; stripping the trailing `/.git` gives the worktree path.
+        local target = residue_read_line(maki.fs.joinpath(dir, "gitdir"))
+        local worktree = target and (target:gsub("/%.git$", "")) or nil
+        add(dir, worktree or dir, false)
+      end
+    end
+  end
+  return dirs
+end
+
+-- Is a lock held by a live process? git records no pid in index.lock, so the
+-- only reliable answer is to look for a process whose open files include it.
+-- When the probe itself cannot run, the answer is "unknown" and the caller must
+-- keep the lock: breaking a lock a live git holds corrupts the index.
+local LOCK_HOLDER_SCRIPT = [[
+lock=$1
+for d in /proc/[0-9]*; do
+  for f in "$d"/fd/*; do
+    if [ "$(readlink "$f" 2>/dev/null)" = "$lock" ]; then
+      echo "${d#/proc/}"
+      exit 0
+    fi
+  done
+done
+exit 0
+]]
+
+local function residue_lock_holder(path)
+  -- fuser and lsof read /proc in one process; the shell fallback forks a
+  -- readlink per open file, which takes seconds on a busy host. Try the fast
+  -- tools first and fall back rather than depend on either being installed.
+  -- Both answer exit 1 when nothing holds the file: that is a valid "no holder".
+  local fast = {
+    { "fuser", path },
+    { "lsof", "-t", "--", path },
+  }
+  for _, args in ipairs(fast) do
+    local result = run(args, { timeout_ms = 10000 })
+    if result and (result.code == 0 or result.code == 1) then
+      return result.stdout:match("(%d+)"), true
+    end
+  end
+  local result = run({ "sh", "-c", LOCK_HOLDER_SCRIPT, "metronome-lock", path }, { timeout_ms = 30000 })
+  if not result or not result.ok then
+    return nil, false
+  end
+  return result.stdout:match("^%s*(%d+)"), true
+end
+
+-- Detect the residue of a killed or crashed run, without ever raising: a caller
+-- that cannot ask "is the tree clean?" has no way to proceed, so a broken probe
+-- is reported as an error while still returning every entry found so far.
+--
+-- `opts.tasks` (an array or a map keyed by id) supplies the status of each task;
+-- `opts.expected` lists worktree paths that must never be removed. Task ids are
+-- recovered from the path or branch even without that list.
+function M.residue(repo, opts)
+  local out = {}
+  if type(repo) ~= "string" or repo == "" then
+    return out, "residue needs a repo"
+  end
+  opts = type(opts) == "table" and opts or {}
+
+  local ok, err = pcall(function()
+    local lookup = residue_tasks(opts)
+    local dirs, derr = residue_git_dirs(repo)
+    if not dirs then
+      error(derr or "not a git repository", 0)
+    end
+
+    local function push(entry)
+      out[#out + 1] = entry
+    end
+
+    for _, gd in ipairs(dirs) do
+      local head = residue_read_line(maki.fs.joinpath(gd.dir, "HEAD"))
+      local branch = head and residue_short_branch(head:match("^ref:%s*(.+)$") or nil) or nil
+      local id, status, protected = residue_owner(lookup, gd.worktree, branch)
+      -- The main checkout is the repository itself: it is never residue.
+      protected = protected or gd.main == true
+
+      for _, marker in ipairs(RESIDUE_MARKERS) do
+        local path = maki.fs.joinpath(gd.dir, marker.file)
+        if residue_exists(path) then
+          push({
+            type = marker.kind,
+            path = path,
+            git_dir = gd.dir,
+            worktree = gd.worktree,
+            task_id = id,
+            status = status,
+            protected = protected,
+            removable = true,
+          })
+        end
+      end
+
+      local lock = maki.fs.joinpath(gd.dir, "index.lock")
+      if residue_exists(lock) then
+        local pid, checked = residue_lock_holder(lock)
+        push({
+          type = "index_lock",
+          path = lock,
+          git_dir = gd.dir,
+          worktree = gd.worktree,
+          task_id = id,
+          status = status,
+          protected = protected,
+          live = pid ~= nil,
+          checked = checked,
+          pid = pid,
+          -- A live lock is never broken; an uncheckable one is kept too.
+          removable = checked and pid == nil,
+        })
+      end
+
+      local expected = residue_expected(opts.expected, gd.worktree)
+      push({
+        type = "worktree",
+        path = gd.worktree,
+        git_dir = gd.dir,
+        worktree = gd.worktree,
+        branch = branch,
+        main = gd.main == true,
+        task_id = id,
+        status = status,
+        protected = protected or expected,
+        missing = not residue_exists(gd.worktree),
+        removable = not (protected or expected),
+      })
+    end
+  end)
+
+  if not ok then
+    return out, tostring(err)
+  end
+  return out
+end
+
+-- Clean what residue() found, and only that.
+--
+-- Markers are dropped, an orphan lock is removed, and a registered worktree that
+-- no active or resumable task owns is unregistered with `git worktree remove
+-- --force` (its branch and any checkpoint survive -- a retry re-attaches to
+-- them). `git worktree prune` then drops registrations whose directory is gone.
+-- A lock a live process holds, and the worktree of a failed/stalled/abandoned or
+-- still-running task, are reported as kept, never touched.
+--
+-- Idempotent: a second pass over the cleaned residue removes nothing and reports
+-- no error.
+function M.clear_residue(repo, residue, opts)
+  if type(repo) ~= "string" or repo == "" then
+    return nil, "clear_residue needs a repo"
+  end
+  if type(residue) ~= "table" then
+    return nil, "clear_residue needs a residue list"
+  end
+  opts = type(opts) == "table" and opts or {}
+
+  local report = { removed = {}, kept = {}, errors = {}, pruned = false }
+
+  local ok, err = pcall(function()
+    local lookup = residue_tasks(opts)
+    for _, entry in ipairs(residue) do
+      local kind = type(entry) == "table" and entry.type or nil
+      local path = type(entry) == "table" and entry.path or nil
+      if type(path) ~= "string" or path == "" then
+        report.errors[#report.errors + 1] = "residue entry without a path"
+      elseif RESIDUE_KINDS[kind] then
+        -- A marker or lock a live process still owns is left alone.
+        local keep = kind == "index_lock" and (entry.live == true or entry.checked == false)
+        if keep then
+          report.kept[#report.kept + 1] = {
+            type = kind,
+            path = path,
+            reason = entry.live and "held by a live process" or "holder could not be checked",
+            pid = entry.pid,
+          }
+        elseif residue_exists(path) then
+          maki.fs.rm(path)
+          if residue_exists(path) then
+            report.errors[#report.errors + 1] = "cannot remove " .. path
+          else
+            report.removed[#report.removed + 1] = path
+          end
+        end
+      elseif kind == "worktree" then
+        local task = residue_associate(lookup, entry.worktree or path, entry.branch)
+        local protected = entry.main == true or entry.protected == true
+        -- A fresh task list wins over a stale entry: a merged task's worktree
+        -- becomes removable, and a task that went back to running becomes
+        -- protected even if the residue was collected earlier.
+        if task then
+          protected = RESIDUE_DONE[tostring(task.status)] ~= true
+        end
+        if residue_expected(opts.expected, path) then
+          protected = true
+        end
+        if protected then
+          report.kept[#report.kept + 1] = {
+            type = "worktree",
+            path = path,
+            reason = "task " .. tostring(entry.task_id or "unknown") .. " is active or resumable",
+          }
+        elseif not residue_exists(path) then
+          -- The checkout is gone but the registration is not: prune drops it.
+          report.kept[#report.kept + 1] = {
+            type = "worktree",
+            path = path,
+            reason = "registration without a checkout; pruned",
+          }
+        else
+          local removed, rerr = M.worktree_remove(repo, path, { force = true })
+          if removed then
+            report.removed[#report.removed + 1] = path
+          else
+            report.errors[#report.errors + 1] = tostring(rerr)
+          end
+        end
+      end
+    end
+
+    if opts.prune ~= false then
+      local pruned, perr = M.worktree_prune(repo)
+      if pruned then
+        report.pruned = true
+      else
+        report.errors[#report.errors + 1] = tostring(perr)
+      end
+    end
+  end)
+
+  if not ok then
+    report.errors[#report.errors + 1] = tostring(err)
+  end
+  return report
+end
+
 -- Commit everything staged in the worktree.
 function M.commit(worktree, message)
   if type(message) ~= "string" or message:match("^%s*$") then
