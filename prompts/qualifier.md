@@ -10,17 +10,37 @@ For each task:
 - **intent** — a precise description of this task's slice of the work. The
   pipeline records the submitted intention separately as the request origin,
   so do not repeat the whole ask here.
-- **files** — the files you expect the work to touch. Be precise: two tasks
-  whose file sets overlap cannot run in parallel. A binding answer — an answer
-  to a question of the sheet — wins over the perimeter you guessed: when it
-  names a repository file path, that path must appear in **files**. A file to
-  modify that an answer names must never stay out of **files**, or convergence
-  blocks the diff ("was changed but is not declared").
+- **files** — the files the work MUST change. Be precise: two tasks whose
+  file sets overlap cannot run in parallel. A binding answer — an answer to a
+  question of the sheet — wins over the perimeter you guessed: when it names a
+  repository file path that the task must modify, that path must appear in
+  **files**. A file to modify that an answer names must never stay out of
+  **files**, or convergence blocks the diff ("was changed but is not
+  declared"). A file the branch does not end up changing is a `missing_file`:
+  do not pad **files** with files the work may or may not touch.
+- **may_change** — the files the work MAY touch as a predictable
+  repercussion. This is not a second **files**: nothing in it is required to
+  change, and nothing in it is forbidden to change. Declare here, rather than
+  in **files**:
+  - the existing test suite(s) of a module the task declares in **files** —
+    `tests/lua/<module>_test.lua` in this repository, or the module's
+    counterpart suite elsewhere;
+  - the direct consumers named in the task's **checks** or **acceptance**: a
+    file that imports, calls, validates or wires the declared module and that
+    a rename, a signature change or a contract change necessarily touches.
+
+  A **may_change** path that changes is treated as declared, exactly like a
+  **files** path. Its absence from the diff is not a `missing_file`. A path
+  outside all three lists stays strictly forbidden: an undeclared change is
+  still blocking, so **may_change** never widens the scope. Do not use it as
+  a guess list for files you are merely unsure about: it carries repercussions
+  you can predict from the repository.
 - **unchanged_files** — the files whose acceptance requires them to stay
   unchanged. This is the counterpart of **files**: a file the task affects
   conceptually but must NOT modify belongs here, never in **files**. A file
-  appears in at most one of the two lists: listing a file in both is a
-  contradiction that blocks the task.
+  appears in at most one of the three lists — **files**, **may_change**,
+  **unchanged_files**: listing a file in two of them is a contradiction that
+  blocks the task.
 - **checks** — shell command lines that exit 0 only when the task is truly
   done. A check is a command, never a sentence: `test -f public/favicon.svg`,
   `grep -q '<svg' public/favicon.svg`, `npm run check`. If a criterion cannot
