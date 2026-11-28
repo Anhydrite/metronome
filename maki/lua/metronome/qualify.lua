@@ -311,9 +311,12 @@ function M.build_prompt(intent, context, opts)
   line("")
   line("Return exactly one JSON object with this shape:")
   line("")
-  line('{"tasks":[{"title":"...","intent":"...","files":["..."],"checks":["..."],"acceptance":["..."],"depends_on":["..."],"questions":[{"id":"q1","text":"..."}]}]}')
+  line('{"tasks":[{"title":"...","intent":"...","files":["..."],"unchanged_files":["..."],"checks":["..."],"acceptance":["..."],"depends_on":["..."],"questions":[{"id":"q1","text":"..."}]}]}')
   line("")
   line("Every task needs at least one file and at least one check.")
+  line("A file whose acceptance requires it to stay unchanged goes in "
+    .. "unchanged_files, never in files: files is exactly what the branch "
+    .. "must modify. A file appears in at most one of the two lists.")
   line("Declare depends_on for every cross-file contract: if a task's checks or "
     .. "acceptance name a file, route or payload another task produces, it must "
     .. "depend on that task. An undeclared edge runs both tasks together and "
@@ -440,6 +443,9 @@ function M.task_projection(task, opts)
   -- maki.json.encode writes an empty Lua table as `{}`, which the schema
   -- rejects where an array is required. Omit empty arrays instead: absence is
   -- legal, an object where an array belongs is not.
+  if type(task.unchanged_files) == "table" and #task.unchanged_files > 0 then
+    projection.unchanged_files = task.unchanged_files
+  end
   if type(task.depends_on) == "table" and #task.depends_on > 0 then
     projection.depends_on = task.depends_on
   end
@@ -643,6 +649,13 @@ function M.normalize(parsed, opts)
     if not acceptance then
       return nil, string.format("task %d: acceptance must be an array of non-empty strings", i)
     end
+    -- Files the task touches conceptually but must NOT modify. Kept optional:
+    -- a qualifier that omits it (or sends an empty list) yields no key at all,
+    -- because an empty Lua table would encode as `{}`, not `[]`.
+    local unchanged_files = optional_strings(raw.unchanged_files)
+    if not unchanged_files then
+      return nil, string.format("task %d: unchanged_files must be an array of non-empty strings", i)
+    end
     local depends_on = optional_strings(raw.depends_on)
     if not depends_on then
       return nil, string.format("task %d: depends_on must be an array of non-empty strings", i)
@@ -671,6 +684,9 @@ function M.normalize(parsed, opts)
       depends_on = depends_on,
       questions = questions,
     }
+    if #unchanged_files > 0 then
+      task.unchanged_files = unchanged_files
+    end
     if type(raw.id) == "string" and raw.id:match(ID_PATTERN) then
       task.id = raw.id
     end
@@ -915,6 +931,9 @@ function M.sheet_markdown(task)
     line("- Origin: " .. task.origin)
   end
   line("- Files: " .. table.concat(task.files or {}, ", "))
+  if task.unchanged_files and #task.unchanged_files > 0 then
+    line("- Unchanged (must not be modified): " .. table.concat(task.unchanged_files, ", "))
+  end
   line("- Checks: " .. table.concat(task.checks or {}, ", "))
   if task.depends_on and #task.depends_on > 0 then
     line("- Depends on: " .. table.concat(task.depends_on, ", "))
@@ -1091,6 +1110,9 @@ function M.apply(state, root, result, opts)
     if #acceptance > 0 then
       record.acceptance = acceptance
     end
+    if #(task.unchanged_files or {}) > 0 then
+      record.unchanged_files = task.unchanged_files
+    end
     if resolved_depends then
       record.depends_on = resolved_depends
     end
@@ -1197,13 +1219,28 @@ function M.apply(state, root, result, opts)
     }
     -- An empty Lua table encodes as `{}`, which the task schema rejects where
     -- an array is required: omit the field instead of writing an object.
-    local files = union("files")
+    local unchanged = union("unchanged_files")
+    local unchanged_set = {}
+    for _, value in ipairs(unchanged) do
+      unchanged_set[value] = true
+    end
+    -- A file belongs to at most one of the two lists: a file some subtask
+    -- requires unchanged is not a file the epic must change.
+    local files = {}
+    for _, value in ipairs(union("files")) do
+      if not unchanged_set[value] then
+        files[#files + 1] = value
+      end
+    end
     if #files > 0 then
       record.files = files
     end
     local checks = union("checks")
     if #checks > 0 then
       record.checks = checks
+    end
+    if #unchanged > 0 then
+      record.unchanged_files = unchanged
     end
 
     local epic_record, eerr = state.create(root, record)

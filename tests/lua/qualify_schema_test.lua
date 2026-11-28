@@ -57,6 +57,34 @@ return function()
   eq(full.depends_on and full.depends_on[1], "T-20261113-0001", "a non-empty depends_on is kept")
   eq(full.questions and full.questions[1].id, "q1", "non-empty questions are kept")
 
+  -- unchanged_files is emitted like depends_on: present when non-empty, absent
+  -- otherwise, and legal for the real schema.
+  local unchanged_proj = q.task_projection({
+    title = "t",
+    files = { "src/app.js" },
+    unchanged_files = { "tests/checks_test.lua" },
+    checks = { "c" },
+  })
+  eq(unchanged_proj.unchanged_files and unchanged_proj.unchanged_files[1], "tests/checks_test.lua",
+    "the projection keeps a non-empty unchanged_files")
+  eq(proj.unchanged_files, nil, "an empty unchanged_files is omitted from the projection")
+
+  local uok, uerr = q.validate_projection(unchanged_proj, { tmp_dir = validate_tmp })
+  eq(uok, true, "the real validator accepts a projection with unchanged_files: " .. tostring(uerr))
+  eq(uerr, nil, "unchanged_files is schema-legal")
+
+  local bad_unchanged = {
+    id = "T-20261114-abcd",
+    title = "t",
+    status = "draft",
+    files = { "f" },
+    unchanged_files = { "ok", 42 },
+    checks = { "c" },
+  }
+  local buok, buerr = q.validate_projection(bad_unchanged, { tmp_dir = validate_tmp })
+  eq(buok, nil, "the real validator rejects a non-string unchanged_files entry")
+  has(buerr or "", "unchanged_files", "the rejection names unchanged_files")
+
   -- validate_projection: fake validator ------------------------------------
 
   local okv, verr = q.validate_projection({ id = "T-20261114-abcd" }, {

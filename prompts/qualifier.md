@@ -12,6 +12,11 @@ For each task:
   so do not repeat the whole ask here.
 - **files** — the files you expect the work to touch. Be precise: two tasks
   whose file sets overlap cannot run in parallel.
+- **unchanged_files** — the files whose acceptance requires them to stay
+  unchanged. This is the counterpart of **files**: a file the task affects
+  conceptually but must NOT modify belongs here, never in **files**. A file
+  appears in at most one of the two lists: listing a file in both is a
+  contradiction that blocks the task.
 - **checks** — shell command lines that exit 0 only when the task is truly
   done. A check is a command, never a sentence: `test -f public/favicon.svg`,
   `grep -q '<svg' public/favicon.svg`, `npm run check`. If a criterion cannot
