@@ -3,7 +3,9 @@
 -- The implementer works from a sheet that declares the files in scope. This
 -- module is the last check before a pull request: the diff on the task branch
 -- must match that declaration. A declared file that did not change is a missing
--- change; a changed file nobody declared is scope creep. Both block.
+-- change; a file the sheet says may change is in scope whether or not it
+-- changed; a changed file nobody declared is scope creep. Missing and
+-- unexpected both block.
 --
 -- The repair turn is a loop, not a guess: the prompt names the missing and the
 -- unexpected files, an injected runner makes the change, and the diff is
@@ -64,19 +66,26 @@ end
 
 -- Compare the diff against the three lists a sheet can carry:
 --   * `declared` (files) must have changed;
+--   * `optional` (may_change) MAY change: a change there is declared, and its
+--     absence is not a missing declared file. The declared set is
+--     files ∪ may_change, so a may_change file is in scope either way;
 --   * `unchanged` (unchanged_files) must NOT have changed: a change there is a
 --     named violation, not merely an unexpected file;
 --   * any other changed file is an unexpected change (scope creep).
--- `overlap` records files that sit in both lists: a sheet contradiction that
--- analyze blocks on its own.
-function M.compare(declared, changed, unchanged)
+-- A file in more than one list is a sheet contradiction: `overlap` records the
+-- paths and `conflicts` the offending lists, which analyze blocks on its own.
+function M.compare(declared, changed, unchanged, may_change)
   local want = normalize_list(declared)
   local keep = normalize_list(unchanged)
   local got = normalize_list(changed)
+  local maybe = normalize_list(may_change)
 
-  local in_declared, in_changed, in_unchanged = {}, {}, {}
+  local in_declared, in_optional, in_changed, in_unchanged = {}, {}, {}, {}
   for _, path in ipairs(want) do
     in_declared[path] = true
+  end
+  for _, path in ipairs(maybe) do
+    in_optional[path] = true
   end
   for _, path in ipairs(got) do
     in_changed[path] = true
@@ -85,15 +94,29 @@ function M.compare(declared, changed, unchanged)
     in_unchanged[path] = true
   end
 
-  local missing, unexpected, touched, violations, overlap = {}, {}, {}, {}, {}
+  -- The declared set is files ∪ may_change: a may_change file is in scope, so
+  -- a change there is never unexpected and its absence is never missing.
+  local declared_set = {}
+  for _, list in ipairs({ want, maybe }) do
+    for _, path in ipairs(list) do
+      declared_set[path] = true
+    end
+  end
+  local declared_union = {}
+  for path in pairs(declared_set) do
+    declared_union[#declared_union + 1] = path
+  end
+  table.sort(declared_union)
+
+  local missing, unexpected, touched, violations = {}, {}, {}, {}
   for _, path in ipairs(want) do
-    if in_changed[path] then
-      touched[#touched + 1] = path
-    else
+    if not in_changed[path] then
       missing[#missing + 1] = path
     end
-    if in_unchanged[path] then
-      overlap[#overlap + 1] = path
+  end
+  for _, path in ipairs(declared_union) do
+    if in_changed[path] then
+      touched[#touched + 1] = path
     end
   end
   for _, path in ipairs(keep) do
@@ -102,8 +125,40 @@ function M.compare(declared, changed, unchanged)
     end
   end
   for _, path in ipairs(got) do
-    if not in_declared[path] and not in_unchanged[path] then
+    if not declared_set[path] and not in_unchanged[path] then
       unexpected[#unexpected + 1] = path
+    end
+  end
+
+  -- Contradictions: a path present in more than one of the three lists. The
+  -- lists are named in the canonical order files, may_change, unchanged_files,
+  -- so the two-list message keeps its historical wording.
+  local overlap, conflicts = {}, {}
+  local all = {}
+  for _, list in ipairs({ want, maybe, keep }) do
+    for _, path in ipairs(list) do
+      all[path] = true
+    end
+  end
+  local paths = {}
+  for path in pairs(all) do
+    paths[#paths + 1] = path
+  end
+  table.sort(paths)
+  for _, path in ipairs(paths) do
+    local lists = {}
+    if in_declared[path] then
+      lists[#lists + 1] = "files"
+    end
+    if in_optional[path] then
+      lists[#lists + 1] = "may_change"
+    end
+    if in_unchanged[path] then
+      lists[#lists + 1] = "unchanged_files"
+    end
+    if #lists > 1 then
+      overlap[#overlap + 1] = path
+      conflicts[path] = lists
     end
   end
 
@@ -113,16 +168,34 @@ function M.compare(declared, changed, unchanged)
     touched = touched,
     violations = violations,
     overlap = overlap,
-    declared = want,
+    conflicts = conflicts,
+    declared = declared_union,
+    files = want,
+    optional = maybe,
     unchanged = keep,
     changed = got,
   }
 end
 
+-- The message a contradictory path deserves: it names the path and the lists
+-- it sits in, so the implementer knows which declaration to drop.
+local function contradiction_message(path, lists)
+  lists = type(lists) == "table" and lists or {}
+  if #lists == 2 then
+    return "file " .. path .. " is declared in both " .. lists[1] .. " and " .. lists[2]
+  end
+  if #lists > 2 then
+    return "file " .. path .. " is declared in all three lists: "
+      .. table.concat(lists, ", ")
+  end
+  return "file " .. path .. " is declared in overlapping lists"
+end
+
 local function empty_comparison()
   return {
     missing = {}, unexpected = {}, touched = {}, violations = {}, overlap = {},
-    declared = {}, unchanged = {}, changed = {},
+    conflicts = {}, declared = {}, files = {}, optional = {}, unchanged = {},
+    changed = {},
   }
 end
 
@@ -219,7 +292,8 @@ local CONVERGENCE_CAUSES = {
   },
 }
 
--- Compare the sheet's declared files and unchanged files to the branch diff.
+-- Compare the sheet's declared files, may_change files and unchanged files to
+-- the branch diff.
 --
 -- A task that declares nothing has nothing to compare: a sheet without files is
 -- a qualification problem, not a convergence one, so it passes here.
@@ -228,8 +302,10 @@ function M.analyze(task, worktree, base, opts)
   task = type(task) == "table" and task or {}
 
   local declared = type(task.files) == "table" and task.files or {}
+  local optional = type(task.may_change) == "table" and task.may_change or {}
   local unchanged = type(task.unchanged_files) == "table" and task.unchanged_files or {}
-  if #normalize_list(declared) == 0 and #normalize_list(unchanged) == 0 then
+  if #normalize_list(declared) == 0 and #normalize_list(optional) == 0
+    and #normalize_list(unchanged) == 0 then
     return { ok = true, findings = {}, comparison = empty_comparison(), stat = "" }
   end
 
@@ -243,7 +319,7 @@ function M.analyze(task, worktree, base, opts)
     return nil, serr
   end
 
-  local comparison = M.compare(declared, changed, unchanged)
+  local comparison = M.compare(declared, changed, unchanged, optional)
   local findings = {}
   for _, path in ipairs(comparison.missing) do
     findings[#findings + 1] = {
@@ -273,7 +349,7 @@ function M.analyze(task, worktree, base, opts)
     findings[#findings + 1] = {
       severity = "blocking",
       rule = "contradictory_file",
-      message = "file " .. path .. " is declared in both files and unchanged_files",
+      message = contradiction_message(path, comparison.conflicts[path]),
       file = path,
     }
   end
@@ -332,7 +408,14 @@ function M.prompt(task, sheet, analysis, opts)
   line("")
   line("## Declared files")
   line("")
-  bullets(out, comparison.declared or {}, function(path) return path end, "- (none declared)")
+  bullets(out, comparison.files or comparison.declared or {}, function(path) return path end,
+    "- (none declared)")
+  line("")
+  line("## Optional (may change)")
+  line("")
+  bullets(out, comparison.optional or {}, function(path)
+    return "file " .. path .. " may change"
+  end, "- (none)")
   line("")
   line("## Unchanged (must not be modified)")
   line("")
@@ -366,6 +449,7 @@ function M.prompt(task, sheet, analysis, opts)
   line("- Add the missing changes, or move the file to `unchanged_files` if the task requires it to stay unchanged.")
   line("- Revert any change to a file listed as unchanged: those files must not be modified.")
   line("- Revert the unexpected changes, or stop and report why they are necessary.")
+  line("- If an unexpected change is genuinely required, stop and report it: declare it in files or may_change, never widen the scope on your own.")
   line("- Stay inside the declared files: do not widen the scope on your own.")
   line("- Commit with a conventional message that says what changed and why.")
   line("- Do not edit the checks or the rules.")
