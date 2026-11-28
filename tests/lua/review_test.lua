@@ -469,6 +469,24 @@ return function()
   eq(after_prot.status, "changes_requested", "a protected path asks for changes")
   eq(after_prot.review and after_prot.review.findings[1].rule, "protected_path", "the protected finding is stored")
 
+  -- A narrowed gating threshold never weakens a protected finding: the
+  -- protected change stays blocking even when the configured set omits it.
+  for _, narrowed in ipairs({ { "minor" }, { "major" } }) do
+    local wt_narrow, id_narrow = seed_worktree({ ["review-rules.md"] = "# rules\n" })
+    make_task(id_narrow)
+    local narrow_ran = false
+    local narrow_result = review.review(review_opts(id_narrow, wt_narrow, function()
+      narrow_ran = true
+      return { ok = true, text = CLEAN }
+    end, { gating_severities = narrowed }))
+    local label = "gating_severities={" .. table.concat(narrowed, ",") .. "}"
+    eq(narrow_ran, false, "the runner is never called for a protected path (" .. label .. ")")
+    eq(narrow_result.approved, nil, "a protected path never approves (" .. label .. ")")
+    eq(narrow_result.changes_requested, true, "a protected path still asks for changes (" .. label .. ")")
+    eq(state.load(root).tasks[id_narrow].status, "changes_requested",
+      "a protected path still transitions with a narrowed threshold (" .. label .. ")")
+  end
+
   -- review: the branch moved during the review -------------------------------
 
   local wt_move, id_move, sha_move = seed_worktree({ ["src/move.lua"] = "return 4\n" })

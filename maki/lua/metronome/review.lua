@@ -898,6 +898,17 @@ local function apply_verdict(opts, task_id, root, round, max_rounds, findings,
   result.sha = sha
 
   local gating = gating_set(opts)
+  if type(extra) == "table" and extra.protected == true and not gating.blocking then
+    -- A protected change is always blocking, whatever the configured threshold
+    -- says. A narrowed `gating_severities` must never approve a change to a
+    -- protected path: widen a copy of the set rather than touching the default.
+    local widened = {}
+    for name, enabled in pairs(gating) do
+      widened[name] = enabled
+    end
+    widened.blocking = true
+    gating = widened
+  end
   local current, fresh = assess(findings, previous_findings, gating)
 
   if #current == 0 then
