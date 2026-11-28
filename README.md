@@ -172,7 +172,7 @@ metronome/
 ├── schemas/               # config, task and event contracts
 ├── templates/             # config.toml, deploy.md, review-rules.md
 ├── scripts/               # install, validate, e2e
-├── tests/                 # Lua, shell and end-to-end tests
+├── tests/                 # Lua, shell, end-to-end and the 16-task stress harness
 ├── docs/                  # architecture, configuration, spike notes
 └── system-prompt.md       # the operating manual
 ```
@@ -185,6 +185,12 @@ metronome/
 ./scripts/e2e-shop.sh   # e-commerce scenario: products, accounts, orders, retry loop
 ./scripts/e2e-tmux.sh   # realistic proof: a real repo, a tmux session, a deployed task
 tests/run-lua.sh        # Lua unit and integration suite
+tests/stress16.sh       # real 16-task run + simulated-loss control (invoked explicitly)
+tests/loss-verifier-selftest.sh  # T0: prove the loss verifier detects a simulated loss
 ```
 
 `scripts/validate.sh` refuses drift between `roles.lua`, the prompts, the config schema and the template. `scripts/e2e.sh` creates a throwaway repo, a bare remote and a fake `gh`, then drives init, submit, questions, implementation, review, merge, deploy, resume and the protected-path guard end to end.
+
+`tests/stress16.sh` is the 16-task loss harness: it runs 16 tasks on one shared base, drives them through `tests/e2e/stress_driver.lua` and verifies the fresh final base with `tests/loss_verify.py` against `tests/stress16/plan.json`. It proves the union invariant — every change a task asked for is present in the final base, a shared file holds the union of every task's changes (never one task overwriting another at a rebase or squash), and no file or hunk disappears unless a task explicitly asked for it. Any loss fails the harness by naming the task, the file and the hunk. It is a standalone test, invoked explicitly outside `scripts/validate.sh` (like `tests/parallel-harness.sh`), so validation never runs 16 extra worktrees.
+
+`tests/loss-verifier-selftest.sh` is the T0 that runs first: it proves the verifier detects a simulated loss — a marker line removed, a shared hunk overwritten, a created file deleted — before the verifier is trusted on the real run. A negative control that passes is treated as a harness failure.
