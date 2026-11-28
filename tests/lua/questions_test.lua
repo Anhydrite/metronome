@@ -346,6 +346,12 @@ return function()
     "named_paths normalizes ./ and backslashes like converge.normalize_path")
   eq(#questions.named_paths("v1.2, https://exemple/x.y, /etc/passwd, ../hors.lua, --flag/x"), 0,
     "named_paths rejects an extensionless token, a URL, an absolute path, a parent path and a flag path")
+  eq(table.concat(questions.named_paths("Modifiez `docs/configuration.md`."), ","),
+    "docs/configuration.md",
+    "named_paths keeps a backticked path that ends the sentence (period after the backtick)")
+  eq(table.concat(questions.named_paths("Reportez la règle dans (`docs/configuration.md`)."), ","),
+    "docs/configuration.md",
+    "named_paths keeps a backticked path wrapped in parentheses and ended by a period")
   eq(#questions.named_paths("une phrase en français, sans chemin"), 0,
     "named_paths finds nothing in prose")
   eq(#questions.named_paths(nil), 0, "named_paths on nil is empty")

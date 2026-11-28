@@ -50,12 +50,19 @@ end
 
 -- Prose wraps a path in delimiters: backticks, commas, colons, semicolons,
 -- quotes, parentheses, a final full stop. Strip them from both ends so
--- "`docs/x.md`," is the path, not the punctuation around it.
+-- "`docs/x.md`," is the path, not the punctuation around it. The stripping
+-- loops until nothing changes because the delimiters interleave: in
+-- "`docs/x.md`." the period hides the trailing backtick, so one pass leaves
+-- "docs/x.md`" and the extension check downstream then drops the path.
 local function strip_prose(token)
   local text = trim(token)
-  text = text:gsub("^[`'\",;:()%[%]]+", "")
-  text = text:gsub("[`'\",;:()%[%]]+$", "")
-  text = text:gsub("%.$", "")
+  local previous
+  repeat
+    previous = text
+    text = text:gsub("^[`'\",;:()%[%]]+", "")
+    text = text:gsub("[`'\",;:()%[%]]+$", "")
+    text = text:gsub("%.$", "")
+  until text == previous
   return text
 end
 
