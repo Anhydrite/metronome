@@ -690,11 +690,27 @@ end
 -- Journal one note, never raising: a tick that crashed must leave a trace an
 -- external verifier can find, and a journal that cannot take the note must not
 -- turn the crash into a second one.
-local function journal_crash(state, root, text)
+--
+-- The note is scoped to the task the tick was working on when it raised. A
+-- `note` is a task-scoped event in the journal (`schemas/event.schema.json`),
+-- so it must carry a `task_id`: an unscoped note would be rejected by the
+-- schema and dropped by `state.replay`, which is exactly the silent gap the
+-- trace exists to close. When no task is in flight yet (the crash happened
+-- while loading the projection) there is nothing to scope the note to: the
+-- incident is reported by the returned result and the runtime log instead of
+-- writing a schema-invalid line.
+local function journal_crash(state, root, text, task_id)
   if type(state) ~= "table" or type(state.append) ~= "function" then
     return false
   end
-  local ok = pcall(state.append, root, { kind = "note", text = text })
+  if not is_non_empty(task_id) then
+    return false
+  end
+  local ok = pcall(state.append, root, {
+    kind = "note",
+    task_id = task_id,
+    text = text,
+  })
   return ok and true or false
 end
 
@@ -777,6 +793,23 @@ local function tick_once(opts)
 
   if opts.apply ~= false then
     for _, task in ipairs(started) do
+      -- Remember the task in flight so a raise below can be journaled on its
+      -- scope (a `note` needs a `task_id`); `M.tick` reads this on a crash.
+      if type(opts._trace) == "table" then
+        opts._trace.task_id = task.id
+      end
+      -- A review escalation retried by the tick is granted the same fresh
+      -- review round budget the runtime's scheduled retry grants: without the
+      -- reset the new attempt would escalate again on its very first round.
+      -- A refused grant is not fatal — the bounded retry still escalates, so
+      -- the task can never loop — and the transition below carries on.
+      if retry_ids[task.id] and type(task.failure) == "table"
+        and task.failure.cause == "review_escalated" then
+        local reset = review_reset(task, opts)
+        if reset then
+          apply_review_reset(state, root, { id = task.id, review_reset = reset })
+        end
+      end
       local phase = "implement"
       if retry_ids[task.id] and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
         phase = task.failure.phase
@@ -829,14 +862,23 @@ end
 -- a dry run use.
 --
 -- A tick is the loop's heartbeat: nothing a step raises may escape it. A raise
--- is caught, journaled as a note (so an external verifier sees the scheduler
--- hit an incident instead of guessing from a silent stop) and returned as a
--- failed result — the loop reads `ok = false`, logs it and runs the next tick.
--- The tasks are untouched: an exception is a defect of the step, never a
--- verdict on the work in flight, so no task is failed for it.
+-- is caught, journaled as a note on the task in flight (so an external verifier
+-- sees the scheduler hit an incident instead of guessing from a silent stop)
+-- and returned as a failed result — the loop reads `ok = false`, logs it and
+-- runs the next tick. The tasks are untouched: an exception is a defect of the
+-- step, never a verdict on the work in flight, so no task is failed for it.
 function M.tick(opts)
   opts = type(opts) == "table" and opts or {}
-  local ok, result = pcall(tick_once, opts)
+  -- A private trace the body fills as it walks the tasks: it is how a raise
+  -- knows which task to scope the incident note to. The caller's table is
+  -- copied, never mutated.
+  local trace = {}
+  local call = {}
+  for key, value in pairs(opts) do
+    call[key] = value
+  end
+  call._trace = trace
+  local ok, result = pcall(tick_once, call)
   if ok and type(result) == "table" then
     return result
   end
@@ -847,12 +889,13 @@ function M.tick(opts)
     message = tostring(result)
   end
   local text = "scheduler tick crashed: " .. message
-  local journaled = journal_crash(opts.state, opts.root, text)
+  local journaled = journal_crash(opts.state, opts.root, text, trace.task_id)
   return {
     ok = false,
     error = text,
     caught = true,
     journaled = journaled,
+    task_id = trace.task_id,
     started = {},
     skipped = {},
     stalled = {},

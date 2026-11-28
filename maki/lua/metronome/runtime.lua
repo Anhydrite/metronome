@@ -3809,6 +3809,32 @@ function M.new(deps)
       -- The marker carries no `cancel`: it only proves the task is live.
       local marker = { automatic_retry = true }
       task_handles[task_id] = marker
+      -- A review escalation's remedy is a fresh review round budget, exactly
+      -- like a human relaunch: retrying the same attempt with the counter
+      -- already spent would escalate again on its very first round, spending
+      -- every attempt of the budget on an empty loop. `recover` owns the reset,
+      -- so the automatic and the human retry grant it in the same words, and
+      -- the reset lands before the task crosses to `running` (the next review
+      -- must compute round 1, not round 4).
+      if cause == "review_escalated" then
+        local rec = recover_module()
+        if rec and type(rec.review_budget_reset) == "function" then
+          local loaded_now = deps.state.load(paths.root)
+          local review_task = loaded_now and loaded_now.tasks and loaded_now.tasks[task_id]
+          local reset_ok, reset = pcall(rec.review_budget_reset, review_task)
+          if reset_ok and type(reset) == "table" then
+            pcall(deps.state.set_fields, paths.root, task_id, { review = reset.review })
+            if type(deps.state.append) == "function" then
+              pcall(deps.state.append, paths.root, {
+                kind = "note",
+                task_id = task_id,
+                text = reset.note,
+              })
+            end
+            log(paths, "task " .. tostring(task_id) .. ": " .. tostring(reset.note))
+          end
+        end
+      end
       -- The legal `failed -> running` edge is the resume: it also settles the
       -- attempt deadline so the next failure counts from this attempt. The
       -- dispatch also clears any residual wait atomically with the move.

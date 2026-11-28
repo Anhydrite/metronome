@@ -6,9 +6,10 @@
 --     positive backoff while the attempt budget is not spent — including a red
 --     check and a conflict, which used to escalate on the first failure and
 --     leave an autonomous run waiting on a human;
---   * only a spent budget (or a terminal cause: auth, nothing to commit, a
---     review escalation) escalates, with the cause, the remedy and the
---     attempts/max count in the message;
+--   * only a spent budget (or a terminal cause: auth, nothing to commit)
+--     escalates, with the cause, the remedy and the attempts/max count in the
+--     message; a review escalation is repaired by a retry that grants a fresh
+--     review round budget, like a human relaunch does;
 --   * each automatic retry appends a journal note naming the task id, the typed
 --     cause, the attempt number and the delay, so an external verifier can
 --     prove a retry really happened;
@@ -59,7 +60,7 @@ return function()
   end
 
   -- Terminal causes never retry; everything else does, with a positive backoff.
-  local terminal = { auth = true, nothing_to_commit = true, review_escalated = true }
+  local terminal = { auth = true, nothing_to_commit = true }
   for _, sample in ipairs(samples) do
     local cause, err = sample[1], sample[2]
     local diagnosis = recover.classify(err)
@@ -80,15 +81,29 @@ return function()
     end
   end
 
-  -- The two causes that used to be dead ends are explicitly retried.
-  for _, cause in ipairs({ "checks_failed", "conflict" }) do
-    local err = cause == "checks_failed"
-      and "checks failed: bash tests/run-lua.sh exited 1"
-      or "CONFLICT (content): Merge conflict in maki/init.lua"
+  -- The causes that used to be dead ends are explicitly retried: a red check,
+  -- a conflict, an inexplicable failure and a review escalation (whose retry
+  -- grants a fresh review round budget, applied by the runtime).
+  local dead_ends = {
+    { "checks_failed", "checks failed: bash tests/run-lua.sh exited 1" },
+    { "conflict", "CONFLICT (content): Merge conflict in maki/init.lua" },
+    { "unknown", "the model said something strange" },
+    { "review_escalated", "review escalated after 3 round(s)" },
+  }
+  for _, sample in ipairs(dead_ends) do
+    local cause, err = sample[1], sample[2]
     local decision = recover.policy(recover.record(err, nil, { now = 0 }), { now = 0 })
     eq(decision.action, "auto_retry", cause .. " is retried under the unified policy")
     eq(decision.delay_secs, 30, cause .. " waits the policy's first backoff")
   end
+  -- A review escalation hits the same bound as every other cause, so it can
+  -- never loop for ever: the third attempt is the escalation to a human.
+  local escalated = recover.record("review escalated after 3 round(s)", nil,
+    { now = 0, max_attempts = 3 })
+  escalated.attempts = 3
+  local escalated_decision = recover.policy(escalated, { now = 0, max_attempts = 3 })
+  eq(escalated_decision.action, "human", "a spent review escalation escalates to a human")
+  has(escalated_decision.reason, "3/3", "the escalation names the spent budget")
 
   -- A structured conflict — the shape a merge/rebase failure really has — is
   -- retried too, so a repairable conflict never reaches a human first.
@@ -126,13 +141,25 @@ return function()
   has(escalation, "3/3", "the escalation names the attempts/max count")
   eq(escalation:find("\n", 1, true), nil, "the escalation stays on one line")
 
-  -- The conservative decision entry point is unchanged for its own callers, and
-  -- opts into the same policy when asked: one authority, two entry points.
+  -- `policy` is the one authority the scheduler acts on; `decide` runs it when
+  -- the caller asks (`unified = true`) and keeps its historical conservative
+  -- verdict otherwise, a contract pinned by `recover_test.lua` and
+  -- `review_test.lua` (a structured conflict, an unknown and a review
+  -- escalation escalate at once there). The two never disagree on the unified
+  -- path, so `pipeline.retryable` and `runtime.handle_failure` — which both
+  -- read `policy` — see exactly the decisions asserted above.
   local red = recover.record("checks failed: bash tests/run-lua.sh exited 1", nil, { now = 0 })
   eq(recover.decide(red, { now = 0 }).action, "human",
     "the conservative decision still escalates an old-style record")
   eq(recover.decide(red, { now = 0, unified = true }).action, "auto_retry",
     "decide(unified = true) runs the unified policy")
+  local structured_conflict = recover.record({
+    conflict = true,
+    conflict_files = { "maki/lua/metronome/runtime.lua" },
+    base = "origin/master",
+  }, nil, { now = 0 })
+  eq(recover.decide(structured_conflict, { now = 0, unified = true }).action, "auto_retry",
+    "decide(unified = true) retries a conflict, the cause the conservative path escalates")
   eq(recover.policy(red, { now = 0 }).action,
     recover.decide(red, { now = 0, unified = true }).action,
     "policy and decide(unified) agree")
@@ -147,19 +174,35 @@ return function()
 
   -- 3. pipeline.tick never lets an exception escape ------------------------
 
-  local notes = {}
+  -- A `note` is a task-scoped journal event (`schemas/event.schema.json`), so
+  -- an incident note must carry a `task_id` or the schema rejects it and
+  -- `state.replay` drops it — the very silent gap the trace exists to close.
+  local crash_root = tmp_root("recover-policy-crash")
+  state.create(crash_root, {
+    id = "T-20261128-0005z",
+    title = "crashes while starting",
+    status = "ready",
+    files = { "src/z.lua" },
+  })
+  local crash_notes = {}
+  local real_load = state.load
   local crashing = {
-    load = function()
+    load = function(root)
+      return real_load(root)
+    end,
+    transition = function()
       error("state exploded")
     end,
     append = function(_root, event)
-      notes[#notes + 1] = event
+      crash_notes[#crash_notes + 1] = event
       return {}
     end,
   }
   local tick_ok, tick_result = pcall(pipeline.tick, {
     state = crashing,
-    root = "/nonexistent-root",
+    root = crash_root,
+    stall = false,
+    max_parallel = 1,
     apply = true,
   })
   eq(tick_ok, true, "a raising step does not escape pipeline.tick")
@@ -168,10 +211,40 @@ return function()
   eq(tick_result and tick_result.caught, true, "the tick says the exception was caught")
   has(tostring(tick_result and tick_result.error), "state exploded",
     "the result names what raised")
-  eq(#notes, 1, "the crash is journaled as one note")
-  has(tostring(notes[1] and notes[1].text), "scheduler tick crashed",
+  eq(tick_result and tick_result.task_id, "T-20261128-0005z",
+    "the crash result names the task that was in flight")
+  eq(#crash_notes, 1, "the crash is journaled as one note")
+  has(tostring(crash_notes[1] and crash_notes[1].text), "scheduler tick crashed",
     "the journal note names the scheduler crash")
-  eq(notes[1] and notes[1].kind, "note", "the crash is a note event")
+  eq(crash_notes[1] and crash_notes[1].kind, "note", "the crash is a note event")
+  eq(crash_notes[1] and crash_notes[1].task_id, "T-20261128-0005z",
+    "the crash note is scoped to the task in flight, so the schema accepts it")
+
+  -- A crash before any task is known (the projection cannot even be loaded) has
+  -- nothing to scope a note to: the tick writes no schema-invalid line, and the
+  -- incident is carried by the returned result instead — the loop logs
+  -- `test_result.error` and runs the next tick, so it is still visible.
+  local blind_notes = {}
+  local blind = {
+    load = function()
+      error("state exploded")
+    end,
+    append = function(_root, event)
+      blind_notes[#blind_notes + 1] = event
+      return {}
+    end,
+  }
+  local blind_ok, blind_result = pcall(pipeline.tick, {
+    state = blind,
+    root = "/nonexistent-root",
+    apply = true,
+  })
+  eq(blind_ok, true, "a crash with no task in flight does not escape the tick")
+  eq(blind_result and blind_result.caught, true, "the blind crash is caught")
+  eq(#blind_notes, 0, "no unscoped, schema-invalid note is written")
+  eq(blind_result and blind_result.journaled, false, "the result says nothing was journaled")
+  has(tostring(blind_result and blind_result.error), "state exploded",
+    "the returned incident still names what raised")
 
   -- A dispatch that raises is contained as well: the tick still succeeds.
   local dispatch_root = tmp_root("recover-policy-dispatch")
@@ -403,7 +476,8 @@ return function()
         write_report = function() end,
       },
       converge = { run = function() return { ok = true } end },
-      review = { review = function() return { ok = true, approved = true } end },
+      review = overrides.review
+        or { review = function() return { ok = true, approved = true } end },
       git = {
         pr_open = function() return { number = 1, url = "u", state = "open" } end,
         push = function() return { ok = true } end,
@@ -574,6 +648,71 @@ return function()
   eq(type(stuck_feedback), "string", "the retried implementer gets the checks report")
   has(tostring(stuck_feedback), "tests/run-lua.sh",
     "the feedback names the failing check command")
+
+  -- 6d. A review escalation is an automatic retry too, and that retry grants
+  --     the fresh review round budget its remedy requires: retrying with the
+  --     counter already spent would escalate again on the very first round and
+  --     burn every attempt for nothing.
+  local escalation_record = {
+    id = "T-20261128-0005c1", status = "ready", title = "review escalated",
+    checks = { "true" }, branch = "metronome/h", worktree = "/tmp/wt-h",
+    review = { round = 3, max_rounds = 3, commit_sha = "abcdef1",
+      findings = { { severity = "blocking", message = "still broken" } } },
+  }
+  local escalation_notes = {}
+  local escalation_deferred = {}
+  local rt_escalation = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    escalation_record, escalation_notes, {
+      deferred = escalation_deferred,
+      -- The turn has to reach the review phase: the earlier steps succeed, the
+      -- review is what escalates.
+      implement = {
+        run = function()
+          return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = {
+        verify = function() return { ok = true } end,
+        write_report = function() end,
+      },
+      review = {
+        review = function()
+          return { ok = false, escalated = true, round = 3 }
+        end,
+      },
+    })
+  rt_escalation.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_escalation.run_pending()
+  eq(escalation_record.failure and escalation_record.failure.cause, "review_escalated",
+    "a review escalation is a typed review_escalated failure")
+  eq(#escalation_deferred, 1, "a review escalation schedules one automatic retry")
+  local escalation_retry_note
+  for _, event in ipairs(escalation_notes) do
+    if tostring(event.text or ""):find("automatic retry:", 1, true)
+      and tostring(event.text or ""):find("cause=review_escalated", 1, true) then
+      escalation_retry_note = event
+    end
+  end
+  eq(type(escalation_retry_note), "table", "the review retry is journaled")
+  eq(escalation_retry_note and escalation_retry_note.task_id, "T-20261128-0005c1",
+    "the review retry note names the task")
+  -- Run the deferred retry: the review budget is reset before the task crosses
+  -- back to `running`, in the same gesture as a human relaunch.
+  escalation_deferred[1].fn()
+  eq(escalation_record.review and escalation_record.review.round, 0,
+    "the automatic review retry grants a fresh review round budget")
+  eq(escalation_record.review and escalation_record.review.max_rounds, 3,
+    "the automatic review retry keeps the configured review budget")
+  local reset_note
+  for _, event in ipairs(escalation_notes) do
+    if tostring(event.text or ""):find("review.round 3 -> 0", 1, true) then
+      reset_note = event
+    end
+  end
+  eq(type(reset_note), "table", "the review budget reset is journaled")
+  eq(reset_note and reset_note.task_id, "T-20261128-0005c1",
+    "the reset note names the task")
 
   maki.session.notify = saved_notify
   maki.session.prompt = saved_prompt
