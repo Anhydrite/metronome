@@ -36,6 +36,94 @@ local function sorted_keys(map)
   return keys
 end
 
+-- named_paths ---------------------------------------------------------------
+
+-- Normalise a path the way converge.normalize_path does, so a path extracted
+-- from an answer matches the sheet and the diff byte for byte. Duplicated here
+-- on purpose: questions runs before convergence and must not depend on it.
+local function normalize_path(path)
+  local text = trim(path)
+  text = text:gsub("\\", "/")
+  text = text:gsub("^%./", "")
+  return text
+end
+
+-- Prose wraps a path in delimiters: backticks, commas, colons, semicolons,
+-- quotes, parentheses, a final full stop. Strip them from both ends so
+-- "`docs/x.md`," is the path, not the punctuation around it. The stripping
+-- loops until nothing changes because the delimiters interleave: in
+-- "`docs/x.md`." the period hides the trailing backtick, so one pass leaves
+-- "docs/x.md`" and the extension check downstream then drops the path.
+local function strip_prose(token)
+  local text = trim(token)
+  local previous
+  repeat
+    previous = text
+    text = text:gsub("^[`'\",;:()%[%]]+", "")
+    text = text:gsub("[`'\",;:()%[%]]+$", "")
+    text = text:gsub("%.$", "")
+  until text == previous
+  return text
+end
+
+-- The repository paths an answer names.
+--
+-- A constraining answer often imposes files that the sheet never declared, and
+-- the implementer changes them. Extracting them here, at the moment the answer
+-- is recorded, keeps the declaration and the diff in step: nothing widens later
+-- and nothing silently tolerates scope creep.
+--
+-- A token is a plausible path when, once normalised, it carries a "/" and its
+-- last segment has a dotted extension. URLs, absolute paths, parent paths and
+-- flag-like tokens are rejected. No disk existence is required: an answer often names a file to
+-- create. Result is normalised, deduplicated and sorted.
+function M.named_paths(text)
+  local out = {}
+  if type(text) ~= "string" then
+    return out
+  end
+  local seen = {}
+  for raw in text:gmatch("%S+") do
+    local path = normalize_path(strip_prose(raw))
+    if path:find("/", 1, true)
+      and not path:find("://", 1, true)
+      and path:sub(1, 1) ~= "/"
+      and not path:find("..", 1, true) then
+      local last = path:match("([^/]+)$") or path
+      if last:find("%.[A-Za-z][A-Za-z0-9]*$") then
+        if path ~= "" and not seen[path] then
+          seen[path] = true
+          out[#out + 1] = path
+        end
+      end
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+-- Union of the declared files and the paths a batch of answers named. The
+-- declared order is preserved (a re-named file must not reorder the sheet) and
+-- new paths are appended sorted; `added` is exactly the new ones.
+local function widen_files(declared, named)
+  local union, seen, added = {}, {}, {}
+  for _, item in ipairs(type(declared) == "table" and declared or {}) do
+    local path = normalize_path(item)
+    if path ~= "" and not seen[path] then
+      seen[path] = true
+      union[#union + 1] = path
+    end
+  end
+  for _, path in ipairs(named) do
+    if not seen[path] then
+      seen[path] = true
+      union[#union + 1] = path
+      added[#added + 1] = path
+    end
+  end
+  return union, added
+end
+
 -- dedup_key ----------------------------------------------------------------
 
 -- Two questions are the same question when they read the same once case,
@@ -245,6 +333,12 @@ end
 -- that cannot be written fails the call — an answer applied in the journal but
 -- invisible in the sheet is worse than a refused answer, because the
 -- implementer reads only the sheet.
+--
+-- A constraining answer also widens the task: every repository path it names is
+-- appended to `files` in the same field event that carries the answers, and the
+-- widening is journaled as a `note` (prefix `files_widened:`) plus a runtime.log
+-- line. The reloaded sheet therefore lists the widened declaration before the
+-- implementer reads it.
 function M.answer(state, root, answers, opts)
   opts = opts or {}
   if type(state) ~= "table"
@@ -322,10 +416,34 @@ function M.answer(state, root, answers, opts)
   local now = opts.now or now_iso()
   local applied = 0
   local affected = {}
+  local widened = {}
   for _, task_id in ipairs(sorted_keys(updates)) do
     local task = loaded.tasks[task_id]
     if type(task) == "table" then
       local wanted = updates[task_id]
+
+      -- Extract the paths each answer names BEFORE the write, so the widened
+      -- declaration lands in the same field event as the answers: one
+      -- transition, no half-applied state. The set is per task (an answer
+      -- shared by several sources widens each of them) and per question (the
+      -- note and the log line name which answer added what).
+      local named_by_question = {}
+      local all_named, seen_named = {}, {}
+      for _, question_id in ipairs(sorted_keys(wanted)) do
+        local paths = M.named_paths(wanted[question_id])
+        if #paths > 0 then
+          named_by_question[question_id] = paths
+        end
+        for _, path in ipairs(paths) do
+          if not seen_named[path] then
+            seen_named[path] = true
+            all_named[#all_named + 1] = path
+          end
+        end
+      end
+      table.sort(all_named)
+      local files, added = widen_files(task.files, all_named)
+
       local updated = {}
       local wrote = 0
       for position, question in ipairs(task.questions or {}) do
@@ -349,7 +467,11 @@ function M.answer(state, root, answers, opts)
         updated[#updated + 1] = copy
       end
       if wrote > 0 then
-        local wrote_ok, saved, serr = pcall(state.set_fields, root, task_id, { questions = updated })
+        local fields = { questions = updated }
+        if #added > 0 then
+          fields.files = files
+        end
+        local wrote_ok, saved, serr = pcall(state.set_fields, root, task_id, fields)
         if not wrote_ok then
           return nil, "cannot write questions for " .. task_id .. ": " .. tostring(saved)
         end
@@ -358,6 +480,39 @@ function M.answer(state, root, answers, opts)
         end
         applied = applied + wrote
         affected[#affected + 1] = task_id
+
+        -- Journal and log each widening, one entry per question that added
+        -- paths. The note is the typed trace the UI reads; the runtime.log line
+        -- is the operator's. Both are best-effort: a missing note must not
+        -- undo an answer already in the journal.
+        if #added > 0 then
+          local added_set = {}
+          for _, path in ipairs(added) do
+            added_set[path] = true
+          end
+          widened[task_id] = added
+          for _, question_id in ipairs(sorted_keys(named_by_question)) do
+            local question_added = {}
+            for _, path in ipairs(named_by_question[question_id]) do
+              if added_set[path] then
+                question_added[#question_added + 1] = path
+              end
+            end
+            if #question_added > 0 then
+              pcall(state.append, root, {
+                kind = "note",
+                task_id = task_id,
+                text = string.format(
+                  "files_widened: %s added %s", question_id, table.concat(question_added, ", ")
+                ),
+              })
+              pcall(fs.append, fs.joinpath(root, "runtime.log"), string.format(
+                "[%s] files_widened task=%s question=%s files=%s\n",
+                now, task_id, question_id, table.concat(question_added, ",")
+              ))
+            end
+          end
+        end
       end
     end
   end
@@ -417,6 +572,7 @@ function M.answer(state, root, answers, opts)
     answered = #list,
     applied = applied,
     tasks = moved,
+    widened = widened,
   }
 end
 
