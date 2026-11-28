@@ -227,6 +227,151 @@ return function()
     and after_gate.tasks[broken_id].quarantine.reason, "unexecutable_check",
     "the gate preserves the qualifier reason")
 
+  -- The same durability holds when the gate runs the way the pipeline runs it:
+  -- with a semantic runner, a repo to fingerprint and a cache to reuse. A clean
+  -- analysis of the sheet must still not lift a marker it did not write.
+  local real_root = maki.fs.joinpath(base, "state-real-gate")
+  local real_applied, real_err = q.apply(state, real_root, {
+    ok = true,
+    tasks = { valid_task, broken_task },
+    questions = {},
+  }, {})
+  eq(real_err, nil, "apply into the pipeline-shaped root succeeds")
+  local real_broken_id = real_applied and real_applied.tasks[2].id
+  eq(real_applied and real_applied.tasks[2].quarantine ~= nil, true,
+    "the pipeline-shaped apply keeps the quarantine marker")
+
+  local clean_runner = function()
+    return { ok = true, text = "[]" }
+  end
+  local semantic_gate = analyze.gate(state, real_root, {
+    intention = "serve",
+    repo = base,
+    runner = clean_runner,
+    semantic = true,
+    tasks_dir = maki.fs.joinpath(real_root, "tasks"),
+  })
+  eq(type(semantic_gate), "table", "the semantic gate runs")
+  eq(semantic_gate and semantic_gate.verdict, "ok", "the clean analysis is ok")
+  local semantic_promoted = false
+  for _, id in ipairs(semantic_gate and semantic_gate.tasks or {}) do
+    if id == real_broken_id then
+      semantic_promoted = true
+    end
+  end
+  eq(semantic_promoted, false, "a clean semantic analysis never promotes an unexecutable-check task")
+  local semantic_state = state.load(real_root)
+  eq(semantic_state.tasks[real_broken_id] and semantic_state.tasks[real_broken_id].status, "qualifying",
+    "the real-path gate leaves the quarantined task in qualifying")
+  eq(semantic_state.tasks[real_broken_id] and semantic_state.tasks[real_broken_id].quarantine
+    and semantic_state.tasks[real_broken_id].quarantine.reason, "unexecutable_check",
+    "the real-path gate preserves the qualifier reason")
+
+  -- A second pass replays the cached analysis: the marker must survive that too.
+  local cached_gate = analyze.gate(state, real_root, {
+    intention = "serve",
+    repo = base,
+    runner = clean_runner,
+    semantic = true,
+    tasks_dir = maki.fs.joinpath(real_root, "tasks"),
+  })
+  eq(cached_gate and cached_gate.cached, true, "the second gate reuses the cached analysis")
+  local cached_promoted = false
+  for _, id in ipairs(cached_gate and cached_gate.tasks or {}) do
+    if id == real_broken_id then
+      cached_promoted = true
+    end
+  end
+  eq(cached_promoted, false, "a cached clean analysis never promotes an unexecutable-check task")
+  local cached_state = state.load(real_root)
+  eq(cached_state.tasks[real_broken_id] and cached_state.tasks[real_broken_id].quarantine
+    and cached_state.tasks[real_broken_id].quarantine.reason, "unexecutable_check",
+    "the cached pass keeps the qualifier reason")
+
+  -- A quarantined sheet that also asks a question parks in awaiting_answers,
+  -- never in ready: the answer round moves it back to qualifying, where the
+  -- gate re-evaluates it against a marker it still carries.
+  local asking = q.normalize({
+    tasks = {
+      {
+        title = "asking broken sheet",
+        intent = "serve",
+        files = { "server.sh" },
+        checks = { broken },
+        questions = { { id = "q1", text = "which port?" } },
+      },
+    },
+    questions = { { id = "q1", text = "which port?" } },
+  })
+  eq(type(asking), "table", "normalize keeps a quarantinable sheet that asks a question")
+  local ask_root = maki.fs.joinpath(base, "state-asking")
+  local ask_applied, ask_err = q.apply(state, ask_root, {
+    ok = true,
+    tasks = { asking.tasks[1] },
+    questions = asking.questions,
+  }, {})
+  eq(ask_err, nil, "apply accepts a quarantined sheet with a question")
+  local ask_id = ask_applied and ask_applied.tasks[1].id
+  local ask_state = state.load(ask_root)
+  eq(ask_state.tasks[ask_id] and ask_state.tasks[ask_id].status, "awaiting_answers",
+    "the asking sheet waits for its answer, never becomes ready")
+  eq(ask_state.tasks[ask_id] and ask_state.tasks[ask_id].quarantine ~= nil, true,
+    "the asking sheet keeps its quarantine marker")
+
+  -- qualify.run wires the resolver and surfaces the non-blocking warning, and
+  -- still quarantines a genuinely unexecutable check end to end.
+  local function answer(sheet)
+    return function()
+      return { ok = true, text = maki.json.encode(sheet), cost = 0 }
+    end
+  end
+  local warn_run = q.run({
+    intention = "apply infra",
+    runner = answer({
+      tasks = {
+        {
+          title = "warn sheet",
+          intent = "apply infra",
+          files = { "infra/main.tf" },
+          checks = { "terraform apply -auto-approve" },
+        },
+      },
+      questions = {},
+    }),
+    session_opts = {},
+    validator = function() return true, nil end,
+    resolve_program = function(name) return name ~= "terraform" end,
+  })
+  eq(warn_run and warn_run.ok, true, "qualify.run accepts a sheet whose program is absent here")
+  eq(warn_run and warn_run.tasks[1] and warn_run.tasks[1].quarantine, nil,
+    "an unresolved program does not quarantine through run")
+  eq(warn_run and warn_run.warnings[1] and warn_run.warnings[1].rule, "unresolved_program",
+    "qualify.run surfaces the non-blocking warning")
+
+  local broken_run = q.run({
+    intention = "serve",
+    runner = answer({
+      tasks = {
+        {
+          title = "broken sheet",
+          intent = "serve",
+          files = { "server.sh" },
+          checks = { broken },
+        },
+      },
+      questions = {},
+    }),
+    session_opts = {},
+    validator = function() return true, nil end,
+    resolve_program = function() return true end,
+  })
+  eq(broken_run and broken_run.ok, true, "qualify.run keeps a quarantinable sheet")
+  local run_quarantine = broken_run and broken_run.tasks[1] and broken_run.tasks[1].quarantine
+  eq(run_quarantine and run_quarantine.reason, "unexecutable_check",
+    "qualify.run quarantines an unexecutable check")
+  has(run_quarantine and run_quarantine.findings[1] and run_quarantine.findings[1].message or "", broken,
+    "the run-level finding cites the command verbatim")
+
   -- The existing clear_quarantine contract is untouched: lifting the marker
   -- does not change the status, and the task then reads as not quarantined.
   local cleared, cerr = state.clear_quarantine(root, broken_id)
