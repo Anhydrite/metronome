@@ -39,13 +39,40 @@ local M = {}
 M.WAIT_SLOT = "waiting for a free slot"
 
 -- The named reason for "another drain got there first". Two ticks over one
--- projection both select the same tasks; only the one whose transition lands
--- dispatches, and the loser must say why it skipped instead of spawning the
--- same worktree a second time. `running -> running` is a legal no-op move (a
--- resume uses it to re-emit the phase), so without this reason the loser would
--- look like a normal dispatch: invisible to `max_parallel`, which would still
--- count one task per id.
+-- projection both select the same tasks; the one whose compare-and-set still
+-- sees the expected status walks the task, and the loser must say why it
+-- skipped instead of spawning the same worktree a second time. `running ->
+-- running` is a legal no-op move (a resume uses it to re-emit the phase), so
+-- without this reason (and the re-read behind it) the loser would look like a
+-- normal dispatch: invisible to `max_parallel`, which would still count one
+-- task per id.
+--
+-- Scope of the guarantee: the compare-and-set below narrows the window but is
+-- not atomic with the append. `state.transition` re-reads the journal on its
+-- own and only validates the legality of the move, never the status it
+-- expected, so two drains that both read `ready` between one drain's read and
+-- its append can still both walk the task (`--rebase -> --rebase` style no-ops
+-- are legal). Closing that residual window needs an `expect` status on
+-- `state.transition` (the compare-and-set belongs inside the append path);
+-- that is a follow-up outside this task's files. Until then the scheduler
+-- relies on the single-drain discipline the runtime keeps: the tick is a
+-- best-effort guard against an overlapping drain that acts on a stale
+-- projection, not a distributed lock.
 M.LOST_DISPATCH = "dispatch lost to another drain"
+
+-- The named reason for "this tick moved the task partway, then another actor
+-- took it": a walk (merging -> failed -> running) that fails its compare-and-set
+-- on a later step has already emitted a journal event for the task, so it must
+-- not be reported with the same "we lost the whole dispatch" wording — the task
+-- is parked in an intermediate status this tick helped produce.
+M.DISPATCH_OVERTAKEN = "dispatch overtaken mid-walk by another drain"
+
+-- The named reason for "the projection could not be read". This is *not* a lost
+-- dispatch: nobody else necessarily touched the task, the journal was simply
+-- unreadable (an I/O error, a half-written file, a projection without a `tasks`
+-- table). Reporting it as a lost dispatch would tell the operator another drain
+-- won while the truth is the state could not be read, so it gets its own name.
+M.UNREADABLE_STATUS = "cannot read task status"
 
 local ACTIVE = {
   running = true,
@@ -559,6 +586,63 @@ function M.mark_stalled(state, root, opts)
   return applied
 end
 
+-- Walk a task along `path`, re-reading the journal before *every* step so a
+-- task another actor moved is never walked from a status it no longer holds.
+-- This is the one compare-and-set implementation shared by `resume` and `tick`:
+-- keeping them in sync by hand is how the two drift, and the read cost (one
+-- projection read per step, 16 to ~48 in a full drain) is the price of not
+-- dispatching a worktree twice.
+--
+-- `extra` is merged into every step's append; `last_extra` only into the final
+-- one. `prepare(index, to)` runs after the compare-and-set and before the move,
+-- which is where `resume` re-grants a review budget without touching a task it
+-- has already lost.
+--
+-- Returns `true` plus the task as re-read after the final move, or `nil` plus a
+-- detail table:
+--   { kind = "unreadable", step = i, to = t }  projection could not be read
+--   { kind = "moved", step = i, to = t, status = s } task is at another status
+--   { kind = "refused", step = i, to = t, reason = r } transition refused
+--   { kind = "prepare", step = i, to = t, reason = r } prepare() declined
+-- `step = 1` means nothing was moved; a larger value means the earlier steps of
+-- this walk landed in the journal (a partial move).
+local function walk_with_cas(state, root, id, expected, path, extra, last_extra, prepare)
+  local landed = nil
+  for index, to in ipairs(path) do
+    local current_state = state.load(root)
+    local current = type(current_state) == "table"
+      and type(current_state.tasks) == "table" and current_state.tasks[id] or nil
+    if not current or not is_non_empty(current.status) then
+      return nil, { kind = "unreadable", step = index, to = to }
+    end
+    if current.status ~= expected then
+      return nil, { kind = "moved", step = index, to = to, status = current.status }
+    end
+    if index == 1 and type(prepare) == "function" then
+      local prepared, perr = prepare(index, to)
+      if not prepared then
+        return nil, { kind = "prepare", step = index, to = to, reason = perr }
+      end
+    end
+    local step_extra = {}
+    for key, value in pairs(extra or {}) do
+      step_extra[key] = value
+    end
+    if index == #path then
+      for key, value in pairs(last_extra or {}) do
+        step_extra[key] = value
+      end
+    end
+    local transitioned, merr = state.transition(root, id, to, step_extra)
+    if not transitioned then
+      return nil, { kind = "refused", step = index, to = to, reason = merr }
+    end
+    landed = transitioned
+    expected = to
+  end
+  return true, landed
+end
+
 -- Resume after reload -------------------------------------------------------
 
 -- Find the tasks a reload interrupted and, unless `apply = false`, walk each
@@ -615,55 +699,48 @@ function M.resume(state, root, opts)
     for _, entry in ipairs(entries) do
       -- Compare-and-set: the entry comes from a projection read once, before
       -- the loop. Another actor (a late review verdict, a second resume, a
-      -- repair in flight) may have moved the task since. Re-read the status
-      -- right before *every* step and refuse to walk a path from a status the
-      -- task no longer holds: two pilots on one task is the bug this guards
-      -- against, and a stale walk would dispatch a task already restarted.
-      local expected = entry.from
-      local moved = true
-      for index, to in ipairs(entry.path) do
-        local current_state = state.load(root)
-        local current = type(current_state) == "table"
-          and current_state.tasks and current_state.tasks[entry.id] or nil
-        if not current then
-          moved = false
-          entry.reason = string.format("status unreadable before %s at %s", to, stamp)
-          break
-        end
-        if current.status ~= expected then
-          moved = false
-          entry.reason = string.format("status already moved to %s at %s", current.status, stamp)
-          break
-        end
-        -- A review-escalated task gets its round budget back in the same gesture
-        -- as the move back to `running`, before it crosses over: the first
-        -- review of the relaunch must be round 1, not round max+1 with no review.
-        -- It lands *after* the compare-and-set check above, so only the task
-        -- this pilot still owns is mutated; a task another actor took over is
-        -- skipped untouched, with no misleading reset note in the journal.
-        if index == 1 and entry.review_reset then
+      -- repair in flight) may have moved the task since. `walk_with_cas`
+      -- re-reads the status right before *every* step and refuses to walk a
+      -- path from a status the task no longer holds: two pilots on one task is
+      -- the bug this guards against, and a stale walk would dispatch a task
+      -- already restarted.
+      --
+      -- A review-escalated task gets its round budget back in the same gesture
+      -- as the move back to `running`, before it crosses over: the first
+      -- review of the relaunch must be round 1, not round max+1 with no review.
+      -- It lands *after* the compare-and-set, so only the task this pilot still
+      -- owns is mutated; a task another actor took over is skipped untouched,
+      -- with no misleading reset note in the journal.
+      local prepare = nil
+      if entry.review_reset then
+        prepare = function()
           local applied, aerr = apply_review_reset(state, root, entry)
-          if not applied then
-            moved = false
-            entry.reason = aerr
-            errors[#errors + 1] = { id = entry.id, skipped = true, reason = aerr }
-            break
-          end
+          return applied, aerr
         end
-        local ok, merr = state.transition(root, entry.id, to, { phase = entry.phase })
-        if not ok then
+      end
+      local moved, detail = walk_with_cas(
+        state, root, entry.id, entry.from, entry.path,
+        { phase = entry.phase }, nil, prepare
+      )
+      if not moved then
+        if detail.kind == "unreadable" then
+          entry.reason = string.format("status unreadable before %s at %s", detail.to, stamp)
+          errors[#errors + 1] = { id = entry.id, skipped = true, reason = entry.reason }
+        elseif detail.kind == "moved" then
+          entry.reason = string.format("status already moved to %s at %s", detail.status, stamp)
+        elseif detail.kind == "prepare" then
+          entry.reason = detail.reason
+          errors[#errors + 1] = { id = entry.id, skipped = true, reason = detail.reason }
+        else
           -- A refused transition is a sequencing defect, not a fault of the
           -- task: record it and keep resuming the other entries. Nothing here
           -- is fatal to the run, and an "illegal transition" never escapes as
           -- the resume's own error.
-          moved = false
-          entry.reason = merr
-          errors[#errors + 1] = { id = entry.id, skipped = true, reason = merr }
-          break
+          entry.reason = detail.reason
+          errors[#errors + 1] = { id = entry.id, skipped = true, reason = detail.reason }
         end
-        expected = to
       end
-      entry.applied = moved
+      entry.applied = moved and true or false
       if not moved then
         entry.skipped = true
         skipped[#skipped + 1] = { id = entry.id, skipped = true, reason = entry.reason }
@@ -757,7 +834,16 @@ function M.tick(opts)
 
   local started, skipped = pick(candidates, loaded.tasks, running, schedule_opts)
 
+  -- `started` is the contract callers read as "this drain dispatched it": the
+  -- runtime breaks its drain loop on an empty `started`, and the e2e drivers
+  -- take `started[1].id` as the task to drive. A task the compare-and-set lost,
+  -- or whose transition was refused, must therefore be *removed* from it — it
+  -- is reported in `skipped` (and, when another drain took it, in `lost`), never
+  -- counted as started. Leaving it in would hand the caller a phantom dispatch
+  -- and make the drain re-tick on a start that never happened.
+  local lost = {}
   if opts.apply ~= false then
+    local dispatched = {}
     for _, task in ipairs(started) do
       local phase = "implement"
       if retry_ids[task.id] and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
@@ -774,58 +860,75 @@ function M.tick(opts)
       if task.slot_wait and task.status ~= "ready" then
         path = RESUME_PATH[task.status] or path
       end
-      local moved = nil
-      local merr = nil
-      local lost = nil
-      -- Compare-and-set, exactly like `resume`: the candidate list comes from a
-      -- projection read once, before the loop. A second drain holding the same
-      -- read may have moved the task since — and `running -> running` is a
-      -- legal no-op, so the transition alone would not refuse it. Without this
-      -- re-read the loser dispatches the same worktree a second time, doubling
-      -- the load on a task the cap already counted once. Re-read before *every*
-      -- step, so a walk (merging -> failed -> running) is not overtaken midway.
-      local expected = task.status
-      for index, to in ipairs(path) do
-        local current_state = state.load(root)
-        local current = type(current_state) == "table"
-          and current_state.tasks and current_state.tasks[task.id] or nil
-        if not current then
-          lost = string.format("%s (status of %s is unreadable)", M.LOST_DISPATCH, task.id)
-          break
-        end
-        if current.status ~= expected then
-          lost = string.format("%s (status already %s)", M.LOST_DISPATCH, current.status)
-          break
-        end
-        local extra = { phase = phase }
-        if index == #path and task.slot_wait then
-          extra.fields = { slot_wait = false }
-        end
-        moved, merr = state.transition(root, task.id, to, extra)
-        if not moved then
-          break
-        end
-        expected = to
+      local last_extra = nil
+      if task.slot_wait then
+        last_extra = { fields = { slot_wait = false } }
       end
-      if lost then
-        -- The task is not ours to start any more, and it is not a fault: the
-        -- drain that won is running it. Report the skip by name so the panel
-        -- explains the empty dispatch instead of hiding it.
-        skipped[#skipped + 1] = { id = task.id, reason = lost }
-      elseif not moved then
-        -- A task that cannot move is reported, never fatal: the tick succeeded
-        -- and the next one can try again.
-        skipped[#skipped + 1] = { id = task.id, reason = merr }
-      elseif type(opts.dispatch) == "function" then
-        pcall(opts.dispatch, moved, phase)
+      -- Compare-and-set, exactly like `resume` (shared through `walk_with_cas`):
+      -- the candidate list comes from a projection read once, before the loop.
+      -- A second drain holding the same read may have moved the task since —
+      -- and `running -> running` is a legal no-op, so the transition alone would
+      -- not refuse it. Without this re-read the loser dispatches the same
+      -- worktree a second time, doubling the load on a task the cap already
+      -- counted once. Re-read before *every* step, so a walk (merging -> failed
+      -- -> running) is not overtaken midway.
+      local moved, outcome = walk_with_cas(
+        state, root, task.id, task.status, path,
+        { phase = phase }, last_extra, nil
+      )
+      if moved then
+        -- `outcome` is the task as re-read after its final move: `started` and
+        -- the dispatch callback both see the status this drain actually put in
+        -- the journal (`running`, `slot_wait` cleared), not the stale candidate.
+        local fresh = outcome or task
+        dispatched[#dispatched + 1] = fresh
+        if type(opts.dispatch) == "function" then
+          pcall(opts.dispatch, fresh, phase)
+        end
+      else
+        local detail = outcome
+        local entry = { id = task.id }
+        if detail.kind == "unreadable" then
+          -- Not a lost dispatch: nobody necessarily touched the task, the
+          -- journal simply could not be read. Say so, and let the next tick
+          -- retry it.
+          entry.reason = string.format("%s for %s", M.UNREADABLE_STATUS, task.id)
+        elseif detail.kind == "moved" then
+          local reason = string.format("%s (status already %s)", M.LOST_DISPATCH, detail.status)
+          if detail.step > 1 then
+            -- Earlier steps of *this* walk landed in the journal, so the task is
+            -- parked mid-path by this tick. Blaming "another drain" for the
+            -- whole dispatch would be inaccurate.
+            reason = string.format(
+              "%s (status already %s after %d step%s moved by this tick, no dispatch)",
+              M.DISPATCH_OVERTAKEN, detail.status, detail.step - 1,
+              detail.step - 1 == 1 and "" or "s"
+            )
+          end
+          entry.reason = reason
+          -- A clean loss (nothing moved) is a lost dispatch; a task this tick
+          -- already stepped is reported as overtaken, not as lost.
+          entry.lost = detail.step == 1
+        else
+          -- A task that cannot move is reported, never fatal: the tick succeeded
+          -- and the next one can try again.
+          entry.reason = detail.reason
+            or string.format("cannot move %s to %s", task.id, tostring(detail.to))
+        end
+        if entry.lost then
+          lost[#lost + 1] = entry
+        end
+        skipped[#skipped + 1] = entry
       end
     end
+    started = dispatched
   end
 
   return {
     ok = true,
     started = started,
     skipped = skipped,
+    lost = lost,
     stalled = stalled,
     retrying = retries,
     running = running,

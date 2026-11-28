@@ -15,6 +15,17 @@
 -- projection it read before the first one ran (a stale snapshot), then acts on
 -- the shared journal. The pipeline is the single dispatch authority, so it must
 -- notice the projection moved and lose the dispatch with a named reason.
+--
+-- Limit of the model: this is a *sequential* interleaving (drain A completes,
+-- drain B acts on a stale read), which is what the runtime's single-drain
+-- discipline produces. The compare-and-set narrows, but does not close, a truly
+-- simultaneous window: `state.transition` re-reads the journal and validates
+-- only the legality of the move, never the status the caller expected, so two
+-- drains that both read `ready` between one drain's read and its append can
+-- still both walk the task. Closing that needs an `expect` status on
+-- `state.transition` (the compare-and-set belongs inside the append path) — a
+-- follow-up outside this task's files. These cases pin what the scheduler can
+-- promise today, not a distributed lock.
 
 return function()
   local pipeline = load_module("pipeline")
@@ -365,10 +376,28 @@ return function()
     end,
   })
   eq(drain_b.ok, true, "the second drain completes")
-  eq(#drain_b.started, CAP, "the second drain selected sixteen tasks from its stale read")
+  eq(#drain_b.started, 0, "the second drain starts nothing: it lost every transition")
   eq(#dispatched_b, 0, "the second drain dispatches nothing: it lost every transition")
+  eq(#drain_b.lost, CAP, "the second drain reports every lost dispatch by name")
+  eq(#drain_a.started + #drain_b.started, CAP,
+    "the two drains together start exactly max_parallel tasks")
   eq(#dispatched_a + #dispatched_b, CAP, "the two drains dispatch exactly max_parallel tasks in total")
   eq(#actives(state.load(conc_root).tasks), CAP, "the journal holds exactly max_parallel in flight")
+
+  -- `started` means "this drain dispatched it": the runtime breaks its drain
+  -- loop on an empty `started` and the e2e drivers drive `started[1]`. A lost
+  -- dispatch must never appear there as well as in `skipped`.
+  local started_b = {}
+  for _, t in ipairs(drain_b.started) do
+    started_b[t.id] = true
+  end
+  local both = 0
+  for _, entry in ipairs(drain_b.skipped) do
+    if started_b[entry.id] then
+      both = both + 1
+    end
+  end
+  eq(both, 0, "a lost task is never reported both started and skipped")
 
   local lost = 0
   for _, entry in ipairs(drain_b.skipped) do
@@ -382,7 +411,117 @@ return function()
     fail("the second drain re-dispatched " .. tostring(id))
   end
 
-  -- The task the second drain left queued still waits by name ----------------
+  -- An unreadable projection is not a lost dispatch --------------------------
+  --
+  -- Nobody necessarily touched the task: the journal could not be read. The
+  -- tick must say so with its own reason, not blame a peer drain, and must not
+  -- report the task as started either.
+
+  local blind_root = tmp_root("pipeline-cap-unreadable")
+  create(blind_root, task("T-20261128-u01", "ready"))
+  local blind_reads = 0
+  local blind_state = {
+    load = function(r)
+      blind_reads = blind_reads + 1
+      if blind_reads == 1 then
+        return state.load(r)
+      end
+      return nil, "journal is unreadable"
+    end,
+    transition = function(r, id, to, extra)
+      return state.transition(r, id, to, extra)
+    end,
+  }
+  local blind_dispatched = 0
+  local blind = pipeline.tick({
+    state = blind_state,
+    root = blind_root,
+    max_parallel = CAP,
+    stall = false,
+    apply = true,
+    dispatch = function()
+      blind_dispatched = blind_dispatched + 1
+    end,
+  })
+  eq(blind.ok, true, "a tick over an unreadable projection is not fatal")
+  eq(#blind.started, 0, "an unreadable task is never reported as started")
+  eq(blind_dispatched, 0, "an unreadable task is never dispatched")
+  eq(#blind.lost, 0, "an unreadable projection is not a lost dispatch")
+  local blind_entry = find_skip(blind.skipped, "T-20261128-u01")
+  eq(blind_entry ~= nil, true, "an unreadable task is reported as skipped")
+  eq(
+    type(blind_entry) == "table"
+      and blind_entry.reason:find(pipeline.UNREADABLE_STATUS, 1, true) ~= nil,
+    true,
+    "an unreadable projection has its own skip reason"
+  )
+  eq(
+    type(blind_entry) == "table"
+      and blind_entry.reason:find(pipeline.LOST_DISPATCH, 1, true) == nil,
+    true,
+    "an unreadable projection is not reported as a lost dispatch"
+  )
+  eq(state.load(blind_root).tasks["T-20261128-u01"].status, "ready",
+    "the unreadable task is left queued for the next tick")
+
+  -- A walk overtaken midway names the partial move ---------------------------
+  --
+  -- A parked `reviewing` task walks changes_requested -> running. If another
+  -- actor moves it after the first step landed, the tick has mutated the task
+  -- (the journal carries our step) and must say so, not claim a clean loss.
+
+  local mid_root = tmp_root("pipeline-cap-overtaken")
+  create(mid_root, task("T-20261128-m01", "reviewing", {
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T12:00:00Z",
+  }))
+  local mid_reads = 0
+  local mid_state = {
+    load = function(r)
+      mid_reads = mid_reads + 1
+      if mid_reads >= 3 then
+        -- Another actor moved the task after this tick's first step landed
+        -- (`reviewing -> changes_requested`); the second step must refuse to
+        -- walk it from a status it no longer holds.
+        return { tasks = { ["T-20261128-m01"] = { id = "T-20261128-m01", status = "abandoned" } } }
+      end
+      return state.load(r)
+    end,
+    transition = function(r, id, to, extra)
+      return state.transition(r, id, to, extra)
+    end,
+  }
+  local mid_dispatched = 0
+  local mid = pipeline.tick({
+    state = mid_state,
+    root = mid_root,
+    max_parallel = CAP,
+    stall = false,
+    apply = true,
+    dispatch = function()
+      mid_dispatched = mid_dispatched + 1
+    end,
+  })
+  eq(mid.ok, true, "a tick overtaken mid-walk completes")
+  eq(mid_dispatched, 0, "a task overtaken mid-walk is not dispatched")
+  eq(#mid.started, 0, "a task overtaken mid-walk is not reported as started")
+  local mid_entry = find_skip(mid.skipped, "T-20261128-m01")
+  eq(mid_entry ~= nil, true, "a task overtaken mid-walk is reported as skipped")
+  eq(
+    type(mid_entry) == "table"
+      and mid_entry.reason:find(pipeline.DISPATCH_OVERTAKEN, 1, true) ~= nil,
+    true,
+    "a task overtaken mid-walk names the partial move, not a clean loss"
+  )
+  eq(
+    type(mid_entry) == "table"
+      and mid_entry.reason:find(pipeline.LOST_DISPATCH, 1, true) == nil,
+    true,
+    "a partially moved task is not blamed on another drain taking the whole dispatch"
+  )
+  eq(#mid.lost, 0, "a partially moved task is not reported as a lost dispatch")
+
+  -- The queued task the second drain left still waits by name ----------------
   local still_ready = 0
   for _, id in ipairs(conc_ids) do
     if state.load(conc_root).tasks[id].status == "ready" then
