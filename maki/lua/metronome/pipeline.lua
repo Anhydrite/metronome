@@ -170,6 +170,21 @@ end
 -- escalation) whose retry re-runs the step that repairs them. Uses
 -- `recover.policy` when the module is available so the policy has a single
 -- authority, and falls back to the persisted failure fields otherwise.
+--
+-- A non-positive bound disables automatic retries outright: the caller that
+-- runs the drain beside the runtime's `schedule_retry` passes `max_attempts = 0`
+-- precisely so `retry_ready` selects nothing. The unified policy clamps its own
+-- bound up to 1, so the zero must be honoured here, before the policy is asked,
+-- or the documented "a zero bound makes retry_ready select nothing" would be
+-- false and the drain would dispatch a task the runtime owns.
+--
+-- A `slot_wait` task is only an automatic-retry candidate when it carries a
+-- genuine retry record (a counted attempt and a planned deadline). A human
+-- relaunch parks the task with `slot_wait` too, but zeroes the attempt budget
+-- and drops the deadline; treating that as an automatic retry would journal a
+-- fake `automatic retry: attempt=0/0` line and re-reset a review budget that is
+-- already fresh. Such a task still dispatches — through the plain `slot_wait`
+-- candidate path, not through `retry_ready`.
 local function retryable(task, opts)
   if type(task) ~= "table" or task.status ~= "failed" then
     return false
@@ -179,6 +194,16 @@ local function retryable(task, opts)
     return false
   end
   local limit = max_attempts(opts)
+  if limit <= 0 then
+    return false
+  end
+  if task.slot_wait then
+    local attempts = tonumber(failure.attempts) or 0
+    if attempts < 1 or tonumber(failure.next_retry_at) == nil then
+      -- A human relaunch, not a scheduled retry.
+      return false
+    end
+  end
   local rec = recover_module(opts)
   if rec and type(rec.policy) == "function" then
     local decision = rec.policy(failure, { max_attempts = limit })

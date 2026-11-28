@@ -533,6 +533,134 @@ return function()
   eq(parked_task and parked_task.review and parked_task.review.max_rounds, 2,
     "the parked review retry keeps the configured review budget")
 
+  -- 4c. A human relaunch parked `slot_wait` is dispatched, never counted as an
+  --     automatic retry: it carries no counted attempt and no retry deadline.
+  --     The audit trace must keep only genuine automatic retries, and the
+  --     already-fresh review budget is not reset a second time.
+  local human_root = tmp_root("recover-policy-human-relaunch")
+  state.create(human_root, {
+    id = "T-20261128-0005h",
+    title = "human relaunch",
+    status = "failed",
+    files = { "src/h.lua" },
+    branch = "metronome/h",
+    worktree = "/tmp/wt-h",
+    phase = "review",
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T20:00:00Z",
+    review = { round = 0, max_rounds = 2 },
+    failure = {
+      cause = "review_escalated",
+      message = "review escalated after 2/2 rounds",
+      remedy = "grant a fresh review budget and run one more review round.",
+      transient = false,
+      attempts = 0,
+      next_retry_at = nil,
+      phase = "review",
+    },
+  })
+  local human_dispatched = {}
+  local human_notes = {}
+  local human_state = {}
+  for key, value in pairs(state) do
+    human_state[key] = value
+  end
+  human_state.append = function(root, event)
+    human_notes[#human_notes + 1] = event
+    return state.append(root, event)
+  end
+  local human_tick = pipeline.tick({
+    state = human_state,
+    root = human_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function(task, phase)
+      human_dispatched[#human_dispatched + 1] = { id = task.id, phase = phase }
+    end,
+  })
+  eq(human_tick and human_tick.ok, true, "the human relaunch tick succeeds")
+  eq(#human_dispatched, 1, "a human relaunch is dispatched by the drain")
+  eq(human_dispatched[1] and human_dispatched[1].phase, "review",
+    "a human relaunch resumes in the phase it was parked in")
+  local human_retry_note
+  local human_reset_note
+  for _, event in ipairs(human_notes) do
+    local text = tostring(event.text or "")
+    if text:find("automatic retry:", 1, true) then
+      human_retry_note = event
+    end
+    if text:find("review round", 1, true) or text:find("review budget", 1, true) then
+      human_reset_note = event
+    end
+  end
+  eq(human_retry_note, nil,
+    "a human relaunch is not journaled as an automatic retry")
+  eq(human_reset_note, nil,
+    "a human relaunch does not reset an already-fresh review budget again")
+  local human_task = state.load(human_root).tasks["T-20261128-0005h"]
+  eq(human_task and human_task.review and human_task.review.round, 0,
+    "the human relaunch keeps its fresh review budget")
+
+  -- 4d. A zero bound disables automatic retries outright: the drain that runs
+  --     beside the runtime's scheduled retry passes `max_attempts = 0` so
+  --     `retry_ready` selects nothing, matching the documented semantics.
+  local zero_root = tmp_root("recover-policy-zero-bound")
+  state.create(zero_root, {
+    id = "T-20261128-0005z",
+    title = "zero bound",
+    status = "failed",
+    files = { "src/z.lua" },
+    branch = "metronome/z",
+    worktree = "/tmp/wt-z",
+    failure = {
+      cause = "checks_failed",
+      message = "checks failed",
+      remedy = "fix the code",
+      transient = false,
+      attempts = 1,
+      next_retry_at = 1000,
+      phase = "verify",
+    },
+  })
+  local zero_ready = pipeline.retry_ready(
+    state.load(zero_root).tasks, { now = 2000, max_attempts = 0, recover = recover })
+  eq(#zero_ready, 0, "a zero bound makes retry_ready select nothing")
+  local zero_notes = {}
+  local zero_state = {}
+  for key, value in pairs(state) do
+    zero_state[key] = value
+  end
+  zero_state.append = function(root, event)
+    zero_notes[#zero_notes + 1] = event
+    return state.append(root, event)
+  end
+  local zero_dispatched = {}
+  pipeline.tick({
+    state = zero_state,
+    root = zero_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 0,
+    recover = recover,
+    apply = true,
+    dispatch = function(task)
+      zero_dispatched[#zero_dispatched + 1] = task.id
+    end,
+  })
+  eq(#zero_dispatched, 0, "a zero bound starts no automatic retry")
+  local zero_note
+  for _, event in ipairs(zero_notes) do
+    if tostring(event.text or ""):find("automatic retry:", 1, true) then
+      zero_note = event
+    end
+  end
+  eq(zero_note, nil, "a zero bound journals no automatic retry")
+
   -- 5. A spent task stays relaunchable from its checkpoint ----------------
 
   local spent = {
