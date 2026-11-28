@@ -480,5 +480,70 @@ return function()
   pump_all(env7)
   eq(#env7.calls, 1, "the re-launched drain dispatches the pending retry")
 
+  -- Claim before spawn, and the watchdog recovers an abandoned claim ----------
+  --
+  -- Non-regression for the couple "schedule_job claims before it spawns" +
+  -- "a claimed pass that is never executed is recovered by the watchdog". The
+  -- order is the whole contract: the claim (flag + start timestamp) must exist
+  -- BEFORE the spawn, otherwise an abandoned spawn leaves no trace and the
+  -- watchdog has nothing to recover. Nobody may "fix" this by spawning first.
+  --
+  -- `drain_state()` names the two distinct notions: `claimed` (a pass owns the
+  -- flag, `since` is its start) and `pending` (work still to drain). Right
+  -- after a claim `has_pending()` answers the narrower question "work waiting,
+  -- no pass claimed" and is therefore `false`, even though work is pending.
+  reset()
+  local env8 = new_env()
+  local rt8 = build(env8)
+  local F = "T-20261128-0006"
+  create_failed(F, "reclamation avant spawn")
+  env8.now = os.time() * 1000
+
+  -- An async retry goes through schedule_job: claim, watchdog, one spawn, and
+  -- no tick yet — the claim strictly precedes the spawn.
+  local retried8 = rt8.retry({ id = F }, { session = "S1" })
+  eq(retried8 and retried8.ok, true, "the async retry is accepted")
+  eq(#env8.queue, 1, "the claim queues exactly one drain spawn")
+  eq(env8.tick_calls, 0, "no tick ran yet: the claim precedes the spawn")
+  eq(env8.gate_calls, 0, "the drain loop has not been entered yet")
+
+  local claimed8 = rt8.drain_state()
+  eq(claimed8.claimed, true, "drain_state().claimed is true once the pass is claimed")
+  eq(claimed8.since ~= nil, true,
+    "drain_state().since carries the epoch-ms start of the claimed pass")
+  eq(claimed8.pending, true, "the parked task is genuine pending work")
+  eq(rt8.has_pending(), false,
+    "has_pending() is false while a pass is claimed, even with work waiting")
+  eq(active_timers(env8), 1, "the claimed pass owns exactly one abandonment guard")
+
+  -- Do not pump that spawn: the host killed it before `run_pending` started.
+  -- Past the guard, the armed watchdog must reclaim the claim, name it, and
+  -- relaunch the drain in place — never a second concurrent spawn.
+  local spawns_before = #env8.queue
+  env8.now = env8.now + GUARD_MS + 60000
+  eq(fire_last_timer(env8), true, "the claim left a watchdog that fires")
+  eq(log_has("stale drain reclaimed after"), true,
+    "the abandoned claim is recovered, not silently lost: `stale drain reclaimed after`")
+  eq(#env8.queue, spawns_before + 1,
+    "the reclaim queues no second drain: only the dispatched task's spawn is added")
+  eq(env8.drain_calls, 1,
+    "the reclaim re-runs the drain in place, exactly once")
+
+  -- The abandoned spawn is still queued: pumping it must stand down, not run a
+  -- second pass beside the reclaimed one.
+  local ticks_before8 = env8.tick_calls
+  pump_one(env8)
+  eq(env8.tick_calls, ticks_before8,
+    "the abandoned spawn stands down instead of running beside the reclaim")
+  pump_all(env8)
+  eq(#env8.calls, 1, "the reclaimed pass dispatches the parked task exactly once")
+  eq(env8.calls[1], F, "the implementer turn belongs to the parked task")
+
+  -- Once the work is done the same state reports an empty, unclaimed drain:
+  -- `pending` and `claimed` both fall back to `false`.
+  local settled8 = rt8.drain_state()
+  eq(settled8.claimed, false, "the drain released its claim once the work was done")
+  eq(settled8.pending, false, "nothing is left pending once the queue settled")
+
   return true
 end
