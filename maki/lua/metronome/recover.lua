@@ -13,8 +13,25 @@
 --   recover.classify(err, opts)   -> { cause, message, remedy, transient, retryable }
 --   recover.record(err, prior, opts) -> failure = { cause, message, remedy,
 --                                       transient, attempts, at, next_retry_at, phase }
---   recover.decide(failure, opts) -> { action, delay_secs, max_attempts, phase, reason }
+--   recover.policy(failure, opts) -> the scheduler's decision (unified below)
+--   recover.decide(failure, opts) -> the same decision; one policy, no variant
 --   recover.describe(failure)     -> one short human line
+--
+-- There is exactly one policy, and `policy` and `decide` both run it: every
+-- cause but the terminal ones (`auth`, `nothing_to_commit`) is retried
+-- automatically, with a positive backoff, as long as the attempt budget is not
+-- spent. A red check, a conflict, an unknown and a review escalation are
+-- repaired by re-running the step that repairs them, so escalating them on the
+-- first failure would leave an autonomous run stuck on a human for a problem it
+-- can fix itself. Only a spent budget (or a terminal cause) escalates, and the
+-- escalation carries the cause, the remedy and `attempts/max_attempts`.
+--
+-- `decide` used to keep a second, conservative verdict (only a transient cause
+-- retried, everything else escalated at once) for the callers that never passed
+-- `unified = true`. That variant was the dead end this module exists to remove:
+-- a documented entry point that condemns a red check or a conflict on the first
+-- failure. It is gone; `opts.unified` is still accepted (and ignored) so an old
+-- caller passing it keeps working.
 
 local M = {}
 
@@ -47,6 +64,43 @@ M.CAUSES = {
   "review_stuck",
   "unknown",
 }
+
+-- Causes no automatic retry can clear: only a human can act on them.
+--   * `auth`              — the credentials must be refreshed first;
+--   * `nothing_to_commit` — benign, the tree already holds the wanted state.
+-- Every other cause of the closed set — a red check, a conflict, an unknown, a
+-- review escalation — is repaired by a bounded automatic retry (see
+-- `M.REPAIRABLE`); only a spent attempt budget escalates it.
+M.TERMINAL = {
+  auth = true,
+  nothing_to_commit = true,
+}
+
+-- Causes whose repair is an action the pipeline performs itself, so a bounded
+-- retry is meaningful even though they are not "transient" in the network
+-- sense: the retry re-runs the step that repairs (a fresh isolated checks run
+-- then an implementer turn for a red check, the conflict repair for a
+-- conflict, a resume from the checkpoint for an unknown). They are the causes
+-- that used to escalate on the first failure and leave the run waiting on a
+-- human.
+M.REPAIRABLE = {
+  conflict = true,
+  checks_failed = true,
+  unknown = true,
+  -- A review escalation's repair is a fresh review round budget: the retry
+  -- re-runs the review with the counter reset (the runtime applies
+  -- `review_budget_reset` before the task crosses back to `running`), so a
+  -- bounded automatic attempt is meaningful instead of an empty re-escalation.
+  review_escalated = true,
+}
+
+-- Does the unified policy retry this cause by itself (bounded)? False for the
+-- terminal causes only, so `nothing_to_commit` — not a failure at all — is
+-- excluded with them.
+function M.automatic(cause)
+  cause = tostring(cause or "unknown")
+  return M.TERMINAL[cause] ~= true
+end
 
 local function trim(s)
   return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -718,10 +772,15 @@ function M.record(err, prior, opts)
   end
   local delay = M.backoff_secs(attempts, opts)
   local next_retry_at
-  if diagnosis.transient then
+  if diagnosis.transient or M.automatic(diagnosis.cause) then
+    -- A backoff is planned for every cause the unified policy retries: a
+    -- transient one, and a repairable one (a red check, a conflict, an
+    -- unknown) whose retry re-runs the repairing step. The planner is the
+    -- record, so the delay the decision reports and the deadline the journal
+    -- keeps are the same number.
     next_retry_at = now + delay
   else
-    -- Nothing to schedule: a benign cause or an unrecoverable one.
+    -- Nothing to schedule: a benign cause or a terminal one.
     next_retry_at = now
   end
   return {
@@ -738,16 +797,58 @@ function M.record(err, prior, opts)
   }
 end
 
--- Decide what to do with a failure record.
---   auto_retry: transient and under the attempt bound;
---   human:      retrying can no longer help (auth, unknown, conflict,
---               checks_failed, or the budget is exhausted);
---   none:       not a failure at all (benign), or no failure given.
+-- Decide what to do with a failure record: the unified policy, always.
+-- `opts.unified` is accepted for backward compatibility and changes nothing.
 function M.decide(failure, opts)
+  return M.policy(failure, opts)
+end
+
+-- Unified policy --------------------------------------------------------------
+
+-- The one-line escalation a human gets: the cause, the remedy and the budget
+-- that was spent, so the message is actionable without the transcript.
+local function human_reason(failure, attempts, max_attempts, why)
+  local parts = {
+    string.format("%s: %s", tostring(failure.cause or "unknown"), why),
+  }
+  local remedy = one_line(failure.remedy or "", 200)
+  parts[#parts + 1] = "remedy: " .. (remedy ~= "" and remedy or "inspect the transcript")
+  parts[#parts + 1] = string.format("attempts %d/%d", attempts, max_attempts)
+  return one_line(table.concat(parts, " — "), 400)
+end
+
+-- The delay the unified policy waits before the next attempt. A record plans
+-- its own backoff in `next_retry_at`; the remaining time is honoured when
+-- `opts.now` is known. Without a planned deadline (a record written by an
+-- older caller) the attempt's backoff is the delay, so a retry never fires
+-- without one, and a project that configured a zero base still gets 0.
+local function unified_delay(failure, attempts, opts)
+  local now = number(default_opts(opts).now, nil)
+  local next_at = tonumber(failure.next_retry_at)
+  if next_at ~= nil and now ~= nil then
+    local remaining = math.floor(next_at - now)
+    if remaining > 0 then
+      return remaining
+    end
+    return math.max(0, M.backoff_secs(attempts, opts))
+  end
+  return math.max(0, M.backoff_secs(attempts, opts))
+end
+
+-- The unified, bounded automatic-recovery policy: the decision the scheduler
+-- acts on. Every cause is retried automatically with a positive backoff while
+-- the attempt budget is not spent, except the terminal ones
+-- (`M.TERMINAL`). A spent budget — and only a spent budget, or a terminal
+-- cause — escalates, with the cause, the remedy and the attempts/max count.
+--
+-- A caller's explicit `transient = false` on a cause the classifier treats as
+-- transient is respected (the environment is broken for good, retrying it is
+-- pointless), while the repairable causes (`M.REPAIRABLE`) ignore it: their
+-- record is non-transient by classification, and their retry is precisely the
+-- step that repairs them.
+function M.policy(failure, opts)
   opts = default_opts(opts)
-  local b = bounds(opts)
-  local max_attempts = b.max_attempts
-  local now = number(opts.now, nil)
+  local max_attempts = bounds(opts).max_attempts
 
   if type(failure) ~= "table" then
     return {
@@ -761,7 +862,7 @@ function M.decide(failure, opts)
 
   local phase = failure.phase or opts.phase
   local attempts = number(failure.attempts, 1)
-  local cause = failure.cause or "unknown"
+  local cause = tostring(failure.cause or "unknown")
 
   if cause == "nothing_to_commit" then
     return {
@@ -773,73 +874,60 @@ function M.decide(failure, opts)
     }
   end
 
-  if failure.transient then
-    if attempts < max_attempts then
-      local delay
-      if now ~= nil and type(failure.next_retry_at) == "number" then
-        delay = failure.next_retry_at - now
-      else
-        delay = M.backoff_secs(attempts, opts)
-      end
-      if delay < 0 then
-        delay = 0
-      end
-      return {
-        action = "auto_retry",
-        delay_secs = math.floor(delay),
-        max_attempts = max_attempts,
-        phase = phase,
-        reason = string.format("transient %s, attempt %d/%d", cause, attempts, max_attempts),
-      }
+  if M.TERMINAL[cause] then
+    local why
+    if cause == "auth" then
+      why = "authentication must be fixed before any retry can succeed"
+    else
+      why = "this cause is not retried automatically"
     end
     return {
       action = "human",
       delay_secs = 0,
       max_attempts = max_attempts,
       phase = phase,
-      reason = (function()
-        local reason = string.format("attempt budget exhausted (%d/%d)", attempts, max_attempts)
-        if (cause == "convergence_missing_change" or cause == "convergence_unexpected_change")
-          and non_empty_string(failure.remedy) then
-          reason = reason .. "; " .. trim(failure.remedy)
-        end
-        return reason
-      end)(),
+      reason = human_reason(failure, attempts, max_attempts, why),
     }
   end
 
-  local why
-  if cause == "auth" then
-    why = "authentication must be fixed before any retry can succeed"
-  elseif cause == "review_escalated" then
-    why = "the review budget is spent: a human must relaunch the task with a fresh review round budget"
-  elseif cause == "review_stuck" then
-    why = "the reviewer repeatedly reports the same gating finding: a human must resolve the disagreement and relaunch the task with a fresh review round budget"
-  elseif cause == "unknown" then
-    why = "unknown cause: a human must inspect the transcript"
-  elseif cause == "conflict" then
-    why = "the conflict must be resolved in the worktree"
-  elseif cause == "checks_failed" then
-    why = "the checks are red: the code must be fixed"
-  elseif cause == "convergence_missing_change" or cause == "convergence_unexpected_change" then
-    why = non_empty_string(failure.remedy)
-      and trim(failure.remedy)
-      or "the convergence failure must be repaired before any retry can succeed"
-  else
-    why = "this failure is not transient"
+  if failure.transient == false and not M.REPAIRABLE[cause] then
+    return {
+      action = "human",
+      delay_secs = 0,
+      max_attempts = max_attempts,
+      phase = phase,
+      reason = human_reason(failure, attempts, max_attempts,
+        "the step diagnosed it as permanent"),
+    }
   end
+
+  if attempts >= max_attempts then
+    return {
+      action = "human",
+      delay_secs = 0,
+      max_attempts = max_attempts,
+      phase = phase,
+      reason = human_reason(failure, attempts, max_attempts,
+        "attempt budget exhausted, no automatic retry is left"),
+    }
+  end
+
+  local delay = unified_delay(failure, attempts, opts)
   return {
-    action = "human",
-    delay_secs = 0,
+    action = "auto_retry",
+    delay_secs = delay,
     max_attempts = max_attempts,
     phase = phase,
-    reason = why,
+    cause = cause,
+    attempt = attempts,
+    reason = one_line(string.format("%s, attempt %d/%d: automatic retry in %ds",
+      cause, attempts, max_attempts, delay), 200),
   }
 end
 
 -- One short line for the status panel and the logs:
 -- "cause: message — remedy — action (attempt n/max, next at ...)".
-function M.describe(failure)
+function M.describe(failure, opts)
   if type(failure) ~= "table" then
     return "unknown: no failure details"
   end
@@ -852,7 +940,7 @@ function M.describe(failure)
   if remedy == "" then
     remedy = "inspect the transcript"
   end
-  local decision = M.decide(failure)
+  local decision = M.policy(failure, opts)
   local attempts = number(failure.attempts, 0)
   local action
   if decision.action == "auto_retry" then
