@@ -190,6 +190,34 @@ return function()
     return found
   end
 
+  -- The report path must never enter the persisted failure.
+  --
+  -- `schemas/task.schema.json` pins `failure` with additionalProperties=false
+  -- and state.lua's FAILURE_KEYS lists the same closed set, neither of which
+  -- knows `checks_report`. The runtime persists the record through `set_fields`
+  -- on the `already_failed` path, and that writes it verbatim -- unlike
+  -- `state.transition`, which normalises it -- so an extra key there reaches
+  -- the projection the project's own validator replays. The path travels in
+  -- the failure message, the remedy and the journaled reason instead.
+  local function assert_no_report_key(failure, label)
+    eq(type(failure), "table", label .. ": a typed failure is persisted")
+    eq(failure and failure.checks_report, nil,
+      label .. ": the report path stays out of the persisted failure")
+  end
+
+  -- Every `failure` object the turn wrote into the journal, whatever event
+  -- carried it, so a path leaked through `set_fields` cannot hide.
+  local function assert_journal_failures_clean(state, label)
+    for _, event in ipairs(state.events) do
+      if event.kind == "status" and type(event.failure) == "table" then
+        assert_no_report_key(event.failure, label .. " (status event)")
+      elseif event.kind == "field" and type(event.fields) == "table"
+        and type(event.fields.failure) == "table" then
+        assert_no_report_key(event.fields.failure, label .. " (field event)")
+      end
+    end
+  end
+
   -- A runtime wired like the one the scheduler builds, with the real checks
   -- writer and a fake `verify` the case chooses.
   local function build(env)
@@ -317,6 +345,8 @@ return function()
     has(rendered, "read the checks report at", "the remedy points at the report")
     eq(rendered:find("read the checks report and fix the code", 1, true), nil,
       "the remedy is not the generic sentence")
+    assert_no_report_key(tasks[verify_id].failure, "red verify")
+    assert_journal_failures_clean(state, "red verify")
   end
 
   -- (a2) When the write itself fails, no path is cited -----------------------
@@ -413,6 +443,8 @@ return function()
     has(journal_reason(state), cited, "the epic journaled reason contains the report path")
     has(recover_mod.describe(tasks[epic_id].failure), cited,
       "recover.describe renders the epic report path")
+    assert_no_report_key(tasks[epic_id].failure, "post-merge epic")
+    assert_journal_failures_clean(state, "post-merge epic")
   end
 
   -- (c) The same on a first-time epic merge whose base lands red --------------
@@ -481,6 +513,78 @@ return function()
     has(journal_reason(state), cited, "the first-time epic journaled reason contains the report path")
     has(recover_mod.describe(tasks[fresh_id].failure), cited,
       "recover.describe renders the first-time epic report path")
+    -- This is the `already_failed` path: `merge.fail_task` moved the task, so
+    -- the runtime persists the record through `set_fields`, which does not
+    -- normalise it. The record must still be schema-clean.
+    assert_no_report_key(tasks[fresh_id].failure, "first-time epic")
+    assert_journal_failures_clean(state, "first-time epic")
+  end
+
+  -- (d) A stale failure_reason from an earlier failure is replaced ------------
+  --
+  -- `failure_reason` survives a resume, so a task that failed once for another
+  -- cause still carries that line when its post-merge checks go red. Adopting
+  -- it verbatim would journal a reason that names no report while the operator
+  -- is told to read one: the runtime must re-derive it from the new failure.
+  do
+    local stale_id = "T-20261128-epicstale"
+    local stale_reason = "network: the remote ref could not be fetched"
+    local tasks = {
+      [stale_id] = {
+        id = stale_id,
+        kind = "epic",
+        status = "ready",
+        title = "epic",
+        branch = "metronome/epic/stale",
+        base_ref = "main",
+        checks = { "false" },
+      },
+    }
+    local state = fake_state(tasks)
+    local red_checks = {
+      ok = false,
+      ran = 1,
+      results = { { command = "false", code = 4, ok = false, stdout = "", stderr = "red" } },
+      failed = { { command = "false", code = 4, ok = false, stdout = "", stderr = "red" } },
+    }
+    local env = {
+      state = state,
+      task_id = stale_id,
+      checks = { verify = function() return { ok = true } end, write_report = checks.write_report },
+      merge = {
+        run = function()
+          -- An earlier failure left its reason on the task; the module fails it
+          -- again without synthesizing a new one.
+          state.transition(rt_root, stale_id, "failed", {
+            phase = "merge",
+            reason = stale_reason,
+          })
+          return {
+            ok = false,
+            error = "post-merge checks failed",
+            checks = red_checks,
+            merge = { method = "squash" },
+          }
+        end,
+      },
+    }
+    local result = drive(env)
+    eq(type(result), "table", "a red merge over a stale reason returns a result")
+
+    local cited = maki.fs.joinpath(rt_root, "checks", stale_id .. ".json")
+    eq(result and result.ok, false, "the epic is still failed")
+    eq(result and result.checks_report, cited, "the failure carries the report path")
+    eq(maki.fs.read(cited) ~= nil, true, "the report exists at the cited path")
+
+    local reason = journal_reason(state)
+    has(reason, cited, "the journaled reason names the report, not the stale cause")
+    eq(reason and reason:find(stale_reason, 1, true), nil,
+      "the stale failure_reason is not adopted verbatim")
+    has(tasks[stale_id].failure_reason, cited,
+      "the persisted failure_reason names the report too")
+    assert_no_report_key(tasks[stale_id].failure, "stale-reason epic")
+    assert_journal_failures_clean(state, "stale-reason epic")
+    eq(tasks[stale_id].status, "failed", "the task stays failed")
   end
 
   rmtree(rt_root)

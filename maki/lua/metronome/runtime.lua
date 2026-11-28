@@ -2409,8 +2409,15 @@ function M.new(deps)
   -- reason is what a human opens later, so when the rendered line lost the
   -- path, append it whole: a reason that cites a clipped path is a dead end,
   -- the very defect this report exists to remove.
-  local function reason_with_report(line, failure)
-    local report = type(failure) == "table" and failure.checks_report or nil
+  --
+  -- The path travels beside the failure, never inside it: the persisted
+  -- `failure` object is pinned to the schema's eight keys (see FAILURE_KEYS in
+  -- state.lua and schemas/task.schema.json), and `set_fields` writes it
+  -- verbatim, so a `checks_report` key stored there would poison the state the
+  -- project's own validator replays.
+  local function reason_with_report(line, failure, report)
+    report = is_non_empty(report) and report
+      or (type(failure) == "table" and failure.checks_report or nil)
     if is_non_empty(report) and not line:find(report, 1, true) then
       line = line .. " — report: " .. report
     end
@@ -2421,7 +2428,11 @@ function M.new(deps)
   -- line or a notification is actionable without reading the transcript.
   -- `recover.describe` is the authority: it normalises the message and bounds
   -- it. The local formatting only runs when that module is not wired.
-  describe_failure = function(failure, decision)
+  --
+  -- `report` is the checks report the failure cites, when it wrote one. It is
+  -- passed beside the record rather than stored on it: the record is persisted
+  -- into a schema that knows no such key.
+  describe_failure = function(failure, decision, report)
     failure = type(failure) == "table" and failure or {}
     decision = type(decision) == "table" and decision or {}
     local recover = recover_module()
@@ -2439,7 +2450,7 @@ function M.new(deps)
             line = line .. " — effective: " .. effective
           end
         end
-        return reason_with_report(line, failure)
+        return reason_with_report(line, failure, report)
       end
     end
     local action
@@ -2464,7 +2475,7 @@ function M.new(deps)
       remedy,
       action,
       tostring(failure.attempts or 0),
-      tostring(decision.max_attempts or "?")), failure)
+      tostring(decision.max_attempts or "?")), failure, report)
   end
 
   -- A step may hand back its own diagnosis: a fetch failure is a network or
@@ -2478,11 +2489,12 @@ function M.new(deps)
     failure.cause = diagnosis.cause or failure.cause
     failure.message = diagnosis.message or failure.message
     failure.remedy = diagnosis.remedy or failure.remedy
-    -- A diagnosis may cite an artefact the failure wrote (the checks report).
-    -- Carried on the record so the journaled reason can name its real path.
-    if is_non_empty(diagnosis.checks_report) then
-      failure.checks_report = diagnosis.checks_report
-    end
+    -- A diagnosis may cite an artefact the failure wrote (the checks report),
+    -- but the record must stay inside the schema's closed failure key set: it
+    -- is persisted verbatim by `set_fields` in the `already_failed` branch, and
+    -- a `checks_report` key there is rejected by the project's state validator.
+    -- The path already travels in `message` and `remedy`, and `handle_failure`
+    -- reads it off the diagnosis to append it to the journaled reason.
     failure.transient = diagnosis.transient == true
     failure.retryable = diagnosis.retryable == true
     failure.remediable = diagnosis.remediable ~= false
@@ -3647,6 +3659,11 @@ function M.new(deps)
     -- journal as "no error details", whatever the generic classifier makes of
     -- the string. Applied before the decision so the decision reads the record
     -- that will actually be persisted.
+    -- The checks report the failure cites travels beside the record, never in
+    -- it: the diagnosis already names the path in its message and remedy, and
+    -- the journaled reason appends it whole when `describe` clipped it.
+    local report = type(diagnosis) == "table" and is_non_empty(diagnosis.checks_report)
+      and diagnosis.checks_report or nil
     failure = typed_failure(failure, diagnosis, ropts)
     local decision
     if recover and type(recover.decide) == "function" then
@@ -3670,7 +3687,13 @@ function M.new(deps)
       -- task, and a module-initiated failure that writes neither a reason nor a
       -- failure record would otherwise leave `task.failure` missing, which is
       -- what the panel and a resume (`state.failure_of`) read.
-      if is_non_empty(now.failure_reason) then
+      --
+      -- A failure that cites a checks report re-derives its reason instead of
+      -- adopting `now.failure_reason`: a resumed task carries the reason of an
+      -- earlier failure verbatim (it survives a resume), and adopting it would
+      -- journal a line that names no report while the operator is told to read
+      -- one.
+      if is_non_empty(now.failure_reason) and not report then
         reason = now.failure_reason
         pcall(deps.state.set_fields, paths.root, task_id, { failure = failure })
       else
@@ -3678,14 +3701,14 @@ function M.new(deps)
         -- and `merge` both do). The journal event stays as the module wrote it,
         -- but persist the synthesized reason beside it so the projection, the
         -- log and the panel agree instead of showing a mute `failed`.
-        reason = describe_failure(failure, decision)
+        reason = describe_failure(failure, decision, report)
         pcall(deps.state.set_fields, paths.root, task_id, {
           failure = failure,
           failure_reason = reason,
         })
       end
     else
-      reason = describe_failure(failure, decision)
+      reason = describe_failure(failure, decision, report)
       pcall(deps.state.set_fields, paths.root, task_id, { failure = failure })
       if type(deps.state.transition) == "function" then
         local moved, merr = deps.state.transition(paths.root, task_id, "failed", {
