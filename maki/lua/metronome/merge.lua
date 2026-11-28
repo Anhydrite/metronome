@@ -1004,13 +1004,28 @@ local function run_impl(opts)
         local message = string.format("cannot publish the rebased branch %s: %s",
           branch, tostring(push_err))
         local diag = type(push_diag) == "table" and push_diag or nil
+        local cause = (diag and diag.cause) or "git_error"
+        -- `git.classify` files a `push_rejected` as non-transient because it
+        -- judges a bare replay of the same push, which stays refused. That is
+        -- not what the next attempt does: it refetches, rebases and
+        -- republishes, and the branch is already rebased locally, so a
+        -- rejected tip (or a ref lost to a racing git process) is exactly the
+        -- case that repairs itself. Typing it permanent here would hand it to
+        -- the recovery policy as `human` again: the task would be written
+        -- `failed` and paged to an operator even though the retry merges it.
+        -- The two causes a retry cannot fix -- bad credentials and an
+        -- unreachable remote -- keep their permanent typing, and an
+        -- undiagnosed push stays conservative.
+        local repairable = diag ~= nil
+          and cause ~= "auth_failed"
+          and cause ~= "remote_missing"
         local diagnosis = {
-          cause = (diag and diag.cause) or "git_error",
+          cause = cause,
           message = message,
           remedy = (diag and diag.hint)
             or "retry: the branch is already rebased, so the next attempt republishes it.",
-          transient = diag ~= nil and diag.transient == true,
-          retryable = true,
+          transient = repairable,
+          retryable = repairable,
           remediable = true,
         }
         return {

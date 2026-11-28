@@ -29,6 +29,7 @@ return function()
   local git = load_module("git")
   local state = load_module("state")
   local checks = load_module("checks")
+  local recover = load_module("recover")
 
   -- test_dir() empties and recreates the per-test workspace.
   local base_dir = test_dir("merge-concurrency")
@@ -381,6 +382,32 @@ return function()
     return merge.run(opts)
   end
 
+  -- What the runtime does with a step's own diagnosis -------------------------
+  --
+  -- A step that returns `diagnosis` has it folded onto the failure record by
+  -- `runtime.typed_failure` and then decided by `recover.decide`. `typed_failure`
+  -- is a local of runtime, so the fold is reproduced here field for field --
+  -- cause, message, remedy, transient, retryable, remediable -- and the REAL
+  -- recovery policy runs on the result. That is the assertion that matters: a
+  -- diagnosis the policy reads as permanent escalates the task to a human,
+  -- whatever the merge code's comment claims.
+  local function policy_decision(result, attempts)
+    local diag = result and result.diagnosis
+    eq(type(diag), "table", "the step hands its typed diagnosis to the runtime")
+    local failure = {
+      cause = diag and diag.cause,
+      message = diag and diag.message,
+      remedy = diag and diag.remedy,
+      transient = diag ~= nil and diag.transient == true,
+      retryable = diag ~= nil and diag.retryable == true,
+      remediable = diag == nil or diag.remediable ~= false,
+      attempts = attempts or 1,
+      phase = "merge",
+      at = 0,
+    }
+    return recover.decide(failure, { now = 0, max_attempts = 3 })
+  end
+
   -- Four branches, the same file, a base that moves between each merge -------
 
   local branches = {}
@@ -614,7 +641,23 @@ return function()
     "the refusal carries the typed git diagnosis")
   eq(refused and refused.diagnosis and refused.diagnosis.retryable, true,
     "the refusal is retryable, not condemned")
+  eq(refused and refused.diagnosis and refused.diagnosis.transient, true,
+    "the refusal is transient: the retry republishes the rebased branch")
   eq(push_calls, 1, "the push was attempted once")
+
+  -- Through the real failure policy: a refused publish must be auto-retried,
+  -- not written `failed` and paged to a human. `git.classify` types a
+  -- `push_rejected` as permanent on its own, so this is exactly where a
+  -- non-transient diagnosis would silently condemn the task.
+  local retry_decision = policy_decision(refused, 1)
+  eq(retry_decision.action, "auto_retry",
+    "the recovery policy retries a refused publish: " .. tostring(retry_decision.reason))
+  has(retry_decision.reason or "", "push_rejected",
+    "the retry decision names the cause")
+  eq(policy_decision(refused, 2).action, "auto_retry",
+    "a second refused publish is still retried")
+  eq(policy_decision(refused, 3).action, "human",
+    "past the attempt bound the refusal escalates instead of looping")
 
   -- No permanent failure: the task stays in merging for the retry, with no
   -- "merge failed" note left behind.
@@ -639,6 +682,56 @@ return function()
   assert_no_failed(id7, "the retried publish")
   assert_no_rebase_residue(wt7, "the retried publish")
   eq(count_lines(merged_log), 6, "the seventh pull request was really merged")
+
+  -- Credentials are the exception: a retry cannot fix them --------------------
+
+  -- The publish typing is not a blanket "retry everything": a push refused for
+  -- bad credentials would be refused again by every attempt, so it keeps its
+  -- permanent cause and the policy escalates it -- naming what a human must fix.
+  local wt8, id8, branch8 = seed_branch(nil, { "task-8.lua" })
+  seed_task(id8, wt8, 8)
+
+  -- Move the base under branch eight too, so it genuinely has to republish.
+  code, out = sh({ "git", "-C", hub, "checkout", "-q", "-B", "main", "origin/main" }, base_dir)
+  eq(code, 0, "hub is on main for the auth case: " .. out:sub(1, 120))
+  maki.fs.write(maki.fs.joinpath(hub, "moved-again.txt"), "base moved again\n")
+  sh({ "git", "-C", hub, "add", "-A" }, base_dir)
+  code, out = sh({ "git", "-C", hub, "commit", "-q", "-m", "feat: the base moves under branch eight" },
+    base_dir)
+  eq(code, 0, "the second base movement is committed: " .. out:sub(1, 120))
+  code, out = sh({ "git", "-C", hub, "push", "-q", "origin", "main" }, base_dir)
+  eq(code, 0, "the second base movement is pushed: " .. out:sub(1, 120))
+
+  local auth_git = {}
+  for k, v in pairs(git) do
+    auth_git[k] = v
+  end
+  auth_git.push = function()
+    return nil,
+      "push failed [auth_failed]: git could not authenticate with the remote",
+      {
+        what = "push",
+        cause = "auth_failed",
+        code = 128,
+        message = "git could not authenticate with the remote",
+        hint = "check the credentials or SSH key for this remote",
+        detail = "Authentication failed",
+      }
+  end
+
+  local denied = run_merge(id8, wt8, 8, { git = auth_git })
+  eq(type(denied), "table", "the denied publish returns a result")
+  eq(denied and denied.ok, false, "a denied publish is not a success")
+  eq(denied and denied.diagnosis and denied.diagnosis.cause, "auth_failed",
+    "the denial keeps its typed cause")
+  eq(denied and denied.diagnosis and denied.diagnosis.transient, false,
+    "an auth failure is not transient")
+  local auth_decision = policy_decision(denied, 1)
+  eq(auth_decision.action, "human",
+    "an auth failure escalates at once: " .. tostring(auth_decision.reason))
+  assert_no_failed(id8, "the denied publish")
+  assert_no_rebase_residue(wt8, "the denied publish")
+  eq(count_lines(merged_log), 6, "a denied publish merges no pull request")
 
   -- A red merged base is attributed to the task that broke it, with its cause -
 
