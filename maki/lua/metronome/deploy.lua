@@ -285,6 +285,340 @@ function M.write_log(root, task_id, result, opts)
   return log_path, nil
 end
 
+-- Cleanup --------------------------------------------------------------------
+--
+-- A deploy is the only step that can leave things running: the plan may start a
+-- server, a failing script stops halfway, git may leave a lock or an interrupted
+-- rebase behind. Every run therefore ends with a systematic cleanup, on success
+-- and on every failure path, before the result is returned.
+--
+-- What cleanup touches is never guessed. Processes come from the pidfile of the
+-- run (the pid its shell recorded, which is also its process group because the
+-- script runs in its own session); ports come from `deploy.md`, and only a port
+-- whose listening process belongs to the project (its cwd or command line names
+-- the repository) is released. There is no blind kill of an unknown process.
+--
+-- These are bounded: a cleanup must never wedge on a process that ignores
+-- SIGTERM, so each wait is a fixed number of slices, after which SIGKILL is
+-- sent and the summary records what happened.
+
+-- How many times `drain` may run a follow-up deploy in one call when a newer
+-- base landed during the run. Three is enough to absorb a burst of merges while
+-- guaranteeing that a pathological loop still terminates with the flag intact.
+M.DRAIN_FOLLOW_UP_MAX = 3
+
+local CLEANUP_WAIT_SLICES = 20
+local CLEANUP_WAIT_MS = 50
+
+local function sleep_ms(ms)
+  if type(maki.uv) == "table" and type(maki.uv.sleep) == "function" then
+    pcall(maki.uv.sleep, ms)
+  end
+end
+
+local function path_exists(path)
+  return fs.metadata(path) ~= nil
+end
+
+-- Run a cleanup tool. Like every shell-out in this module it never raises: a
+-- missing tool is a reported error, not a crash in the middle of a failure path.
+local function exec(args, opts)
+  opts = type(opts) == "table" and opts or {}
+  local job_opts = { cwd = opts.cwd, tail = 200 }
+  local ok_start, job, err = pcall(maki.fn.jobstart, args, job_opts)
+  if not ok_start then
+    err = job
+    job = nil
+  end
+  if not job and tostring(err):find("no active task", 1, true) then
+    job_opts.scope = "plugin"
+    local ok_retry, retry_job, retry_err = pcall(maki.fn.jobstart, args, job_opts)
+    if ok_retry then
+      job, err = retry_job, retry_err
+    else
+      job, err = nil, retry_job
+    end
+  end
+  if not job then
+    return nil, "cannot start " .. tostring(args[1]) .. ": " .. tostring(err)
+  end
+  local result, werr = maki.fn.jobwait(job, opts.timeout_ms or 30000)
+  if not result then
+    return nil, tostring(args[1]) .. " did not finish: " .. tostring(werr)
+  end
+  return {
+    code = result.exit_code,
+    stdout = result.stdout or "",
+    stderr = result.stderr or "",
+    ok = result.exit_code == 0,
+  }
+end
+
+local function canonical_dir(path)
+  if not is_non_empty(path) then
+    return nil
+  end
+  local result = exec({ "readlink", "-f", path })
+  if result and result.ok then
+    local resolved = trim(result.stdout)
+    if resolved ~= "" then
+      return resolved
+    end
+  end
+  return path
+end
+
+-- The pidfile of one deploy run. It lives next to the deploy log, so an
+-- operator can see what the run spawned after the fact.
+local function pidfile_for(root, id)
+  if not is_non_empty(root) or not is_non_empty(id) then
+    return nil
+  end
+  return fs.joinpath(fs.joinpath(root, "deploy"), tostring(id) .. ".pids")
+end
+
+local function read_pids(path)
+  local pids, seen = {}, {}
+  if not is_non_empty(path) then
+    return pids
+  end
+  local text = fs.read(path)
+  if type(text) ~= "string" then
+    return pids
+  end
+  for line in text:gmatch("[^\n]+") do
+    local pid = tonumber(trim(line))
+    if pid and pid > 1 and not seen[pid] then
+      seen[pid] = true
+      pids[#pids + 1] = pid
+    end
+  end
+  return pids
+end
+
+-- `kill -0 -<pgid>` asks the kernel whether the group still has members. The
+-- leader may already be gone while a background child keeps the group alive,
+-- which is exactly the leftover a cleanup must catch.
+local function group_running(pgid)
+  local result = exec({ "kill", "-0", "-" .. tostring(pgid) })
+  return result ~= nil and result.ok == true
+end
+
+local function wait_until(predicate)
+  for _ = 1, CLEANUP_WAIT_SLICES do
+    if predicate() then
+      return true
+    end
+    sleep_ms(CLEANUP_WAIT_MS)
+  end
+  return predicate()
+end
+
+local function kill_group(pgid)
+  if not group_running(pgid) then
+    return false
+  end
+  exec({ "kill", "-TERM", "-" .. tostring(pgid) })
+  if not wait_until(function()
+    return not group_running(pgid)
+  end) then
+    exec({ "kill", "-KILL", "-" .. tostring(pgid) })
+    wait_until(function()
+      return not group_running(pgid)
+    end)
+  end
+  return true
+end
+
+local function terminate_pid(pid)
+  if not path_exists("/proc/" .. tostring(pid)) then
+    return false
+  end
+  exec({ "kill", "-TERM", tostring(pid) })
+  if not wait_until(function()
+    return not path_exists("/proc/" .. tostring(pid))
+  end) then
+    exec({ "kill", "-KILL", tostring(pid) })
+    wait_until(function()
+      return not path_exists("/proc/" .. tostring(pid))
+    end)
+  end
+  return true
+end
+
+-- The ports a plan declares. Only an explicit annotation counts: "port 3000",
+-- "port: 3000", "PORT=3000", or a localhost URL. A number elsewhere in the
+-- prose is never treated as a port.
+function M.declared_ports(text)
+  local ports, seen = {}, {}
+  if type(text) ~= "string" then
+    return ports
+  end
+  local function add(value)
+    local port = tonumber(value)
+    if not port or port < 1 or port > 65535 or seen[port] then
+      return
+    end
+    seen[port] = true
+    ports[#ports + 1] = port
+  end
+  for value in text:gmatch("[Pp][Oo][Rr][Tt]%s*[:=]?%s*(%d%d+)") do
+    add(value)
+  end
+  for value in text:gmatch("localhost:(%d%d+)") do
+    add(value)
+  end
+  for value in text:gmatch("127%.0%.0%.1:(%d%d+)") do
+    add(value)
+  end
+  return ports
+end
+
+local function listening_pids(port)
+  local pids, seen = {}, {}
+  local result = exec({ "ss", "-ltnpH", "sport = :" .. tostring(port) })
+  if not result or not result.ok then
+    return pids
+  end
+  for value in result.stdout:gmatch("pid=(%d+)") do
+    local pid = tonumber(value)
+    if pid and not seen[pid] then
+      seen[pid] = true
+      pids[#pids + 1] = pid
+    end
+  end
+  return pids
+end
+
+-- A listener belongs to the project when its cwd is inside the repository or
+-- its command line names it. Anything else is somebody else's process and is
+-- left strictly alone.
+local function belongs_to_project(pid, repo)
+  if not repo or not pid then
+    return false
+  end
+  local cwd = exec({ "readlink", "-f", "/proc/" .. tostring(pid) .. "/cwd" })
+  if cwd and cwd.ok then
+    local path = trim(cwd.stdout)
+    if path ~= "" and (path == repo or path:sub(1, #repo + 1) == repo .. "/") then
+      return true
+    end
+  end
+  local cmdline = fs.read("/proc/" .. tostring(pid) .. "/cmdline")
+  if type(cmdline) == "string" and cmdline:find(repo, 1, true) then
+    return true
+  end
+  return false
+end
+
+-- Snapshot the declared ports this project owns *before* any kill: the
+-- process-group cleanup below may take the listener down, and the summary must
+-- still name the port that was released.
+local function owned_listeners(ports, repo)
+  local released, pids, seen = {}, {}, {}
+  for _, port in ipairs(ports or {}) do
+    for _, pid in ipairs(listening_pids(port)) do
+      if belongs_to_project(pid, repo) then
+        released[#released + 1] = port
+        if not seen[pid] then
+          seen[pid] = true
+          pids[#pids + 1] = pid
+        end
+        break
+      end
+    end
+  end
+  return released, pids
+end
+
+function M.cleanup_text(summary)
+  summary = type(summary) == "table" and summary or {}
+  local parts = {}
+
+  local residue = {}
+  for _, item in ipairs(type(summary.residue) == "table" and summary.residue or {}) do
+    residue[#residue + 1] = tostring(item)
+  end
+  parts[#parts + 1] = "residue: " .. (#residue > 0 and table.concat(residue, ", ") or "none")
+
+  local processes = {}
+  for _, pid in ipairs(type(summary.processes) == "table" and summary.processes or {}) do
+    processes[#processes + 1] = tostring(pid)
+  end
+  parts[#parts + 1] = "processes: " .. (#processes > 0 and table.concat(processes, ", ") or "none")
+
+  local ports = {}
+  for _, port in ipairs(type(summary.ports) == "table" and summary.ports or {}) do
+    ports[#ports + 1] = tostring(port)
+  end
+  parts[#parts + 1] = "ports: " .. (#ports > 0 and table.concat(ports, ", ") or "none")
+
+  local errors = type(summary.errors) == "table" and summary.errors or {}
+  if #errors > 0 then
+    parts[#parts + 1] = "errors: " .. table.concat(errors, "; ")
+  end
+
+  return table.concat(parts, "\n")
+end
+
+-- The systematic cleanup of one run. It never raises and always returns a
+-- summary, so it can run on a failure path without masking the failure.
+function M.cleanup(id, ctx, opts)
+  opts = type(opts) == "table" and opts or {}
+  ctx = type(ctx) == "table" and ctx or {}
+
+  local summary = { ok = true, residue = {}, processes = {}, ports = {}, errors = {} }
+  local function note_error(message)
+    summary.ok = false
+    summary.errors[#summary.errors + 1] = message
+  end
+
+  if opts.cleanup ~= false then
+    -- git residue: a stale lock or an interrupted rebase wedges every later
+    -- git call on this worktree.
+    local git = type(opts.git) == "table" and opts.git or nil
+    if not git then
+      local loaded, module = pcall(require, "metronome.git")
+      if loaded and type(module) == "table" then
+        git = module
+      end
+    end
+    local worktree = ctx.worktree or opts.worktree or opts.repo
+    if git and type(git.cleanup_residue) == "function" and is_non_empty(worktree) then
+      local called, cleaned = pcall(git.cleanup_residue, worktree)
+      if called and type(cleaned) == "table" then
+        summary.residue = cleaned
+        if cleaned.error then
+          note_error("residue: " .. tostring(cleaned.error))
+        end
+      elseif not called then
+        note_error("residue: " .. tostring(cleaned))
+      end
+    end
+
+    -- Every child this run actually spawned, then every declared port whose
+    -- listener is this project's. The ports are identified before the group
+    -- kill, because killing the group releases them too.
+    local repo = canonical_dir(opts.repo or worktree)
+    local released_ports, listener_pids = owned_listeners(M.declared_ports(ctx.plan), repo)
+
+    summary.processes = {}
+    for _, pid in ipairs(read_pids(ctx.pidfile)) do
+      if kill_group(pid) then
+        summary.processes[#summary.processes + 1] = pid
+      end
+    end
+
+    for _, pid in ipairs(listener_pids) do
+      terminate_pid(pid)
+    end
+    summary.ports = released_ports
+  end
+
+  summary.text = M.cleanup_text(summary)
+  return summary
+end
+
 -- Run ------------------------------------------------------------------------
 
 -- The sheet is what qualification wrote. A caller may pass it directly; when it
@@ -365,13 +699,32 @@ function M.plan_script(text)
   return table.concat(blocks, "\n"), nil
 end
 
+local function shell_quote(value)
+  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
 -- Run the extracted commands with bash, in the repository, and stop on the
 -- first non-zero exit. `set -e` makes a failed step stop the rest; the output
 -- is kept for the deploy log.
+--
+-- When a pidfile is given the script runs in a session of its own
+-- (`setsid -w`), so its pid is also its process group and a daemonised child
+-- stays in that group. The shell records that pid before the first step: the
+-- cleanup then signals the group, never a guessed pid, and a leftover server
+-- started by the plan cannot survive the run. `-w` makes the job wait for the
+-- script itself even when setsid forks to become the session leader, so the
+-- captured output is still complete.
 function M.run_script(script, opts)
   opts = type(opts) == "table" and opts or {}
-  local body = "set -e\n" .. tostring(script)
-  local args = { "bash", "-lc", body }
+  local body = "set -e\n"
+  local pidfile = opts.pidfile
+  if is_non_empty(pidfile) then
+    body = body .. "printf '%s\\n' \"$$\" > " .. shell_quote(pidfile) .. "\n"
+  end
+  body = body .. tostring(script)
+  local args = is_non_empty(pidfile)
+    and { "setsid", "-w", "bash", "-lc", body }
+    or { "bash", "-lc", body }
   local job_opts = { cwd = opts.cwd, tail = 400 }
   local ok_start, job, err = pcall(maki.fn.jobstart, args, job_opts)
   if not ok_start then
@@ -483,7 +836,12 @@ local function run_impl(opts)
   local run
   local script = opts.script == true and M.plan_script(plan) or nil
   if script then
-    run = M.run_script(script, { cwd = opts.repo, timeout_ms = opts.timeout_ms })
+    local cleanup_ctx = type(opts._cleanup) == "table" and opts._cleanup or nil
+    run = M.run_script(script, {
+      cwd = opts.repo,
+      timeout_ms = opts.timeout_ms,
+      pidfile = cleanup_ctx and cleanup_ctx.pidfile or nil,
+    })
   else
     local session_opts = type(opts.session_opts) == "table" and opts.session_opts or {}
     local called
@@ -558,14 +916,92 @@ local function run_impl(opts)
   return { ok = true, deployed = true, log = log, run = run, task_id = id }
 end
 
+local function task_id_of(opts)
+  local task = opts.task
+  if type(task) == "table" and is_non_empty(task.id) then
+    return task.id
+  end
+  if is_non_empty(task) then
+    return task
+  end
+  if is_non_empty(opts.task_id) then
+    return opts.task_id
+  end
+  return nil
+end
+
+-- Re-write the deploy log so it carries the script output *and* the cleanup
+-- summary. Existing headers, attempts and cost are preserved; a run that never
+-- wrote a log (refused before the runner) keeps no log rather than gaining a
+-- misleading one.
+local function record_cleanup(result, cleanup, opts)
+  if type(result.log) ~= "string" or type(cleanup) ~= "table" then
+    return
+  end
+  local id = result.task_id
+  if not is_non_empty(id) or not is_non_empty(opts.root) then
+    return
+  end
+
+  local run = type(result.run) == "table" and result.run or {}
+  local text = type(run.text) == "string" and run.text or ""
+  if text ~= "" and text:sub(-1) ~= "\n" then
+    text = text .. "\n"
+  end
+  text = text .. "\n## Cleanup\n" .. tostring(cleanup.text or "none") .. "\n"
+
+  local log = M.write_log(opts.root, id, {
+    ok = result.ok == true,
+    error = result.error,
+    text = text,
+    attempts = run.attempts,
+    cost = run.cost,
+  }, opts)
+  if log then
+    result.log = log
+  end
+end
+
 -- A deploy is a chain of injected calls; any one of them could raise. The
--- contract is a result table, so the unexpected becomes `{ ok = false }`.
+-- contract is a result table, so the unexpected becomes `{ ok = false }` --
+-- and the cleanup below still runs, because a raise mid-deploy is exactly the
+-- case that leaves a process or a git residue behind.
 function M.run(opts)
   opts = type(opts) == "table" and opts or {}
-  local called, result = pcall(run_impl, opts)
-  if not called then
-    return { ok = false, error = tostring(result) }
+
+  local id = task_id_of(opts)
+  local ctx = { root = opts.root, pidfile = pidfile_for(opts.root, id) }
+  if ctx.pidfile then
+    pcall(fs.mkdir, fs.joinpath(opts.root, "deploy"), { parents = true })
+    -- A stale pidfile would make the cleanup signal a recycled pid; each run
+    -- starts from an empty one.
+    pcall(fs.rm, ctx.pidfile, { force = true })
   end
+
+  if type(opts.plan) == "string" then
+    ctx.plan = opts.plan
+  else
+    local plan = M.plan(opts)
+    ctx.plan = type(plan) == "string" and plan or nil
+  end
+
+  local run_opts = {}
+  for key, value in pairs(opts) do
+    run_opts[key] = value
+  end
+  run_opts._cleanup = ctx
+
+  local called, result = pcall(run_impl, run_opts)
+  if not called then
+    result = { ok = false, error = tostring(result), task_id = id }
+  end
+  if type(result) ~= "table" then
+    result = { ok = false, error = "run returned no result", task_id = id }
+  end
+
+  local cleanup = M.cleanup(result.task_id or id, ctx, opts)
+  result.cleanup = cleanup
+  record_cleanup(result, cleanup, opts)
   return result
 end
 
@@ -705,18 +1141,54 @@ local function drain_impl(opts)
     return { ok = false, locked = true, single_flight = true, owner = owner, error = lerr }
   end
 
-  local pending = state.deploy_pending(root)
-  local result
-  if type(pending) ~= "table" or not is_non_empty(pending.base) then
-    result = { ok = false, no_pending = true, error = "no deploy pending" }
-  else
-    local ran, value = pcall(drain_locked, state, root, pending, opts)
-    if ran and type(value) == "table" then
-      result = value
-    elseif ran then
-      result = { ok = false, error = "drain returned no result" }
+  -- A base that landed during the run would otherwise wait for another caller
+  -- to start a new drain. When `follow_up` is asked for, this drain carries the
+  -- follow-up itself, under the same lock, for a bounded number of rounds. The
+  -- default is the historical report-only behaviour, so a caller that drives
+  -- drains explicitly is not surprised by extra deploys.
+  local max_rounds = opts.follow_up == true
+    and (tonumber(opts.max_follow_ups) or M.DRAIN_FOLLOW_UP_MAX)
+    or 1
+  if max_rounds < 1 then
+    max_rounds = 1
+  end
+
+  local rounds = {}
+  for _ = 1, max_rounds do
+    local pending = state.deploy_pending(root)
+    local round
+    if type(pending) ~= "table" or not is_non_empty(pending.base) then
+      round = { ok = false, no_pending = true, error = "no deploy pending" }
     else
-      result = { ok = false, error = tostring(value) }
+      local ran, value = pcall(drain_locked, state, root, pending, opts)
+      if ran and type(value) == "table" then
+        round = value
+      elseif ran then
+        round = { ok = false, error = "drain returned no result" }
+      else
+        round = { ok = false, error = tostring(value) }
+      end
+    end
+    rounds[#rounds + 1] = round
+
+    -- A deferred, locked, no-pending or failed round never owes a follow-up;
+    -- a failure is returned, never overwritten by a later round.
+    if round.follow_up ~= true or opts.follow_up ~= true or round.ok ~= true then
+      break
+    end
+  end
+
+  local result = rounds[#rounds] or { ok = false, error = "drain returned no result" }
+  result.follow_up_rounds = #rounds
+  if opts.follow_up == true then
+    result.rounds = rounds
+    if #rounds > 1 then
+      result.first = rounds[1]
+    end
+    -- The bound was reached and a base is still owed: say so instead of
+    -- silently dropping it. The flag survives for the next drain.
+    if #rounds >= max_rounds and result.follow_up == true then
+      result.bounded = true
     end
   end
 
@@ -729,11 +1201,16 @@ local function drain_impl(opts)
   return result
 end
 
--- Drain at most one base. The contract mirrors M.run: a result table, never a
+-- Drain the pending base. The contract mirrors M.run: a result table, never a
 -- raise. `locked` means another deployer holds the lock, `no_pending` means
 -- there was nothing to do, `deferred` means the flag was left for a later
 -- drain, `drained` means the flag was cleared, and `follow_up` means a newer
 -- base arrived during the run and exactly one more drain is owed.
+--
+-- With `follow_up = true`, the newer base is drained in the same call, under
+-- the same lock, bounded by `DRAIN_FOLLOW_UP_MAX` rounds; `rounds` lists every
+-- round and `bounded` says the bound was reached with a base still owed. The
+-- flag then survives for the next drain.
 function M.drain(opts)
   opts = type(opts) == "table" and opts or {}
   local called, result = pcall(drain_impl, opts)

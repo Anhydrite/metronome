@@ -743,6 +743,92 @@ function M.reset_hard(worktree, sha)
   return M.head_sha(worktree)
 end
 
+-- Residue cleanup ------------------------------------------------------------
+
+-- A deploy or a repair can be interrupted between two git calls: a killed
+-- process leaves `.git/index.lock`, a conflicted rebase leaves `.git/REBASE_HEAD`
+-- and a `rebase-merge`/`rebase-apply` directory behind. Those residues wedge
+-- every later git call on the same worktree, so they are removed
+-- systematically before the next turn -- never diagnosed by hand.
+--
+-- The paths are looked up through `git rev-parse --absolute-git-dir`, because
+-- in a linked worktree `.git` is a file pointing at the real git directory.
+-- Every step is best-effort: the caller gets the list of what was cleaned, and
+-- a broken repository is reported as an `error` entry instead of a raise.
+
+local function trim_text(s)
+  return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function path_exists(path)
+  return fs.metadata(path) ~= nil
+end
+
+local function remove_path(path, recursive)
+  pcall(fs.rm, path, { recursive = recursive and true or false, force = true })
+  return not path_exists(path)
+end
+
+local function residue_git_dir(worktree, opts)
+  if type(opts.git_dir) == "string" and opts.git_dir ~= "" then
+    return opts.git_dir
+  end
+  local result = run({ "git", "-C", worktree, "rev-parse", "--absolute-git-dir" })
+  if result and result.ok then
+    local dir = trim_text(result.stdout)
+    if dir ~= "" then
+      return dir
+    end
+  end
+  return fs.joinpath(worktree, ".git")
+end
+
+function M.cleanup_residue(worktree, opts)
+  opts = type(opts) == "table" and opts or {}
+  local cleaned = {}
+
+  local called, err = pcall(function()
+    if type(worktree) ~= "string" or worktree == "" then
+      error("cleanup_residue needs a worktree")
+    end
+
+    local git_dir = residue_git_dir(worktree, opts)
+
+    local index_lock = fs.joinpath(git_dir, "index.lock")
+    if path_exists(index_lock) then
+      remove_path(index_lock)
+      cleaned[#cleaned + 1] = "index.lock"
+    end
+
+    local rebase_head = fs.joinpath(git_dir, "REBASE_HEAD")
+    if path_exists(rebase_head) then
+      remove_path(rebase_head)
+      cleaned[#cleaned + 1] = "REBASE_HEAD"
+    end
+
+    -- One of the two directories exists while a rebase is in progress. `git
+    -- rebase --abort` is asked first, because it restores the branch; a
+    -- directory git no longer recognises is residue and is removed directly so
+    -- the worktree is usable again either way.
+    for _, name in ipairs({ "rebase-merge", "rebase-apply" }) do
+      local rebase_dir = fs.joinpath(git_dir, name)
+      if path_exists(rebase_dir) then
+        local result = run({ "git", "-C", worktree, "rebase", "--abort" })
+        if not (result and result.ok) or path_exists(rebase_dir) then
+          remove_path(rebase_dir, true)
+        end
+        cleaned[#cleaned + 1] = "rebase:" .. name
+        break
+      end
+    end
+  end)
+
+  if not called then
+    cleaned.error = tostring(err)
+  end
+  return cleaned
+end
+
 -- The conflict markers git leaves in an unmerged file: a hunk starts at
 -- `<<<<<<<` and closes at `>>>>>>>`. Reading the file is the only way to show
 -- the caller the exact lines the repair must decide between; `git diff` on an
