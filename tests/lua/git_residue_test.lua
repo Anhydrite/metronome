@@ -460,6 +460,149 @@ return function()
   eq(sub_count, 1, "the main checkout is listed once when probing from a subdirectory")
   eq(sub_protected, true, "the main checkout is never removable when probing from a subdirectory")
 
+  -- An interrupted rebase is more than a marker file --------------------------
+  --
+  -- `.git/rebase-merge` is what makes git refuse a new rebase and makes `git
+  -- status` report "rebase in progress"; deleting REBASE_HEAD alone leaves the
+  -- checkout exactly as wedged. Detection must see the state directory and
+  -- cleanup must end the rebase, not just erase its marker.
+  local repo2 = maki.fs.joinpath(base, "repo2")
+  maki.fs.mkdir(repo2, { parents = true })
+  code, out = sh({ "git", "init", "-b", "main" }, repo2)
+  eq(code, 0, "rebase repo created: " .. out:sub(1, 80))
+  sh({ "git", "config", "user.email", "test@example.com" }, repo2)
+  sh({ "git", "config", "user.name", "Test" }, repo2)
+  maki.fs.write(maki.fs.joinpath(repo2, "f.txt"), "base\n")
+  sh({ "git", "add", "-A" }, repo2)
+  code, out = sh({ "git", "commit", "-m", "chore: base" }, repo2)
+  eq(code, 0, "rebase base commit: " .. out:sub(1, 80))
+  -- The rebased branch and its upstream touch the same line, so the rebase
+  -- stops on a real conflict and leaves a real state directory behind.
+  sh({ "git", "checkout", "-b", "topic" }, repo2)
+  maki.fs.write(maki.fs.joinpath(repo2, "f.txt"), "topic\n")
+  sh({ "git", "add", "-A" }, repo2)
+  code, out = sh({ "git", "commit", "-m", "feat: topic" }, repo2)
+  eq(code, 0, "topic commit: " .. out:sub(1, 80))
+  sh({ "git", "checkout", "main" }, repo2)
+  maki.fs.write(maki.fs.joinpath(repo2, "f.txt"), "main\n")
+  sh({ "git", "add", "-A" }, repo2)
+  code, out = sh({ "git", "commit", "-m", "feat: main" }, repo2)
+  eq(code, 0, "main commit: " .. out:sub(1, 80))
+  sh({ "git", "checkout", "topic" }, repo2)
+  code = sh({ "git", "rebase", "main" }, repo2)
+  eq(code ~= 0, true, "the rebase stops on the conflict")
+
+  local repo2_git = gitdir_of(repo2)
+  eq(type(repo2_git) == "string" and repo2_git ~= "", true, "rebase repo git dir resolved")
+  eq(exists(maki.fs.joinpath(repo2_git, "rebase-merge")), true,
+    "the interrupted rebase leaves a rebase-merge directory")
+  eq(exists(maki.fs.joinpath(repo2_git, "REBASE_HEAD")), true,
+    "the interrupted rebase leaves a REBASE_HEAD marker")
+
+  local r2, r2err = git.residue(repo2)
+  eq(r2err, nil, "rebase residue has no error: " .. tostring(r2err))
+  eq(find(r2, "rebase_head") ~= nil, true, "the interrupted rebase marker is detected")
+  local r2_state = find(r2, "rebase_state")
+  eq(r2_state ~= nil, true, "the rebase state directory is detected")
+  eq(r2_state and r2_state.path, maki.fs.joinpath(repo2_git, "rebase-merge"),
+    "the state directory path is reported")
+  eq(r2_state and r2_state.removable, true, "the main checkout's rebase state is removable")
+
+  local r2_report, r2_cerr = git.clear_residue(repo2, r2, {})
+  eq(r2_cerr, nil, "rebase cleanup has no error: " .. tostring(r2_cerr))
+  eq(r2_report and #r2_report.errors, 0,
+    "rebase cleanup reports no error entry: " .. tostring(r2_report and r2_report.errors[1]))
+  eq(exists(maki.fs.joinpath(repo2_git, "rebase-merge")), false, "the rebase state directory is gone")
+  eq(exists(maki.fs.joinpath(repo2_git, "rebase-apply")), false, "no rebase-apply is left")
+  eq(exists(maki.fs.joinpath(repo2_git, "REBASE_HEAD")), false, "the rebase marker is gone")
+  -- The checkout is really back: the abort restored the branch and the tree,
+  -- so a new rebase starts instead of being refused by the stale state dir.
+  eq(select(2, sh({ "git", "rev-parse", "--abbrev-ref", "HEAD" }, repo2)):gsub("%s+$", ""), "topic",
+    "the abort restored the rebased branch")
+  eq(select(2, sh({ "git", "status", "--porcelain" }, repo2)):gsub("%s+$", ""), "",
+    "the abort left a clean checkout")
+  code, out = sh({ "git", "rebase", "main" }, repo2)
+  eq(out:find("rebase%-merge", 1) == nil and out:find("already", 1) == nil, true,
+    "git accepts a new rebase after cleanup: " .. out:sub(1, 120))
+  sh({ "git", "rebase", "--abort" }, repo2)
+  eq(exists(maki.fs.joinpath(repo2_git, "rebase-merge")), false,
+    "the replayed rebase is aborted so no residue is left for the next case")
+
+  -- A single protected dead registration must not shield a stray -------------
+  --
+  -- `git worktree prune` is all-or-nothing, so the registration of a resumable
+  -- task whose checkout vanished cannot be the reason another dead
+  -- registration survives: the stray is removed by name, the protected one is
+  -- kept, and the report says exactly what happened.
+  local wt_stray = maki.fs.joinpath(worktrees, "stray-dead")
+  code, out = sh({ "git", "worktree", "add", "-b", "scratch/stray", wt_stray, "main" }, repo)
+  eq(code, 0, "stray worktree created: " .. out:sub(1, 80))
+  maki.fs.rm(wt_stray, { recursive = true })
+  eq(exists(wt_stray), false, "the stray checkout is gone")
+  local mixed = select(1, git.residue(repo, { tasks = gone_tasks }))
+  local stray_entry = find(mixed, "worktree", wt_stray)
+  eq(stray_entry ~= nil, true, "the dead stray registration is still listed")
+  eq(stray_entry and stray_entry.task_id, nil, "the stray registration belongs to no task")
+  eq(stray_entry and stray_entry.removable, true, "the dead stray registration is removable")
+  local mixed_protected = find(mixed, "worktree", wt_gone)
+  eq(mixed_protected ~= nil, true, "the protected dead registration is listed in the same snapshot")
+  local mixed_report, mixed_err = git.clear_residue(repo, { stray_entry, mixed_protected },
+    { tasks = gone_tasks })
+  eq(mixed_err, nil, "mixed cleanup has no error: " .. tostring(mixed_err))
+  eq(mixed_report and #mixed_report.errors, 0,
+    "mixed cleanup reports no error: " .. tostring(mixed_report and mixed_report.errors[1]))
+  local registrations = {}
+  for _, entry in ipairs(maki.fs.dir(maki.fs.joinpath(repo_git, "worktrees")) or {}) do
+    registrations[entry[1]] = true
+  end
+  eq(registrations["stray-dead"], nil, "the stray registration is really gone")
+  eq(registrations["T-20261128-0202"], true, "the protected registration survives the same pass")
+  eq(mixed_report and mixed_report.pruned, false,
+    "the global prune is skipped while a protected dead registration exists")
+  local mixed_present = {}
+  for _, line in ipairs(lines(select(2, sh({ "git", "worktree", "list", "--porcelain" }, repo)))) do
+    local listed_path = line:match("^worktree%s+(.+)$")
+    if listed_path then mixed_present[listed_path] = true end
+  end
+  eq(mixed_present[wt_stray], nil, "the stray worktree is unregistered")
+
+  -- A detected snapshot can be refreshed; a hand pin cannot -------------------
+  --
+  -- residue() marks its own entries `pinned = false`: a worktree collected
+  -- while its task was failed becomes removable once a fresh task list says
+  -- merged. A caller's pin is an instruction, not a snapshot, so the same
+  -- refresh never lifts it.
+  local wt_refresh = maki.fs.joinpath(worktrees, "T-20261128-0303")
+  code, out = sh({ "git", "worktree", "add", "-b", "metronome/failed-T-20261128-0303", wt_refresh, "main" }, repo)
+  eq(code, 0, "refresh worktree created: " .. out:sub(1, 80))
+  local refresh_branch = "metronome/failed-T-20261128-0303"
+  local refresh_failed = { { id = "T-20261128-0303", status = "failed", worktree = wt_refresh, branch = refresh_branch } }
+  local refresh_entry = find(select(1, git.residue(repo, { tasks = refresh_failed })), "worktree", wt_refresh)
+  eq(refresh_entry ~= nil, true, "the failed task's worktree is listed")
+  eq(refresh_entry and refresh_entry.protected, true, "the failed task's worktree is protected at detection")
+  eq(refresh_entry and refresh_entry.pinned, false, "a detected entry is not a caller's pin")
+  local refresh_merged = { { id = "T-20261128-0303", status = "merged", worktree = wt_refresh, branch = refresh_branch } }
+  local refresh_report = git.clear_residue(repo, { refresh_entry }, { tasks = refresh_merged })
+  eq(refresh_report and #refresh_report.removed, 1,
+    "a fresh merged status makes a detected snapshot removable")
+  eq(exists(wt_refresh), false, "the merged task's worktree is really gone")
+
+  local wt_pin = maki.fs.joinpath(worktrees, "T-20261128-0304")
+  local pin_branch = "metronome/failed-T-20261128-0304"
+  code, out = sh({ "git", "worktree", "add", "-b", pin_branch, wt_pin, "main" }, repo)
+  eq(code, 0, "pinned worktree created: " .. out:sub(1, 80))
+  local pin_failed = { { id = "T-20261128-0304", status = "failed", worktree = wt_pin, branch = pin_branch } }
+  local pin_merged = { { id = "T-20261128-0304", status = "merged", worktree = wt_pin, branch = pin_branch } }
+  local pin_entry = find(select(1, git.residue(repo, { tasks = pin_failed })), "worktree", wt_pin)
+  eq(pin_entry ~= nil, true, "the worktree to pin is listed")
+  -- The caller pins it by hand: the entry now carries the instruction, and the
+  -- status refresh may not lift it.
+  pin_entry.pinned = true
+  local pin_report = git.clear_residue(repo, { pin_entry }, { tasks = pin_merged })
+  eq(pin_report and #pin_report.kept, 1, "a hand-pinned entry is kept despite the merged status")
+  eq(pin_report and #pin_report.removed, 0, "a hand-pinned entry is not removed")
+  eq(exists(wt_pin), true, "a hand-pinned worktree survives")
+
   -- Never raise on a directory that is not a git repository.
   local not_repo = maki.fs.joinpath(base, "plain")
   maki.fs.mkdir(not_repo, { parents = true })

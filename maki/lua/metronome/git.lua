@@ -621,6 +621,34 @@ local RESIDUE_MARKERS = {
   { file = "CHERRY_PICK_HEAD", kind = "cherry_pick_head" },
 }
 
+-- A marker file is only the visible half of an interrupted operation: the state
+-- directory next to it is what git actually consults. `git rebase` refuses to
+-- start because `.git/rebase-merge` (or `.git/rebase-apply`) exists, not because
+-- `REBASE_HEAD` does, so deleting the marker alone leaves the checkout reporting
+-- "rebase in progress" and just as wedged as before.
+local RESIDUE_STATES = {
+  { dir = "rebase-merge", kind = "rebase_state" },
+  { dir = "rebase-apply", kind = "rebase_state" },
+}
+
+-- How to end each interrupted operation the way its owner would by hand. An
+-- abort restores the pre-operation HEAD, which removing the state directory
+-- alone does not do; cleanup therefore always tries the abort first.
+local RESIDUE_ABORT = {
+  rebase_head = { "rebase", "--abort" },
+  rebase_state = { "rebase", "--abort" },
+  merge_head = { "merge", "--abort" },
+  cherry_pick_head = { "cherry-pick", "--abort" },
+}
+
+-- State directories left behind by a kind when the abort could not run (no
+-- checkout left to point at, a half-written state, git too old to know the
+-- command). They are swept after the abort attempt so the checkout is usable.
+local RESIDUE_STATE_DIRS = {
+  rebase_head = { "rebase-merge", "rebase-apply" },
+  cherry_pick_head = { "sequencer" },
+}
+
 -- A task in one of these statuses has nothing left to protect. Every other
 -- status -- running, verifying, failed, stalled, abandoned, ... -- is either
 -- active or resumable, so its worktree is off limits.
@@ -628,10 +656,26 @@ local RESIDUE_DONE = { merged = true, deployed = true }
 
 local RESIDUE_KINDS = {
   rebase_head = true,
+  rebase_state = true,
   merge_head = true,
   cherry_pick_head = true,
   index_lock = true,
 }
+
+-- The state directories that belong to a given residue entry. A
+-- `rebase_state` entry *is* the directory; the marker kinds name the siblings a
+-- cleanup has to sweep once the abort attempt is over.
+local function residue_state_dirs(git_dir, kind, path)
+  local out = {}
+  if kind == "rebase_state" then
+    out[1] = path
+    return out
+  end
+  for _, name in ipairs(RESIDUE_STATE_DIRS[kind] or {}) do
+    out[#out + 1] = maki.fs.joinpath(git_dir, name)
+  end
+  return out
+end
 
 local function residue_exists(path)
   return path ~= nil and maki.fs.metadata(path) ~= nil
@@ -893,6 +937,13 @@ end
 -- fails loudly instead of printing nothing: an absent or unreadable /proc (a
 -- macOS host, a container without /proc, hidepid) would otherwise look exactly
 -- like a free lock and hand the caller permission to delete a live one.
+--
+-- A readable /proc is not enough either: with hidepid=1 the pid directories are
+-- visible but every `/proc/<pid>/fd` entry refuses to be read, so every readlink
+-- fails, nothing matches, and a naive scan exits 0 -- indistinguishable from "no
+-- holder". The scan therefore counts how many open files it actually managed to
+-- inspect and reports "unknown" (exit 2) when it inspected none: a probe that
+-- looked at nothing may not claim the lock is free.
 local LOCK_HOLDER_SCRIPT = [[
 lock=$1
 if [ ! -d /proc ] || [ ! -r /proc ]; then
@@ -900,11 +951,22 @@ if [ ! -d /proc ] || [ ! -r /proc ]; then
   exit 2
 fi
 scanned=0
+inspected=0
 for d in /proc/[0-9]*; do
   [ -d "$d" ] || continue
   scanned=1
   for f in "$d"/fd/*; do
-    if [ "$(readlink "$f" 2>/dev/null)" = "$lock" ]; then
+    # An unexpanded glob (unreadable fd table) and a vanished fd both land
+    # here; neither is something we can inspect.
+    if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+      continue
+    fi
+    target=$(readlink "$f" 2>/dev/null)
+    if [ -z "$target" ]; then
+      continue
+    fi
+    inspected=$((inspected + 1))
+    if [ "$target" = "$lock" ]; then
       echo "${d#/proc/}"
       exit 0
     fi
@@ -912,6 +974,10 @@ for d in /proc/[0-9]*; do
 done
 if [ "$scanned" -eq 0 ]; then
   echo "no /proc entry to scan" >&2
+  exit 2
+fi
+if [ "$inspected" -eq 0 ]; then
+  echo "no open file could be inspected under /proc" >&2
   exit 2
 fi
 exit 0
@@ -946,6 +1012,33 @@ local function residue_lock_holder(path)
     return nil, false
   end
   return result.stdout:match("^%s*(%d+)"), true
+end
+
+-- End an interrupted operation in its own checkout, the way `git rebase
+-- --abort` and its merge/cherry-pick siblings do by hand. Returns whether the
+-- abort succeeded; a failure is not an error of its own -- a fake or truncated
+-- marker has no operation to abort -- and the caller sweeps the state directory
+-- afterwards regardless.
+local function residue_abort(worktree, kind)
+  local args = RESIDUE_ABORT[kind]
+  if not args or not residue_exists(worktree) then
+    return false
+  end
+  local argv = { "git", "-C", worktree }
+  for i = 1, #args do
+    argv[#argv + 1] = args[i]
+  end
+  local result = run(argv, { timeout_ms = 30000 })
+  return result ~= nil and result.ok
+end
+
+-- Remove a file or a directory tree, reporting whether something went away.
+local function residue_rm(path)
+  if not residue_exists(path) then
+    return false
+  end
+  maki.fs.rm(path, { recursive = true })
+  return not residue_exists(path)
 end
 
 -- Detect the residue of a killed or crashed run, without ever raising: a caller
@@ -1005,6 +1098,33 @@ function M.residue(repo, opts)
             status = status,
             protected = protected,
             removable = not protected,
+            -- A detected entry is never a caller's pin: `pinned` is the
+            -- hand-written instruction that a refresh must not lift, and the
+            -- detector knowingly leaves it false so a fresh task list can still
+            -- turn this entry removable.
+            pinned = false,
+          })
+        end
+      end
+
+      -- The state directory of an interrupted operation is residue in its own
+      -- right: it is what git consults to decide an operation is in progress,
+      -- and it outlives the marker file. Reporting it lets a caller prove the
+      -- checkout is really back to normal after cleanup.
+      for _, state in ipairs(RESIDUE_STATES) do
+        local path = maki.fs.joinpath(gd.dir, state.dir)
+        if residue_exists(path) then
+          push({
+            type = state.kind,
+            path = path,
+            git_dir = gd.dir,
+            worktree = gd.worktree,
+            branch = branch,
+            task_id = id,
+            status = status,
+            protected = protected,
+            removable = not protected,
+            pinned = false,
           })
         end
       end
@@ -1027,6 +1147,7 @@ function M.residue(repo, opts)
           pid = pid,
           -- A live lock is never broken; an uncheckable one is kept too.
           removable = checked == true and pid == nil,
+          pinned = false,
         })
       end
 
@@ -1046,6 +1167,7 @@ function M.residue(repo, opts)
         protected = keep_worktree,
         missing = not residue_exists(gd.worktree),
         removable = not keep_worktree,
+        pinned = false,
       })
     end
   end)
@@ -1056,6 +1178,22 @@ function M.residue(repo, opts)
   return out
 end
 
+-- Is a global `git worktree prune` safe? Prune drops every dead registration at
+-- once, so it is only safe when no protected registration in the repository is
+-- missing its checkout -- that is, when nothing cleanup is told to keep would go
+-- with the sweep. Asking the whole repository rather than the entries of the
+-- caller's list is what stops a partial list from pruning a resumable task's
+-- registration: the check must agree with the repository, not with the snapshot.
+local function residue_prune_safe(repo, opts)
+  local entries = M.residue(repo, opts)
+  for _, entry in ipairs(entries or {}) do
+    if entry.type == "worktree" and entry.missing == true and entry.protected == true then
+      return false
+    end
+  end
+  return true
+end
+
 -- Clean what residue() found, and only that.
 --
 -- Markers in the git dir of a finished or truly unowned owner are dropped, an
@@ -1064,16 +1202,32 @@ end
 -- any checkpoint survive -- a retry re-attaches to them). Ownership must be
 -- proven finished, not merely unproven: a task-named checkout whose record the
 -- caller did not load stays protected unless `opts.remove` lists it, so a
--- failed/stalled/abandoned task's worktree is never destroyed. `git worktree
--- prune` then drops registrations whose directory is gone -- except the
--- registration of a protected task worktree, which is kept rather than pruned so
--- the report and the repository agree. A lock a live process holds is
+-- failed/stalled/abandoned task's worktree is never destroyed.
+--
+-- A dead registration -- a worktree whose directory is gone -- is removed by
+-- name rather than by `git worktree prune`. Prune is all-or-nothing: the
+-- registration of a protected task whose checkout vanished makes it a no-op for
+-- every other dead registration too, so relying on it either drops the protected
+-- one or keeps the strays. `git worktree remove --force <missing path>` drops
+-- exactly one registration, so unprotected dead registrations really go and
+-- protected ones really stay; the global prune then runs only when no protected
+-- registration is missing, and `report.pruned` says whether it ran.
+--
+-- Removing a marker also ends the operation it marks: `git rebase --abort`,
+-- `git merge --abort` or `git cherry-pick --abort` runs in the owning checkout
+-- first, because the marker file alone is not what makes git refuse a new
+-- rebase -- `.git/rebase-merge` (or `.git/rebase-apply`) is. Leftover state
+-- directories are swept after the abort attempt. A lock a live process holds is
 -- reported and kept: the holder is re-probed at removal time, because a git may
 -- have taken the lock since detection.
 --
--- An entry a caller hand-pinned with `removable = false` stays protected
--- whatever the current status of its task looks like; only `opts.remove`, the
--- caller's positive proof a checkout is dead, may lift that.
+-- An entry a caller hand-pinned (`pinned = true`, or the older spelling
+-- `removable = false` without a `pinned` field) stays protected whatever the
+-- current status of its task looks like; only `opts.remove`, the caller's
+-- positive proof a checkout is dead, may lift that. Entries produced by
+-- residue() carry `pinned = false`, so a fresh task list can still turn one of
+-- them removable -- a snapshot collected while a task was failed becomes
+-- cleanable once its record says merged.
 --
 -- A marker or worktree belonging to a failed/stalled/abandoned or still-running
 -- task is likewise reported, never touched -- the interrupted rebase it marks is
@@ -1091,7 +1245,16 @@ function M.clear_residue(repo, residue, opts)
   opts = type(opts) == "table" and opts or {}
 
   local report = { removed = {}, kept = {}, errors = {}, pruned = false }
-  local keep_registration = false
+
+  -- A caller's pin, in both its spellings: the explicit `pinned` flag the
+  -- detector never sets, and the old `removable = false` from a hand-written
+  -- entry that predates it.
+  local function residue_pinned(entry)
+    if entry.pinned ~= nil then
+      return entry.pinned == true
+    end
+    return entry.removable == false
+  end
 
   local ok, err = pcall(function()
     local lookup = residue_tasks(opts)
@@ -1117,15 +1280,16 @@ function M.clear_residue(repo, residue, opts)
           -- A marker in the git dir of an active or resumable task may belong
           -- to a rebase or cherry-pick a retry would resume: honour the
           -- protection residue() computed, refreshed against the current task
-          -- list, plus a caller's explicit `removable = false`.
-          local protected = entry.removable == false or entry.protected == true
+          -- list, plus a caller's pin.
+          local pinned = residue_pinned(entry)
+          local protected = pinned or entry.protected == true
           local task = residue_associate(lookup, entry.worktree, entry.branch)
-          if task then
+          if task and not pinned then
             protected = RESIDUE_DONE[tostring(task.status)] ~= true
           end
           -- A caller that hand-pinned the entry as non-removable keeps it: the
           -- status refresh may not lift that intent, only `opts.remove` may.
-          if entry.removable == false then
+          if pinned then
             protected = true
           end
           -- An explicit removal list is positive knowledge that the checkout is
@@ -1135,7 +1299,7 @@ function M.clear_residue(repo, residue, opts)
           end
           if protected then
             keep = {
-              reason = entry.removable == false and "marked non-removable"
+              reason = pinned and "marked non-removable"
                 or "task " .. tostring(entry.task_id or "unknown") .. " is active or resumable",
             }
           end
@@ -1147,24 +1311,45 @@ function M.clear_residue(repo, residue, opts)
             reason = keep.reason,
             pid = keep.pid,
           }
-        elseif residue_exists(path) then
-          maki.fs.rm(path)
-          if residue_exists(path) then
-            report.errors[#report.errors + 1] = "cannot remove " .. path
-          else
+        else
+          -- End the operation before sweeping its traces: the abort is what
+          -- restores the pre-operation HEAD, and the state directory next to
+          -- the marker is what git actually consults before refusing a new
+          -- rebase. Both are best-effort -- a hand-written marker has no
+          -- operation to abort -- and the sweep below reports what really went.
+          local aborted = residue_abort(entry.worktree, kind)
+          -- A `rebase_state` entry is the directory itself, so it is swept by
+          -- the recursive pass below, not by the single-file removal here.
+          -- Some aborts drop the marker themselves (`git cherry-pick --abort`
+          -- erases a stray CHERRY_PICK_HEAD even with no sequencer), so whether
+          -- something went away is decided from the disk afterwards, not from
+          -- which command deleted it.
+          if kind ~= "rebase_state" and residue_exists(path) then
+            maki.fs.rm(path)
+            if residue_exists(path) then
+              report.errors[#report.errors + 1] = "cannot remove " .. path
+            else
+              report.removed[#report.removed + 1] = path
+            end
+          elseif kind ~= "rebase_state" and aborted then
             report.removed[#report.removed + 1] = path
+          end
+          for _, state in ipairs(residue_state_dirs(entry.git_dir, kind, path)) do
+            if residue_rm(state) then
+              report.removed[#report.removed + 1] = state
+            end
           end
         end
       elseif kind == "worktree" then
         local task = residue_associate(lookup, entry.worktree or path, entry.branch)
         local main = entry.main == true
-        local pinned = entry.removable == false
+        local pinned = residue_pinned(entry)
         local protected = main or entry.protected == true or pinned
         -- A fresh task list wins over a stale entry: a merged task's worktree
         -- becomes removable, and a task that went back to running becomes
         -- protected even if the residue was collected earlier. A caller's
-        -- explicit `removable = false` is not stale knowledge about the task
-        -- but an instruction, so the refresh never lifts it.
+        -- explicit pin is not stale knowledge about the task but an instruction,
+        -- so the refresh never lifts it.
         if task and not pinned then
           protected = RESIDUE_DONE[tostring(task.status)] ~= true
         end
@@ -1178,33 +1363,19 @@ function M.clear_residue(repo, residue, opts)
         if main or residue_has_path(opts.expected, path) then
           protected = true
         end
-        if protected and not residue_exists(path) then
-          -- The checkout is gone but the registration is not. Pruning it here
-          -- would contradict the "kept" report -- the branch survives either
-          -- way, but a caller reading `kept` must not be told a registration
-          -- was left alone when it was in fact dropped. The prune below is
-          -- therefore skipped while such a registration exists.
-          keep_registration = true
+        if protected then
           report.kept[#report.kept + 1] = {
             type = "worktree",
             path = path,
-            reason = "task " .. tostring(entry.task_id or "unknown")
-              .. " is active or resumable; checkout missing, registration kept",
-          }
-        elseif protected then
-          report.kept[#report.kept + 1] = {
-            type = "worktree",
-            path = path,
-            reason = "task " .. tostring(entry.task_id or "unknown") .. " is active or resumable",
-          }
-        elseif not residue_exists(path) then
-          -- The checkout is gone but the registration is not: prune drops it.
-          report.kept[#report.kept + 1] = {
-            type = "worktree",
-            path = path,
-            reason = "registration without a checkout; pruned",
+            reason = residue_exists(path)
+              and ("task " .. tostring(entry.task_id or "unknown") .. " is active or resumable")
+              or ("task " .. tostring(entry.task_id or "unknown")
+                .. " is active or resumable; checkout missing, registration kept"),
           }
         else
+          -- `git worktree remove --force` drops exactly this registration,
+          -- with or without a checkout on disk: it is the targeted form of
+          -- prune, so one protected dead registration cannot shield a stray.
           local removed, rerr = M.worktree_remove(repo, path, { force = true })
           if removed then
             report.removed[#report.removed + 1] = path
@@ -1215,7 +1386,11 @@ function M.clear_residue(repo, residue, opts)
       end
     end
 
-    if opts.prune ~= false and not keep_registration then
+    -- The global sweep is only the catch-all for registrations no entry named;
+    -- it is skipped as soon as the repository holds a protected registration
+    -- whose checkout is gone, because prune would take that one down with the
+    -- strays. The dead entries that *are* removable went by name above.
+    if opts.prune ~= false and residue_prune_safe(repo, opts) then
       local pruned, perr = M.worktree_prune(repo)
       if pruned then
         report.pruned = true
