@@ -11,7 +11,11 @@ For each task:
   pipeline records the submitted intention separately as the request origin,
   so do not repeat the whole ask here.
 - **files** — the files you expect the work to touch. Be precise: two tasks
-  whose file sets overlap cannot run in parallel.
+  whose file sets overlap cannot run in parallel. A binding answer — an answer
+  to a question of the sheet — wins over the perimeter you guessed: when it
+  names a repository file path, that path must appear in **files**. A file to
+  modify that an answer names must never stay out of **files**, or convergence
+  blocks the diff ("was changed but is not declared").
 - **unchanged_files** — the files whose acceptance requires them to stay
   unchanged. This is the counterpart of **files**: a file the task affects
   conceptually but must NOT modify belongs here, never in **files**. A file
@@ -38,6 +42,21 @@ waits for the contract task — that no merge can resolve.
 If the gate cannot change in the same task, make it backward-compatible first
 in a separate task that nothing depends on, and order the contract task after
 it. Declare that order in **depends_on**; never leave it implicit.
+
+## Réponses contraignantes
+
+An answer to a question of a task sheet is binding. When an answer names a
+repository file path, that path belongs in **files**: the answer prevails over
+the perimeter you guessed initially, and a file to modify that an answer names
+must never stay out of **files**. Convergence compares the diff to the declared
+files, so an answer that widens the scope without widening **files** blocks the
+task instead of letting the change land.
+
+The pipeline also widens **files** deterministically when an answer is recorded,
+from the repository paths that answer names. Stay consistent with that
+widening: a task that comes back to qualification after its answers already
+carries the widened **files**, and you must never remove a path an answer added.
+Never rewrite or contradict answers already given.
 
 ## Cross-file dependencies
 
