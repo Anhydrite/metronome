@@ -351,6 +351,115 @@ return function()
   eq(find(git.residue(repo, { tasks = tasks }), "worktree", wt_active) ~= nil, true,
     "protected worktree still listed after the second pass")
 
+  -- Task ids are `T-<8 digits>-<hex suffix>`, not all-numeric: the suffix comes
+  -- from `%04x`, so a real id can end in letters. A truncated id matched out of
+  -- such a name -- `T-20261128-001` out of `T-20261128-001a` -- is silently
+  -- plausible, misses its task record, and makes cleanup believe a resumable
+  -- task's worktree is unknown residue: it force-removes work nobody may lose.
+  local wt_hex = maki.fs.joinpath(worktrees, "T-20261114-a3f2")
+  local wt_hex2 = maki.fs.joinpath(worktrees, "T-20261128-001a")
+  code, out = sh({ "git", "worktree", "add", "-b", "metronome/failed-T-20261114-a3f2", wt_hex, "main" }, repo)
+  eq(code, 0, "hex-id worktree created: " .. out:sub(1, 80))
+  code, out = sh({ "git", "worktree", "add", "-b", "metronome/stalled-T-20261128-001a", wt_hex2, "main" }, repo)
+  eq(code, 0, "non-numeric-suffix worktree created: " .. out:sub(1, 80))
+
+  local hex_tasks = {
+    ["T-20261114-a3f2"] = { status = "failed" },
+    ["T-20261128-001a"] = { status = "stalled" },
+  }
+  local hex_residue, hex_err = git.residue(repo, { tasks = hex_tasks })
+  eq(hex_err, nil, "residue with hex ids has no error: " .. tostring(hex_err))
+  local hex_entry = find(hex_residue, "worktree", wt_hex)
+  eq(hex_entry ~= nil, true, "hex-id worktree listed")
+  eq(hex_entry and hex_entry.task_id, "T-20261114-a3f2", "a fully hex id is recovered whole")
+  eq(hex_entry and hex_entry.status, "failed", "the task record is found by its hex id")
+  eq(hex_entry and hex_entry.removable, false, "a resumable hex-id worktree is not removable")
+
+  local hex_entry2 = find(hex_residue, "worktree", wt_hex2)
+  eq(hex_entry2 ~= nil, true, "worktree whose id ends in letters is listed")
+  eq(hex_entry2 and hex_entry2.task_id, "T-20261128-001a", "a numeric-then-letter id is not truncated")
+  eq(hex_entry2 and hex_entry2.protected, true, "the stalled task's worktree is protected")
+
+  local hex_report = git.clear_residue(repo, { hex_entry, hex_entry2 }, { tasks = hex_tasks })
+  eq(hex_report and #hex_report.errors, 0,
+    "cleanup of hex-id worktrees reports no error: " .. tostring(hex_report and hex_report.errors[1]))
+  eq(exists(wt_hex), true, "a failed task's hex-id worktree survives cleanup")
+  eq(exists(wt_hex2), true, "a stalled task's worktree survives cleanup")
+
+  -- A resumable task's checkout can be gone (a killed run, a wiped temp dir)
+  -- while its registration remains. Pruning it would contradict the "kept"
+  -- report: the registration stays, and the caller is told the checkout is
+  -- missing rather than that its registration was dropped.
+  local wt_gone = maki.fs.joinpath(worktrees, "T-20261128-0202")
+  code, out = sh({ "git", "worktree", "add", "-b", "metronome/failed-T-20261128-0202", wt_gone, "main" }, repo)
+  eq(code, 0, "vanishing worktree created: " .. out:sub(1, 80))
+  local gone_tasks = {
+    {
+      id = "T-20261128-0202",
+      status = "failed",
+      worktree = wt_gone,
+      branch = "metronome/failed-T-20261128-0202",
+    },
+  }
+  maki.fs.rm(wt_gone, { recursive = true })
+  eq(exists(wt_gone), false, "the resumable checkout is gone")
+  local gone_entry = find(select(1, git.residue(repo, { tasks = gone_tasks })), "worktree", wt_gone)
+  eq(gone_entry ~= nil, true, "the vanished checkout's registration is still listed")
+  eq(gone_entry and gone_entry.protected, true,
+    "a resumable task's missing checkout stays protected")
+  local gone_report = git.clear_residue(repo, { gone_entry }, { tasks = gone_tasks })
+  eq(gone_report and #gone_report.errors, 0,
+    "cleanup of a missing resumable checkout reports no error")
+  local gone_present = {}
+  for _, line in ipairs(lines(select(2, sh({ "git", "worktree", "list", "--porcelain" }, repo)))) do
+    local listed_path = line:match("^worktree%s+(.+)$")
+    if listed_path then gone_present[listed_path] = true end
+  end
+  eq(gone_present[wt_gone], true, "the resumable registration is kept, not pruned")
+  eq(gone_report and #gone_report.removed, 0, "cleanup removed nothing for the missing checkout")
+
+  -- An entry the caller hand-pinned as non-removable stays protected even when
+  -- its task now looks finished: only the removal list may lift that intent.
+  local active_marker = maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD")
+  local merged_tasks = { { id = "T-20261128-0101", status = "merged", worktree = wt_active } }
+  local pinned_report = git.clear_residue(repo, {
+    { type = "cherry_pick_head", path = active_marker, worktree = wt_active, removable = false },
+  }, { tasks = merged_tasks })
+  eq(pinned_report and #pinned_report.kept, 1, "a hand-pinned marker is reported as kept")
+  eq(exists(active_marker), true, "a hand-pinned marker is not deleted by the status refresh")
+  local lifted = git.clear_residue(repo, {
+    { type = "cherry_pick_head", path = active_marker, worktree = wt_active, removable = false },
+  }, { tasks = merged_tasks, remove = { wt_active } })
+  eq(lifted and #lifted.removed, 1, "the removal list is the one thing that lifts a pin")
+  eq(exists(active_marker), false, "the removal list lets the pinned marker go")
+
+  -- The same repository addressed differently -- a trailing slash, a
+  -- subdirectory -- is still one repository: `--git-common-dir` is relative
+  -- while `--absolute-git-dir` is not, and comparing them raw makes the main
+  -- checkout appear twice, once as a removable worktree.
+  local function count_main(entries)
+    local count, all_protected = 0, true
+    for _, entry in ipairs(entries or {}) do
+      if entry.type == "worktree" and (entry.path == repo or entry.path == repo .. "/") then
+        count = count + 1
+        if entry.removable then
+          all_protected = false
+        end
+      end
+    end
+    return count, all_protected
+  end
+
+  local slashed_count, slashed_protected = count_main(select(1, git.residue(repo .. "/", { tasks = tasks })))
+  eq(slashed_count, 1, "the main checkout is listed once for a trailing-slash path")
+  eq(slashed_protected, true, "the main checkout is never removable for a trailing-slash path")
+
+  local subdir = maki.fs.joinpath(repo, "sub")
+  maki.fs.mkdir(subdir, { parents = true })
+  local sub_count, sub_protected = count_main(select(1, git.residue(subdir, { tasks = tasks })))
+  eq(sub_count, 1, "the main checkout is listed once when probing from a subdirectory")
+  eq(sub_protected, true, "the main checkout is never removable when probing from a subdirectory")
+
   -- Never raise on a directory that is not a git repository.
   local not_repo = maki.fs.joinpath(base, "plain")
   maki.fs.mkdir(not_repo, { parents = true })

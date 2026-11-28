@@ -647,6 +647,31 @@ local function residue_absolute(repo, path)
   return maki.fs.joinpath(repo, path)
 end
 
+-- One canonical form per path, so two spellings of the same directory compare
+-- equal. `git rev-parse` prints some paths relative to the `-C` directory and
+-- others absolute, a caller may pass `"."`, a trailing slash, a `..`, or a
+-- symlinked checkout: comparing those as raw strings makes a plain repository
+-- look like it has two distinct git dirs.
+local function residue_canonical(path)
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  local ok, resolved = pcall(maki.uv.fs_realpath, path)
+  if ok and type(resolved) == "string" and resolved ~= "" then
+    return (resolved:gsub("(.)/+$", "%1"))
+  end
+  -- `pwd -P` is the portable spelling of the same answer: it resolves `..` and
+  -- symlinks, and stays silent when the path does not exist -- a checkout whose
+  -- directory is gone is compared by name, which is the best there is.
+  local result = run({ "sh", "-c", 'cd -- "$1" 2>/dev/null && pwd -P', "metronome-path", path },
+    { timeout_ms = 10000 })
+  local shell = result and result.ok and result.stdout:match("^%s*(.-)%s*$") or nil
+  if shell and shell ~= "" then
+    return (shell:gsub("(.)/+$", "%1"))
+  end
+  return (path:gsub("(.)/+$", "%1"))
+end
+
 local function residue_read_line(path)
   local text = maki.fs.read(path)
   if type(text) ~= "string" then
@@ -658,11 +683,20 @@ end
 -- Task ids are the one stable token a worktree path, a branch and a journal all
 -- share; recovering it from either name is enough to associate residue with its
 -- task even when the caller passes no task list at all.
+--
+-- The shape is `T-<8 digits>-<hex suffix>` (qualify.next_id formats the suffix
+-- with `%04x`), so the suffix is not always numeric: `T-20261128-001a` and
+-- `T-20261114-a3f2` are real ids. The match is anchored on both sides because a
+-- truncated id -- `T-20261128-001` out of `T-20261128-001a` -- looks perfectly
+-- plausible, silently misses its task record, and would make cleanup believe a
+-- resumable task is unknown residue and force-remove its worktree.
+local TASK_ID_PATTERN = "T%-%d%d%d%d%d%d%d%d%-[0-9a-f]+"
+
 local function residue_task_id(text)
   if type(text) ~= "string" then
     return nil
   end
-  return text:match("(T%-%d+%-%d+)")
+  return text:match("%f[%w]" .. TASK_ID_PATTERN .. "%f[%W]")
 end
 
 local function residue_short_branch(ref)
@@ -779,9 +813,20 @@ local function residue_git_dirs(repo)
     return nil, "not a git repository"
   end
 
-  local common_res = run({ "git", "-C", repo, "rev-parse", "--git-common-dir" })
+  -- `--git-common-dir` is printed *relative to the -C directory* (".git" at
+  -- the toplevel, "../.git" from a subdirectory) while `--absolute-git-dir` is
+  -- absolute, and either may travel through a symlinked checkout. Joining alone
+  -- is not enough: both sides go through residue_canonical() before they are
+  -- compared, otherwise a plain repository whose `repo` argument is not the
+  -- exact canonical toplevel looks like it has two git dirs, and the second one
+  -- is reported as a removable duplicate of the main checkout.
+  local common_res = run({ "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir" })
   local common = common_res and common_res.ok and common_res.stdout:match("^%s*(.-)%s*$") or nil
-  common = residue_absolute(repo, common or main_dir) or main_dir
+  if not common or common == "" then
+    local relative = run({ "git", "-C", repo, "rev-parse", "--git-common-dir" })
+    common = relative and relative.ok and relative.stdout:match("^%s*(.-)%s*$") or nil
+    common = residue_absolute(repo, common or main_dir) or main_dir
+  end
 
   local top_res = run({ "git", "-C", repo, "rev-parse", "--show-toplevel" })
   local toplevel = top_res and top_res.ok and top_res.stdout:match("^%s*(.-)%s*$") or nil
@@ -789,12 +834,21 @@ local function residue_git_dirs(repo)
     toplevel = repo
   end
 
+  local main_key = residue_canonical(main_dir) or main_dir
+  local common_key = residue_canonical(common) or common
+  -- `main` is true when this git dir is the shared one, i.e. the main checkout.
+  local common_is_main = common_key == main_key
+
   local dirs, seen = {}, {}
   local function add(dir, worktree, main)
-    if type(dir) ~= "string" or dir == "" or seen[dir] then
+    if type(dir) ~= "string" or dir == "" then
       return
     end
-    seen[dir] = true
+    local key = residue_canonical(dir) or dir
+    if seen[key] then
+      return
+    end
+    seen[key] = true
     dirs[#dirs + 1] = { dir = dir, worktree = worktree, main = main == true }
   end
 
@@ -805,13 +859,13 @@ local function residue_git_dirs(repo)
   -- one, so its checkout path comes from there. Without this, residue left in
   -- the main checkout would be silently hidden from a caller working in a
   -- worktree, despite the "every checkout the repository knows" contract.
-  if common ~= main_dir then
+  if not common_is_main then
     local list_res = run({ "git", "-C", repo, "worktree", "list", "--porcelain" })
     local main_worktree = list_res and list_res.ok and list_res.stdout:match("worktree%s+([^\n]+)")
     add(common, main_worktree or common, true)
   end
 
-  add(main_dir, toplevel, main_dir == common)
+  add(main_dir, toplevel, common_is_main)
   local wt_root = maki.fs.joinpath(common, "worktrees")
   local entries = maki.fs.dir(wt_root)
   if type(entries) == "table" then
@@ -834,9 +888,21 @@ end
 -- only reliable answer is to look for a process whose open files include it.
 -- When the probe itself cannot run, the answer is "unknown" and the caller must
 -- keep the lock: breaking a lock a live git holds corrupts the index.
+--
+-- "No holder" and "cannot tell" must never be the same answer, so the script
+-- fails loudly instead of printing nothing: an absent or unreadable /proc (a
+-- macOS host, a container without /proc, hidepid) would otherwise look exactly
+-- like a free lock and hand the caller permission to delete a live one.
 local LOCK_HOLDER_SCRIPT = [[
 lock=$1
+if [ ! -d /proc ] || [ ! -r /proc ]; then
+  echo "no readable /proc" >&2
+  exit 2
+fi
+scanned=0
 for d in /proc/[0-9]*; do
+  [ -d "$d" ] || continue
+  scanned=1
   for f in "$d"/fd/*; do
     if [ "$(readlink "$f" 2>/dev/null)" = "$lock" ]; then
       echo "${d#/proc/}"
@@ -844,6 +910,10 @@ for d in /proc/[0-9]*; do
     fi
   done
 done
+if [ "$scanned" -eq 0 ]; then
+  echo "no /proc entry to scan" >&2
+  exit 2
+fi
 exit 0
 ]]
 
@@ -851,15 +921,24 @@ local function residue_lock_holder(path)
   -- fuser and lsof read /proc in one process; the shell fallback forks a
   -- readlink per open file, which takes seconds on a busy host. Try the fast
   -- tools first and fall back rather than depend on either being installed.
-  -- Both answer exit 1 when nothing holds the file: that is a valid "no holder".
+  --
+  -- Both tools answer exit 1 when nothing holds the file -- but also when they
+  -- are denied access to another user's process, so exit 1 only means "no
+  -- holder" when the tool said nothing else. Anything else falls through to the
+  -- next probe, and when no probe can answer the result is "unknown", never
+  -- "free".
   local fast = {
     { "fuser", path },
     { "lsof", "-t", "--", path },
   }
   for _, args in ipairs(fast) do
     local result = run(args, { timeout_ms = 10000 })
-    if result and (result.code == 0 or result.code == 1) then
+    if result and result.code == 0 then
       return result.stdout:match("(%d+)"), true
+    end
+    if result and result.code == 1 and not result.stdout:match("%d")
+      and result.stderr:match("^%s*$") then
+      return nil, true
     end
   end
   local result = run({ "sh", "-c", LOCK_HOLDER_SCRIPT, "metronome-lock", path }, { timeout_ms = 30000 })
@@ -941,14 +1020,13 @@ function M.residue(repo, opts)
           task_id = id,
           status = status,
           -- A lock is never kept because of its owner: an orphan lock blocks
-          -- the index until it is removed, live holder or not. The main
-          -- checkout is the repository itself: it is never residue.
-          protected = protected or gd.main == true,
+          -- the index until it is removed, in the main checkout as much as in
+          -- a task worktree, so there is no `protected` flag on a lock entry.
           live = pid ~= nil,
           checked = checked,
           pid = pid,
           -- A live lock is never broken; an uncheckable one is kept too.
-          removable = checked and pid == nil,
+          removable = checked == true and pid == nil,
         })
       end
 
@@ -987,11 +1065,19 @@ end
 -- proven finished, not merely unproven: a task-named checkout whose record the
 -- caller did not load stays protected unless `opts.remove` lists it, so a
 -- failed/stalled/abandoned task's worktree is never destroyed. `git worktree
--- prune` then drops registrations whose directory is gone. A lock a live process holds is
+-- prune` then drops registrations whose directory is gone -- except the
+-- registration of a protected task worktree, which is kept rather than pruned so
+-- the report and the repository agree. A lock a live process holds is
 -- reported and kept: the holder is re-probed at removal time, because a git may
--- have taken the lock since detection. A marker or worktree belonging to a
--- failed/stalled/abandoned or still-running task is likewise reported, never
--- touched -- the interrupted rebase it marks is what a retry continues.
+-- have taken the lock since detection.
+--
+-- An entry a caller hand-pinned with `removable = false` stays protected
+-- whatever the current status of its task looks like; only `opts.remove`, the
+-- caller's positive proof a checkout is dead, may lift that.
+--
+-- A marker or worktree belonging to a failed/stalled/abandoned or still-running
+-- task is likewise reported, never touched -- the interrupted rebase it marks is
+-- what a retry continues.
 --
 -- Idempotent: a second pass over the cleaned residue removes nothing and reports
 -- no error.
@@ -1005,6 +1091,7 @@ function M.clear_residue(repo, residue, opts)
   opts = type(opts) == "table" and opts or {}
 
   local report = { removed = {}, kept = {}, errors = {}, pruned = false }
+  local keep_registration = false
 
   local ok, err = pcall(function()
     local lookup = residue_tasks(opts)
@@ -1036,6 +1123,11 @@ function M.clear_residue(repo, residue, opts)
           if task then
             protected = RESIDUE_DONE[tostring(task.status)] ~= true
           end
+          -- A caller that hand-pinned the entry as non-removable keeps it: the
+          -- status refresh may not lift that intent, only `opts.remove` may.
+          if entry.removable == false then
+            protected = true
+          end
           -- An explicit removal list is positive knowledge that the checkout is
           -- dead, so its markers go with it; the main checkout never lists.
           if residue_has_path(opts.remove, entry.worktree) then
@@ -1066,11 +1158,14 @@ function M.clear_residue(repo, residue, opts)
       elseif kind == "worktree" then
         local task = residue_associate(lookup, entry.worktree or path, entry.branch)
         local main = entry.main == true
-        local protected = main or entry.protected == true or entry.removable == false
+        local pinned = entry.removable == false
+        local protected = main or entry.protected == true or pinned
         -- A fresh task list wins over a stale entry: a merged task's worktree
         -- becomes removable, and a task that went back to running becomes
-        -- protected even if the residue was collected earlier.
-        if task then
+        -- protected even if the residue was collected earlier. A caller's
+        -- explicit `removable = false` is not stale knowledge about the task
+        -- but an instruction, so the refresh never lifts it.
+        if task and not pinned then
           protected = RESIDUE_DONE[tostring(task.status)] ~= true
         end
         -- Only positive knowledge authorizes removal of a task-identified
@@ -1083,7 +1178,20 @@ function M.clear_residue(repo, residue, opts)
         if main or residue_has_path(opts.expected, path) then
           protected = true
         end
-        if protected then
+        if protected and not residue_exists(path) then
+          -- The checkout is gone but the registration is not. Pruning it here
+          -- would contradict the "kept" report -- the branch survives either
+          -- way, but a caller reading `kept` must not be told a registration
+          -- was left alone when it was in fact dropped. The prune below is
+          -- therefore skipped while such a registration exists.
+          keep_registration = true
+          report.kept[#report.kept + 1] = {
+            type = "worktree",
+            path = path,
+            reason = "task " .. tostring(entry.task_id or "unknown")
+              .. " is active or resumable; checkout missing, registration kept",
+          }
+        elseif protected then
           report.kept[#report.kept + 1] = {
             type = "worktree",
             path = path,
@@ -1107,7 +1215,7 @@ function M.clear_residue(repo, residue, opts)
       end
     end
 
-    if opts.prune ~= false then
+    if opts.prune ~= false and not keep_registration then
       local pruned, perr = M.worktree_prune(repo)
       if pruned then
         report.pruned = true
