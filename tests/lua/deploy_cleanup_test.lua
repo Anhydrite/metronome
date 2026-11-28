@@ -418,7 +418,7 @@ return function()
   eq(state.deploy_lock(root), nil, "the bounded drain still releases the lock")
   state.clear_deploy_pending(root)
 
-  -- Drain: without the option the legacy report-only behaviour is preserved ---
+  -- Drain: the follow-up is the default, not an option -------------------------
 
   local id_legacy_a = "T-20261128-drain-legacy-a"
   local id_legacy_b = "T-20261128-drain-legacy-b"
@@ -432,19 +432,149 @@ return function()
   local legacy = deploy.drain(drain_opts({
     confirmed = true,
     resolve = function(pending)
-      return pending.base == "legacy-a" and id_legacy_a or nil
+      if pending.base == "legacy-a" then
+        return id_legacy_a
+      end
+      if pending.base == "legacy-b" then
+        return id_legacy_b
+      end
+      return nil
     end,
     runner = function()
       legacy_calls = legacy_calls + 1
-      state.set_deploy_pending(root, "legacy-b")
+      if legacy_calls == 1 then
+        state.set_deploy_pending(root, "legacy-b")
+      end
       return { ok = true, text = "legacy\n" }
     end,
   }))
-  eq(legacy.ok, true, "the legacy drain succeeds: " .. tostring(legacy.error))
-  eq(legacy_calls, 1, "a drain without follow_up runs exactly one deploy")
-  eq(legacy.follow_up, true, "the legacy drain still reports the owed follow-up")
-  eq(legacy.follow_up_rounds, 1, "the legacy drain reports a single round")
-  eq(state.deploy_pending(root).base, "legacy-b", "the legacy drain leaves the newer base")
-  eq(state.deploy_lock(root), nil, "the legacy drain releases the lock")
+  eq(legacy.ok, true, "a drain without options succeeds: " .. tostring(legacy.error))
+  eq(legacy_calls, 2, "a drain without options still performs the follow-up itself")
+  eq(legacy.follow_up_rounds, 2, "the default drain reports both rounds")
+  eq(state.deploy_pending(root), nil, "the default drain clears the followed-up base")
+  eq(state.load(root).tasks[id_legacy_b].status, "deployed",
+    "the base that landed during the run is deployed without another caller")
+  eq(state.deploy_lock(root), nil, "the default drain releases the lock")
   state.clear_deploy_pending(root)
+
+  -- Drain: an explicit opt-out keeps a single round ----------------------------
+
+  local id_optout_a = "T-20261128-drain-optout-a"
+  local id_optout_b = "T-20261128-drain-optout-b"
+  make_task(id_optout_a)
+  make_task(id_optout_b)
+  write_checks(id_optout_a, true)
+  write_checks(id_optout_b, true)
+  state.set_deploy_pending(root, "optout-a")
+
+  local optout_calls = 0
+  local optout = deploy.drain(drain_opts({
+    confirmed = true,
+    follow_up = false,
+    resolve = function(pending)
+      return pending.base == "optout-a" and id_optout_a or nil
+    end,
+    runner = function()
+      optout_calls = optout_calls + 1
+      state.set_deploy_pending(root, "optout-b")
+      return { ok = true, text = "optout\n" }
+    end,
+  }))
+  eq(optout.ok, true, "the opt-out drain succeeds: " .. tostring(optout.error))
+  eq(optout_calls, 1, "follow_up = false runs exactly one deploy")
+  eq(optout.follow_up, true, "the opt-out drain still reports the owed follow-up")
+  eq(optout.follow_up_rounds, 1, "the opt-out drain reports a single round")
+  eq(state.deploy_pending(root).base, "optout-b", "the opt-out drain leaves the newer base")
+  eq(state.deploy_lock(root), nil, "the opt-out drain releases the lock")
+  state.clear_deploy_pending(root)
+
+  -- Ports: only a real annotation is a port ------------------------------------
+
+  local ports = deploy.declared_ports(table.concat({
+    "report: 42",
+    "support 8080",
+    "import 3000",
+    "port: 4321",
+    "PORT=8765",
+    "open http://localhost:5555/",
+  }, "\n"))
+  local port_seen = {}
+  for _, port in ipairs(ports) do
+    port_seen[port] = true
+  end
+  eq(port_seen[42], nil, "an incidental number after 'report' is not a port")
+  eq(port_seen[8080], nil, "an incidental number after 'support' is not a port")
+  eq(port_seen[3000], nil, "an incidental number after 'import' is not a port")
+  eq(port_seen[4321], true, "an explicit 'port:' annotation is a port")
+  eq(port_seen[8765], true, "an explicit 'PORT=' annotation is a port")
+  eq(port_seen[5555], true, "a localhost URL is a port")
+
+  -- Residue: a lock held by a live process is not removed ----------------------
+
+  local live_lock = join(repo, ".git", "index.lock")
+  maki.fs.write(live_lock, "")
+  -- A live child opens the file and keeps it open: exactly what git does while
+  -- it holds the lock. It reports its pid through a file.
+  local holder_pidfile = join(base, "lock-holder.pid")
+  pcall(maki.fs.rm, holder_pidfile, { force = true })
+  local started, start_out = sh({ "sh", "-c",
+    "( exec 3<>" .. live_lock .. "; exec sleep 30 ) >/dev/null 2>&1 & echo $! > "
+      .. holder_pidfile }, base)
+  eq(started, 0, "the lock holder starts: " .. tostring(start_out):sub(1, 200))
+  local holder_pid = nil
+  for _ = 1, 40 do
+    local text = maki.fs.read(holder_pidfile)
+    holder_pid = tonumber((tostring(text or ""):gsub("%s+", "")))
+    if holder_pid then
+      break
+    end
+    sleep_ms(50)
+  end
+  eq(type(holder_pid), "number", "the lock holder reports its pid")
+  -- The background subshell writes its pid before it opens the file; wait for
+  -- the open to be visible so the probe is exercised, not raced.
+  local holding = false
+  for _ = 1, 60 do
+    local code = sh({ "lsof", "-t", "--", live_lock }, base)
+    if code == 0 then
+      holding = true
+      break
+    end
+    sleep_ms(50)
+  end
+  eq(holding, true, "the live holder has the lock open")
+  if holder_pid then
+    local held = git.cleanup_residue(repo)
+    eq(maki.fs.metadata(live_lock) ~= nil, true,
+      "a lock held by a live process is not deleted")
+    local held_cleaned, held_skipped = false, false
+    for _, item in ipairs(held) do
+      if tostring(item) == "index.lock" then
+        held_cleaned = true
+      end
+    end
+    for _, item in ipairs(held.skipped or {}) do
+      if tostring(item):find("index.lock", 1, true) then
+        held_skipped = true
+      end
+    end
+    eq(held_cleaned, false, "the held lock is not reported as cleaned")
+    eq(held_skipped, true, "the held lock is reported as skipped")
+    sh({ "kill", "-KILL", tostring(holder_pid) }, base)
+    for _ = 1, 60 do
+      if maki.fs.metadata("/proc/" .. tostring(holder_pid)) == nil then
+        break
+      end
+      sleep_ms(50)
+    end
+  end
+  local after_holder = git.cleanup_residue(repo)
+  local after_seen = false
+  for _, item in ipairs(after_holder) do
+    if tostring(item) == "index.lock" then
+      after_seen = true
+    end
+  end
+  eq(after_seen, true, "the lock becomes residue once its holder is gone")
+  eq(maki.fs.metadata(live_lock), nil, "the released lock is cleaned")
 end

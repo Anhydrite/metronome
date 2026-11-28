@@ -462,8 +462,14 @@ function M.declared_ports(text)
     seen[port] = true
     ports[#ports + 1] = port
   end
-  for value in text:gmatch("[Pp][Oo][Rr][Tt]%s*[:=]?%s*(%d%d+)") do
-    add(value)
+  -- Only the word `port` on a word boundary counts: "report: 42" or
+  -- "support 8080" would otherwise feed an incidental number into the port
+  -- release path and signal an unrelated listener.
+  for pos, value in text:gmatch("()[Pp][Oo][Rr][Tt]%s*[:=]?%s*(%d%d+)") do
+    local before = pos > 1 and text:sub(pos - 1, pos - 1) or ""
+    if not before:match("%a") then
+      add(value)
+    end
   end
   for value in text:gmatch("localhost:(%d%d+)") do
     add(value)
@@ -981,8 +987,10 @@ function M.run(opts)
   if type(opts.plan) == "string" then
     ctx.plan = opts.plan
   else
-    local plan = M.plan(opts)
-    ctx.plan = type(plan) == "string" and plan or nil
+    -- The plan is one of the injected calls and may raise; the cleanup below
+    -- must still run, so its failure becomes a missing plan, not a raise.
+    local plan_called, plan = pcall(M.plan, opts)
+    ctx.plan = plan_called and type(plan) == "string" and plan or nil
   end
 
   local run_opts = {}
@@ -1142,14 +1150,12 @@ local function drain_impl(opts)
   end
 
   -- A base that landed during the run would otherwise wait for another caller
-  -- to start a new drain. When `follow_up` is asked for, this drain carries the
-  -- follow-up itself, under the same lock, for a bounded number of rounds. The
-  -- default is the historical report-only behaviour, so a caller that drives
-  -- drains explicitly is not surprised by extra deploys.
-  local max_rounds = opts.follow_up == true
-    and (tonumber(opts.max_follow_ups) or M.DRAIN_FOLLOW_UP_MAX)
-    or 1
-  if max_rounds < 1 then
+  -- to start a new drain -- and in production there is no such caller. This
+  -- drain therefore carries the follow-up itself, under the same lock, for a
+  -- bounded number of rounds. `follow_up = false` is an explicit opt-out for a
+  -- caller that wants exactly one round.
+  local max_rounds = tonumber(opts.max_follow_ups) or M.DRAIN_FOLLOW_UP_MAX
+  if opts.follow_up == false or max_rounds < 1 then
     max_rounds = 1
   end
 
@@ -1173,23 +1179,21 @@ local function drain_impl(opts)
 
     -- A deferred, locked, no-pending or failed round never owes a follow-up;
     -- a failure is returned, never overwritten by a later round.
-    if round.follow_up ~= true or opts.follow_up ~= true or round.ok ~= true then
+    if round.follow_up ~= true or round.ok ~= true then
       break
     end
   end
 
   local result = rounds[#rounds] or { ok = false, error = "drain returned no result" }
   result.follow_up_rounds = #rounds
-  if opts.follow_up == true then
-    result.rounds = rounds
-    if #rounds > 1 then
-      result.first = rounds[1]
-    end
-    -- The bound was reached and a base is still owed: say so instead of
-    -- silently dropping it. The flag survives for the next drain.
-    if #rounds >= max_rounds and result.follow_up == true then
-      result.bounded = true
-    end
+  result.rounds = rounds
+  if #rounds > 1 then
+    result.first = rounds[1]
+  end
+  -- The bound was reached and a base is still owed: say so instead of
+  -- silently dropping it. The flag survives for the next drain.
+  if #rounds >= max_rounds and result.follow_up == true then
+    result.bounded = true
   end
 
   local released, rerr = state.release_deploy(root, owner, { force = opts.force })
@@ -1205,12 +1209,12 @@ end
 -- raise. `locked` means another deployer holds the lock, `no_pending` means
 -- there was nothing to do, `deferred` means the flag was left for a later
 -- drain, `drained` means the flag was cleared, and `follow_up` means a newer
--- base arrived during the run and exactly one more drain is owed.
+-- base arrived during the run and another drain is owed.
 --
--- With `follow_up = true`, the newer base is drained in the same call, under
--- the same lock, bounded by `DRAIN_FOLLOW_UP_MAX` rounds; `rounds` lists every
--- round and `bounded` says the bound was reached with a base still owed. The
--- flag then survives for the next drain.
+-- A newer base is drained in the same call, under the same lock, bounded by
+-- `DRAIN_FOLLOW_UP_MAX` rounds; `rounds` lists every round and `bounded` says
+-- the bound was reached with a base still owed. The flag then survives for the
+-- next drain. `follow_up = false` opts out and stops after one round.
 function M.drain(opts)
   opts = type(opts) == "table" and opts or {}
   local called, result = pcall(drain_impl, opts)

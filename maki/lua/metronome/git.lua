@@ -769,6 +769,72 @@ local function remove_path(path, recursive)
   return not path_exists(path)
 end
 
+-- A lock file is only residue when nobody is holding it. `git` keeps the
+-- `index.lock` file descriptor open for the whole duration of the operation
+-- (add, commit, merge, rebase), so a live holder is visible to `fuser`/`lsof`;
+-- deleting a lock that a concurrent merge owns would break the very operation
+-- the scheduler is trying to finish. When no probe tool is available the file
+-- age decides, and a lock younger than LOCK_STALE_AGE_S is left alone.
+local LOCK_STALE_AGE_S = 60
+
+local function probe_holder_pids(path)
+  local pids = {}
+  local probes = {
+    { "lsof", "-t", "--", path },
+    { "fuser", path },
+  }
+  for _, argv in ipairs(probes) do
+    local result = run(argv)
+    -- Exit 127 (from the `env` prefix) means the probe tool itself is missing.
+    -- Exit 0 means it found holders; exit 1 with a clean stderr means it ran
+    -- and found none. Any other outcome (a permission error, an unexpected
+    -- exit) is not authoritative: the caller falls back to the age threshold
+    -- rather than declaring a lock stale on a failed probe.
+    if result and result.code ~= 127 then
+      local answered = result.code == 0
+        or (result.code == 1 and trim_text(result.stderr) == "")
+      if answered then
+        for value in result.stdout:gmatch("%d+") do
+          pids[#pids + 1] = tonumber(value)
+        end
+        return pids, true
+      end
+    end
+  end
+  return pids, false
+end
+
+local function file_age_s(path)
+  local result = run({ "stat", "-c", "%Y", path })
+  if not (result and result.ok) then
+    return nil
+  end
+  local mtime = tonumber(trim_text(result.stdout))
+  if not mtime then
+    return nil
+  end
+  return os.time() - mtime
+end
+
+-- (stale, why): a lock with a live holder is never stale, whatever its age.
+local function lock_is_stale(path, opts)
+  local pids, probed = probe_holder_pids(path)
+  for _, pid in ipairs(pids) do
+    if pid and pid > 0 and path_exists("/proc/" .. tostring(pid)) then
+      return false, "held by live process " .. tostring(pid)
+    end
+  end
+  if probed then
+    return true, nil
+  end
+  local age = file_age_s(path)
+  local max_age = tonumber(opts.lock_max_age_s) or LOCK_STALE_AGE_S
+  if age ~= nil and age >= max_age then
+    return true, nil
+  end
+  return false, "no live holder and lock is younger than " .. tostring(max_age) .. "s"
+end
+
 local function residue_git_dir(worktree, opts)
   if type(opts.git_dir) == "string" and opts.git_dir ~= "" then
     return opts.git_dir
@@ -786,6 +852,12 @@ end
 function M.cleanup_residue(worktree, opts)
   opts = type(opts) == "table" and opts or {}
   local cleaned = {}
+  local skipped = {}
+  local errors = {}
+
+  local function failed(item, reason)
+    errors[#errors + 1] = item .. ": " .. tostring(reason)
+  end
 
   local called, err = pcall(function()
     if type(worktree) ~= "string" or worktree == "" then
@@ -794,37 +866,64 @@ function M.cleanup_residue(worktree, opts)
 
     local git_dir = residue_git_dir(worktree, opts)
 
-    local index_lock = fs.joinpath(git_dir, "index.lock")
-    if path_exists(index_lock) then
-      remove_path(index_lock)
-      cleaned[#cleaned + 1] = "index.lock"
-    end
-
-    local rebase_head = fs.joinpath(git_dir, "REBASE_HEAD")
-    if path_exists(rebase_head) then
-      remove_path(rebase_head)
-      cleaned[#cleaned + 1] = "REBASE_HEAD"
-    end
-
     -- One of the two directories exists while a rebase is in progress. `git
-    -- rebase --abort` is asked first, because it restores the branch; a
-    -- directory git no longer recognises is residue and is removed directly so
-    -- the worktree is usable again either way.
+    -- rebase --abort` is asked first, because it restores the branch (and
+    -- releases whatever lock the rebase itself holds); a directory git no
+    -- longer recognises is residue and is removed directly so the worktree is
+    -- usable again either way.
     for _, name in ipairs({ "rebase-merge", "rebase-apply" }) do
       local rebase_dir = fs.joinpath(git_dir, name)
       if path_exists(rebase_dir) then
         local result = run({ "git", "-C", worktree, "rebase", "--abort" })
         if not (result and result.ok) or path_exists(rebase_dir) then
-          remove_path(rebase_dir, true)
+          if remove_path(rebase_dir, true) then
+            cleaned[#cleaned + 1] = "rebase:" .. name
+          else
+            failed("rebase:" .. name, "could not be aborted or removed")
+          end
+        else
+          cleaned[#cleaned + 1] = "rebase:" .. name
         end
-        cleaned[#cleaned + 1] = "rebase:" .. name
         break
+      end
+    end
+
+    -- REBASE_HEAD is left behind by an interrupted rebase; the abort above may
+    -- already have removed it.
+    local rebase_head = fs.joinpath(git_dir, "REBASE_HEAD")
+    if path_exists(rebase_head) then
+      if remove_path(rebase_head) then
+        cleaned[#cleaned + 1] = "REBASE_HEAD"
+      else
+        failed("REBASE_HEAD", "could not be removed")
+      end
+    end
+
+    -- The index lock is only residue when no git process holds it: a lock owned
+    -- by a concurrent commit/merge in the same repository must survive.
+    local index_lock = fs.joinpath(git_dir, "index.lock")
+    if path_exists(index_lock) then
+      local stale, why = lock_is_stale(index_lock, opts)
+      if stale then
+        if remove_path(index_lock) then
+          cleaned[#cleaned + 1] = "index.lock"
+        else
+          failed("index.lock", "could not be removed")
+        end
+      else
+        skipped[#skipped + 1] = "index.lock (" .. tostring(why) .. ")"
       end
     end
   end)
 
   if not called then
-    cleaned.error = tostring(err)
+    errors[#errors + 1] = tostring(err)
+  end
+  if #errors > 0 then
+    cleaned.error = table.concat(errors, "; ")
+  end
+  if #skipped > 0 then
+    cleaned.skipped = skipped
   end
   return cleaned
 end
