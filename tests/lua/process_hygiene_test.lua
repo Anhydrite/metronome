@@ -812,6 +812,130 @@ return function()
   eq(unowned.ok, true, "a run with no attributable session stays green")
   eq(unowned_listed, 0, "the end-of-run scan does not touch a session the run does not own")
 
+  -- Captured output is read back as a bounded prefix -------------------------
+  --
+  -- The wrapper redirects the check's streams to files, so the file on disk is
+  -- whatever the check wrote: a CI step logging for its whole timeout window
+  -- makes it arbitrarily large. Reading it whole would load it into the VM (and
+  -- read the disk until it hurts), which the 16-way harness cannot afford, so
+  -- only a prefix sized on `max_output` is read. Before this was bounded the
+  -- capture went through a whole-file `maki.fs.read`, which a byte-range read
+  -- call makes visible here.
+
+  local real_read_bytes = maki.fs.read_bytes
+  local captured_lens = {}
+  local capped_ok, capped, caperr = pcall(function()
+    maki.fs.read_bytes = function(path, read_opts)
+      if type(read_opts) == "table" then
+        captured_lens[#captured_lens + 1] = read_opts.len
+      end
+      return real_read_bytes(path, read_opts)
+    end
+    return checks.run({ "printf abcdefghij" }, { worktree = work, max_output = 4 })
+  end)
+  maki.fs.read_bytes = real_read_bytes
+  eq(capped_ok, true, "the bounded-capture run did not raise: " .. tostring(capped))
+  eq(caperr, nil, "bounded-capture run has no error: " .. tostring(caperr))
+  eq(capped and capped.results[1].stdout, "abcd",
+    "a bounded prefix still truncates to max_output")
+  eq(#captured_lens > 0, true, "the capture is read through a bounded byte read")
+  local bounded_read = true
+  for _, len in ipairs(captured_lens) do
+    if type(len) ~= "number" or len > 4096 then
+      bounded_read = false
+    end
+  end
+  eq(bounded_read, true, "no capture reads more than a small prefix of the stream")
+
+  -- A session is a userdata, not a table -------------------------------------
+  --
+  -- `maki.agent.session()` hands back a `maki.agent.Session` USERDATA. A
+  -- `type(session) == "table"` guard in the id scan would skip every real
+  -- session, leaving the end-of-run survivor scan empty for every 16-way run --
+  -- the exact leak it exists to catch. Every member is probed through pcall, so
+  -- a userdata is read (and a member it does not have answers nil) instead of
+  -- being discarded on its Lua type.
+
+  eq(type(maki.async and maki.async.spawn), "function", "the host spawns userdata handles")
+  local spawned = maki.async.spawn(function()
+    maki.async.sleep(50)
+  end)
+  local ud_ok, ud_report = pcall(runner.reap, {
+    session = spawned,
+    task_id = "T-20261128-h16",
+  })
+  pcall(function() spawned:cancel() end)
+  eq(type(spawned), "userdata", "a host handle is a userdata, like a real session")
+  eq(ud_ok, true, "reaping a userdata session does not raise: " .. tostring(ud_report))
+  eq(ud_report and ud_report.ok, true,
+    "a userdata the run cannot attribute reports no survivor")
+  eq(ud_report and ud_report.closed, 1, "the userdata is reaped as a closed session")
+
+  -- A session the run failed to drain is named through the agent registry ----
+  --
+  -- A real run's job rows carry no session (a plugin/task job never does), so
+  -- the registry is the source that actually sees a 16-way leak: `Session:id()`
+  -- is the `id` of a `maki.agent.list` entry, and closing a session removes its
+  -- entry. A row of ours still listed after close is a session that outlived
+  -- the run. The listing is the shared chat's; the match is not, so a sibling
+  -- task's session is never named.
+
+  local listed_agents = {}
+  local leaked_agents = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h17",
+    prompt = "do it",
+    ctx = { session = "sess-h17-shared" },
+    open_session = function()
+      local session = {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+      function session:id() return "session-h17own" end
+      return session
+    end,
+    joblist = function() return {} end,
+    agentlist = function(opts)
+      listed_agents[#listed_agents + 1] = type(opts) == "table" and opts.session or nil
+      return {
+        { id = "session-h17own", name = "metronome-implementer", status = "working" },
+        { id = "session-h17-sibling", name = "metronome-reviewer", status = "working" },
+      }
+    end,
+  })
+  eq(leaked_agents.ok, false, "a session still listed after close fails the run")
+  has(leaked_agents.error, "session-h17own", "the surviving session is named by its id")
+  has(leaked_agents.error, "T-20261128-h17", "the report names the task")
+  eq(tostring(leaked_agents.error):find("session-h17-sibling", 1, true), nil,
+    "a sibling task's session is never named")
+  eq(#listed_agents, 1, "the registry is listed once per scan")
+  eq(listed_agents[1], "sess-h17-shared", "the listing is seeded with the ctx chat id")
+
+  local clean_agents_listed = 0
+  local clean_agents = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h18",
+    prompt = "do it",
+    ctx = { session = "sess-h18-shared" },
+    open_session = function()
+      local session = {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+      function session:id() return "session-h18own" end
+      return session
+    end,
+    joblist = function() return {} end,
+    agentlist = function()
+      clean_agents_listed = clean_agents_listed + 1
+      return { { id = "session-h18-sibling", name = "metronome-reviewer", status = "working" } }
+    end,
+  })
+  eq(clean_agents.ok, true, "a registry with none of the run's sessions keeps it green")
+  eq(clean_agents_listed, 1, "the registry was still consulted")
+  eq(#(clean_agents.reaped and clean_agents.reaped.survivors or {}), 0,
+    "no survivor is reported for a drained registry")
+
   -- Cleanup -----------------------------------------------------------------
   --
   -- The workspace holds no journal, so it can be removed: leaving it behind

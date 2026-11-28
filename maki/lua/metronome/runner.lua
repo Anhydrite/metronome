@@ -110,17 +110,25 @@ M._default_tools = default_tools
 --   * `session` / `sessions` are closed, each with pcall (a `close` that raises
 --     is reported, never propagated);
 --   * `scan(opts)` returns the survivors found after the session was closed.
---     `runner.run` defaults to `M.scan_session_jobs`, which asks maki for the
---     jobs of the session this run owned and reports the ones still running. A
---     job is attributed through its row's `session` field (the id a session
---     reports through its `id()` method), because `maki.fn.joblist` parses its
---     argument as a `MakiId` that a plugin/task job never carries. That filter
---     is what makes the scan safe in a parallel pipeline: only a session id the
---     RUN opened is scanned, never the one its ctx names, because in the
---     pipeline every task shares that id (`runtime.lua`'s `background_ctx`
---     reuses the orchestrator's session and every role request forwards it
---     unchanged). Scanning the shared id would `jobstop` a sibling task's
---     running jobs and fail a clean 16-way run.
+--     `runner.run` defaults to `M.scan_session_jobs`, which names what maki
+--     still reports for the sessions this run owned: their jobs when a row
+--     carries their id, and the sessions themselves through the agent registry
+--     (`maki.agent.list`), whose entries carry exactly the id `Session:id()`
+--     returns.
+--
+-- Both the ids and the session values are read without assuming a Lua type: a
+-- real `maki.agent.session()` is a `lua_class` USERDATA, not a table, and a
+-- `type(session) == "table"` guard would silently skip every real session and
+-- leave the whole scan empty -- the 16-way leak this scan exists to catch.
+--
+-- The scan is scoped by ownership, never by the ctx: only an id the RUN's own
+-- sessions report is scanned, never the one its ctx names, because in the
+-- pipeline every task shares that id (`runtime.lua`'s `background_ctx` reuses
+-- the orchestrator's session and every role request forwards it unchanged).
+-- The chat id is used for one thing only -- seeding the agent listing -- and
+-- every row is still matched on an id this run owns, so a sibling task's
+-- session or job is never named, let alone stopped, and a clean 16-way run
+-- stays green.
 --
 -- Returns `{ ok, closed, survivors }` where every survivor is named by pid,
 -- command and task, plus the class that found it (`kind`).
@@ -183,21 +191,58 @@ end
 -- its session: an unbound call raises on the first `self.` access and the pcall
 -- that guards it would swallow the error, leaving the run with no id at all and
 -- the survivor scan permanently empty.
+--
+-- The session itself is never type-checked. `maki.agent.session()` hands back a
+-- `maki.agent.Session` USERDATA (`lua.create_userdata(LuaSession ...)` in
+-- agent.rs), so `type(session)` is `"userdata"` and a table-only guard would
+-- read no id from a real session at all: the scan would return an empty list
+-- for every 16-way run and report orphans it never looked for. Every member is
+-- therefore probed through pcall, which accepts a table and a userdata alike
+-- and answers nil for a member the object does not have.
+local function member(obj, key)
+  local ok, value = pcall(function()
+    return obj[key]
+  end)
+  if not ok then
+    return nil
+  end
+  return value
+end
+
+-- The chat session ids the ctx names, as a set. In the pipeline every task
+-- shares them (`background_ctx` reuses the orchestrator's session and every
+-- role request forwards it unchanged), so they are never attributable to one
+-- run -- but they are what `maki.agent.list` takes to enumerate the agents
+-- opened on that chat.
+local function shared_session_ids(ctx)
+  local ids = {}
+  if type(ctx) ~= "table" then
+    return ids
+  end
+  for _, key in ipairs({ "session", "session_id" }) do
+    local value = ctx[key]
+    if type(value) == "number" then
+      value = tostring(value)
+    end
+    if type(value) == "string" and value ~= "" then
+      ids[value] = true
+    end
+  end
+  return ids
+end
+
+-- One chat session id, for a host call that takes a single one.
+local function one_session_id(ctx)
+  for id in pairs(shared_session_ids(ctx)) do
+    return id
+  end
+  return nil
+end
+
 local function owned_session_ids(ctx, sessions)
   -- The ctx id is shared by every task of the pipeline: an opened session that
   -- reports it back does not make its jobs attributable to this run.
-  local shared = {}
-  if type(ctx) == "table" then
-    for _, key in ipairs({ "session", "session_id" }) do
-      local value = ctx[key]
-      if type(value) == "number" then
-        value = tostring(value)
-      end
-      if type(value) == "string" and value ~= "" then
-        shared[value] = true
-      end
-    end
-  end
+  local shared = shared_session_ids(ctx)
 
   local ids, seen = {}, {}
   local function add(value, owner)
@@ -220,9 +265,9 @@ local function owned_session_ids(ctx, sessions)
 
   for i = 1, #(sessions or {}) do
     local session = sessions[i]
-    if type(session) == "table" then
-      add(session.id, session)
-      add(session.session_id, session)
+    if session ~= nil then
+      add(member(session, "id"), session)
+      add(member(session, "session_id"), session)
     end
   end
   return ids
@@ -274,6 +319,18 @@ end
 -- For the same reason an id shared by the whole parallel pipeline (the ctx's
 -- `session`) must never be passed here: `owned_session_ids` only yields the
 -- ids the sessions this run opened report.
+--
+-- The job rows are not the only thing that can outlive a run, and on the real
+-- host they are not even the useful one: `maki.fn.joblist` documents that
+-- "plugin and task jobs carry no session, so a filter never matches them", and
+-- metronome's checks are task-scoped, so a real run's job rows carry no id this
+-- run could own. The ID a session reports (`Session:id()`, documented as "the
+-- task id of this session ... in `maki.task.list()`") is exactly the `id` of a
+-- `maki.agent.list` entry, and closing a session removes that entry
+-- (`SessionCancellation::close` -> `registry.remove`). The agent registry is
+-- therefore the source that actually describes a real run, and it is consulted
+-- with `opts.chat_session`: the listing is shared with every sibling task, the
+-- match is not -- a row is reported only when its id is one this run owns.
 function M.scan_session_jobs(opts)
   opts = type(opts) == "table" and opts or {}
   local list = {}
@@ -368,6 +425,42 @@ function M.scan_session_jobs(opts)
         end
       end
       absorb(mine, false)
+    end
+  end
+
+  -- Third source, and the one that sees a real run: the agent registry. Its
+  -- entries carry the id a session reports through `id()` and disappear when
+  -- the session is closed, so a row of ours still listed here is a session this
+  -- run failed to drain. Listing takes the shared chat id; the match is on
+  -- `owned`, so a sibling task's session is never named.
+  local agentlist = opts.agentlist
+  if type(agentlist) ~= "function" then
+    agentlist = maki and maki.agent and maki.agent.list or nil
+  end
+  local chat = opts.chat_session
+  if type(chat) == "number" then
+    chat = tostring(chat)
+  end
+  if type(agentlist) == "function" and type(chat) == "string" and chat ~= "" then
+    local ok, agents = pcall(agentlist, { session = chat })
+    if ok and type(agents) == "table" then
+      for _, row in ipairs(agents) do
+        local id = type(row) == "table" and row.id or nil
+        if type(id) == "number" then
+          id = tostring(id)
+        end
+        if type(id) == "string" and owned[id] and not seen[id] then
+          seen[id] = true
+          list[#list + 1] = {
+            kind = "session",
+            -- A session has no pid: it is named by its registry id instead, so
+            -- the report says which task of a 16-way run leaked.
+            command = string.format(
+              "%s [%s]", tostring(row.name or row.command or "session"), id),
+            task = row.task or opts.task_id,
+          }
+        end
+      end
     end
   end
   return list
@@ -503,12 +596,16 @@ function M.run(opts)
   -- draining report, and never let a green run hide an orphan. The default
   -- scan is scoped to the sessions this run actually opened -- never to the
   -- ctx's (shared) session -- so production detects its own survivors without
-  -- ever stopping a sibling task's jobs.
+  -- ever stopping a sibling task's jobs or naming a sibling's session.
   local function finish(fields)
     local scanned = M.reap({
       task_id = task_id,
       scan = opts.scan_survivors or M.scan_session_jobs,
       session_ids = owned_session_ids(opts.ctx, owned_sessions),
+      -- The shared chat id the registry is listed by. It seeds the listing
+      -- only: every row is still matched on an id this run owns.
+      chat_session = one_session_id(opts.ctx),
+      agentlist = opts.agentlist,
       joblist = opts.joblist,
       jobstop = opts.jobstop,
     })

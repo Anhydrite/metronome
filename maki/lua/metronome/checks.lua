@@ -982,12 +982,46 @@ local function read_status(files)
   return code
 end
 
-local function read_output(path)
+-- How much of a check's captured stream is read back.
+--
+-- The wrapper redirects the check's streams to files, so the file on disk is
+-- whatever the check wrote -- unbounded. Before the redirect the job tail
+-- bounded the read (20 lines by default); reading the whole file instead would
+-- hand a noisy or hung check (a CI step that logs for its full timeout window)
+-- an OOM and a disk blow-up, which is exactly what the 16-way harness must not
+-- have. Only a prefix is ever read: the report keeps `truncate(stdout,
+-- max_output)` characters of it, so `max_output` characters are all that can
+-- survive. UTF-8 uses at most 4 bytes per character, and the slack covers a
+-- stream whose bytes are all multi-byte without a cut.
+local CAPTURE_BYTES_PER_CHAR = 4
+local CAPTURE_SLACK_BYTES = 1024
+-- The line-window fallback for a host without `maki.fs.read_bytes`.
+local CAPTURE_LINES = 512
+
+-- The bounded read of one captured stream, as a string.
+--
+-- `maki.fs.read_bytes` takes a byte range and hands back a Luau buffer, so the
+-- whole file never enters the VM. A host without it (or a read that fails)
+-- falls back to a bounded line window, which is the same guarantee for a stream
+-- of lines and still far from the whole file.
+local function read_output(path, max_output)
   if not is_non_empty(path) then
     return ""
   end
-  local text = fs.read(path)
-  if type(text) ~= "string" then
+  local budget = tonumber(max_output) or M.MAX_OUTPUT_DEFAULT
+  if budget < 0 then
+    budget = 0
+  end
+  local limit = budget * CAPTURE_BYTES_PER_CHAR + CAPTURE_SLACK_BYTES
+  local read_bytes = fs.read_bytes
+  if type(read_bytes) == "function" then
+    local ok, bytes = pcall(read_bytes, path, { offset = 0, len = limit })
+    if ok and type(bytes) == "buffer" and type(buffer) == "table" then
+      return buffer.readstring(bytes, 0, buffer.len(bytes))
+    end
+  end
+  local ok, text = pcall(fs.read, path, { offset = 1, limit = CAPTURE_LINES })
+  if not ok or type(text) ~= "string" then
     return ""
   end
   return text
@@ -1127,10 +1161,10 @@ function M.run(checks, opts)
 
     pcall(maki.fn.jobstop, job)
 
-    -- The check's streams were redirected to files by the wrapper, so they are
-    -- read back before the scratch files are removed.
-    local stdout = read_output(spec.files.stdout)
-    local stderr = read_output(spec.files.stderr)
+    -- The check's streams were redirected to files by the wrapper, so a bounded
+    -- prefix of each is read back before the scratch files are removed.
+    local stdout = read_output(spec.files.stdout, max_output)
+    local stderr = read_output(spec.files.stderr, max_output)
     remove_scratch(spec.files)
 
     local cause = nil
