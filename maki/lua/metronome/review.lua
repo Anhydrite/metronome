@@ -29,6 +29,63 @@ local SEVERITIES = {
   nit = true,
 }
 
+-- The severities that open another implementation round. The review converges
+-- on "no blocking defect left", not on "no remark left": `minor` and `nit` are
+-- mirrored on the PR but never re-open a round. The set lives in code, with a
+-- default a caller may narrow or widen through `opts.gating_severities`; an
+-- unknown severity name falls back to this default rather than turning every
+-- finding into a blocker.
+local GATING = { blocking = true, major = true }
+
+-- Stable display order for the severities, so a prompt or a note reads the
+-- same way on every run (Lua tables do not guarantee `pairs` order).
+local SEVERITY_ORDER = { "blocking", "major", "minor", "nit" }
+
+local function is_valid_gating_name(name)
+  return type(name) == "string" and SEVERITIES[name] == true
+end
+
+-- The gating set for this round: `opts.gating_severities` when it holds at
+-- least one known severity name (array or map form), the default otherwise.
+-- Unknown names are ignored; a set that ends up empty falls back to the
+-- default, never to "everything blocks".
+local function gating_set(opts)
+  local raw = type(opts) == "table" and opts.gating_severities or nil
+  if type(raw) ~= "table" then
+    return GATING
+  end
+  local out = {}
+  local count = 0
+  for _, name in ipairs(raw) do
+    if is_valid_gating_name(name) then
+      out[name] = true
+      count = count + 1
+    end
+  end
+  if count == 0 then
+    for name, enabled in pairs(raw) do
+      if enabled == true and is_valid_gating_name(name) then
+        out[name] = true
+        count = count + 1
+      end
+    end
+  end
+  if count == 0 then
+    return GATING
+  end
+  return out
+end
+
+local function gating_list(gating)
+  local names = {}
+  for _, name in ipairs(SEVERITY_ORDER) do
+    if gating[name] then
+      names[#names + 1] = name
+    end
+  end
+  return table.concat(names, ", ")
+end
+
 -- The paths a task may never touch without a human. Kept in sync with
 -- config.lua's review.protected_paths default; the caller can override it.
 local DEFAULT_PROTECTED = { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }
@@ -190,6 +247,78 @@ local function normalize_finding(raw, index)
   end
 
   return finding
+end
+
+-- Delta identity ----------------------------------------------------------------
+
+-- A finding's identity across rounds: path + rule + normalised message, with a
+-- path + message fallback when no rule was reported. Case and whitespace are
+-- not the defect; a reviewer that re-words the same complaint must not be read
+-- as reporting a new one.
+local function normalize_message(message)
+  return (tostring(message or ""):lower():gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+end
+
+local function finding_key(finding, bare)
+  local path = trim(finding.path or "")
+  local message = normalize_message(finding.message)
+  if not bare and is_non_empty(finding.rule) then
+    return path .. "\0" .. trim(finding.rule) .. "\0" .. message
+  end
+  return path .. "\0" .. message
+end
+
+-- Split a round's findings into the gating ones, the gating ones that are new
+-- with respect to the previous round, and the gating ones already reported
+-- then. Returns three arrays.
+local function assess(findings, previous_findings, gating)
+  local previous_keys = {}
+  for _, finding in ipairs(type(previous_findings) == "table" and previous_findings or {}) do
+    if type(finding) == "table" and gating[finding.severity] then
+      -- Both forms, so a rule vanishing or appearing between rounds still
+      -- matches on the path + message fallback.
+      previous_keys[finding_key(finding)] = true
+      previous_keys[finding_key(finding, true)] = true
+    end
+  end
+
+  local current, fresh, repeated = {}, {}, {}
+  for _, finding in ipairs(findings or {}) do
+    if type(finding) == "table" and gating[finding.severity] then
+      current[#current + 1] = finding
+      if previous_keys[finding_key(finding)] or previous_keys[finding_key(finding, true)] then
+        repeated[#repeated + 1] = finding
+      else
+        fresh[#fresh + 1] = finding
+      end
+    end
+  end
+  return current, fresh, repeated
+end
+
+-- A one-line description used by the escalation note and reason: severity,
+-- path:line, message. Every finding must stand on its own for the human who
+-- receives the escalation.
+local function describe_finding(finding)
+  local where = ""
+  if is_non_empty(finding.path) then
+    where = " " .. tostring(finding.path)
+    if type(finding.line) == "number" then
+      where = where .. ":" .. tostring(finding.line)
+    end
+  end
+  return string.format("%s%s — %s", tostring(finding.severity or "finding"),
+    where, tostring(finding.message or ""))
+end
+
+local function describe_findings(findings)
+  local parts = {}
+  for _, finding in ipairs(type(findings) == "table" and findings or {}) do
+    if type(finding) == "table" then
+      parts[#parts + 1] = describe_finding(finding)
+    end
+  end
+  return table.concat(parts, "; ")
 end
 
 -- The findings list inside one decoded candidate, or `false` when the candidate
@@ -455,6 +584,8 @@ function M.prompt(task, sheet, sha, diff, checks, rules, opts)
   line("")
   line("## Output contract")
   line("")
+  local gating = gating_set(opts)
+  local gating_names = gating_list(gating)
   line("Return ONE JSON object and nothing else:")
   line("")
   line('{"findings":[{"severity":"blocking|major|minor|nit","message":"...","path":"...","line":1,"rule":"..."}]}')
@@ -462,6 +593,10 @@ function M.prompt(task, sheet, sha, diff, checks, rules, opts)
   line('- If the commit is clean, return {"findings":[]}.')
   line("- Review THIS commit (" .. sha .. "), not the branch: a branch that moved is a different change.")
   line("- `path` and `line` are optional; `line` is 1-based.")
+  line("- Only findings with severity " .. gating_names
+    .. " are blocking: they alone open another implementation round.")
+  line("- `minor` and `nit` findings are mirrored on the PR and never open a round;"
+    .. " a round with no blocking finding is approved.")
   line("- Protected paths are always blocking.")
   line("- You do not edit code. Report what you found and stop.")
 
@@ -670,7 +805,35 @@ function M.escalate(state, root, task_id, opts)
   end
   round = math.floor(round)
 
-  local note = string.format("review escalated after %d rounds: human review required", round)
+  -- The escalation carries the evidence that caused it: the findings of the
+  -- last round (severity, path:line, message) and the reviewed SHA. A human
+  -- reading the note must not have to dig through the journal. A `review_stuck`
+  -- cause is a reviewer/implementer disagreement on a repeated blocking
+  -- finding, not an exhausted budget.
+  local findings = type(opts.findings) == "table" and opts.findings or {}
+  local details = describe_findings(findings)
+  local sha = is_non_empty(opts.sha) and tostring(opts.sha) or nil
+  local cause = is_non_empty(opts.cause) and tostring(opts.cause) or nil
+  local summary
+  if cause == "review_stuck" then
+    summary = "review stuck: repeated finding"
+    if details ~= "" then
+      summary = summary .. " " .. details
+    end
+    if sha then
+      summary = summary .. " at sha " .. sha
+    end
+  elseif details ~= "" then
+    summary = string.format("%d unresolved finding%s", #findings, #findings == 1 and "" or "s")
+    if sha then
+      summary = summary .. " at sha " .. sha
+    end
+    summary = summary .. ": " .. details
+  else
+    summary = "human review required"
+  end
+
+  local note = string.format("review escalated after %d rounds: %s", round, summary)
   local appended, aerr = state.append(root, {
     kind = "note",
     task_id = task_id,
@@ -692,12 +855,17 @@ function M.escalate(state, root, task_id, opts)
 
   -- The transition carries the reason, not only the note: a mute `failed` is
   -- an empty diagnosis for the user and for recover. The wording names the
-  -- task, the phase, the escalation and the round count, and points at the
-  -- note written just above, which holds the remedy.
+  -- task, the phase, the escalation, the round count and the same evidence as
+  -- the note, and keeps the "review escalated after N rounds" prefix recover
+  -- classifies.
   local reason = string.format(
-    "task %s failed in phase review: review escalated after %d rounds (see note)",
+    "task %s failed in phase review: review escalated after %d rounds",
     tostring(task_id), round
   )
+  if summary ~= "human review required" then
+    reason = reason .. ": " .. summary
+  end
+  reason = reason .. " (see note)"
   local moved, merr = state.transition(root, task_id, "failed", {
     phase = "review",
     reason = reason,
@@ -706,6 +874,98 @@ function M.escalate(state, root, task_id, opts)
     return nil, merr
   end
   return true
+end
+
+-- Verdict ---------------------------------------------------------------------
+
+-- Apply a round's verdict. A round converges when it carries no gating finding:
+-- `minor`/`nit` are approved and merely mirrored on the PR. A gating finding
+-- that is new since the previous round re-opens a round. A gating finding that
+-- is a repetition of the previous round is a reviewer/implementer disagreement,
+-- not a new defect: it escalates as `review_stuck` instead of spending another
+-- round. `max_rounds` is only the safety valve for rounds that keep producing
+-- new gating findings.
+--
+-- `extra` carries the caller's result fields (protected, run, comment_error).
+local function apply_verdict(opts, task_id, root, round, max_rounds, findings,
+    previous_findings, sha, extra)
+  local result = {}
+  for key, value in pairs(type(extra) == "table" and extra or {}) do
+    result[key] = value
+  end
+  result.findings = findings
+  result.round = round
+  result.sha = sha
+
+  local gating = gating_set(opts)
+  if type(extra) == "table" and extra.protected == true and not gating.blocking then
+    -- A protected change is always blocking, whatever the configured threshold
+    -- says. A narrowed `gating_severities` must never approve a change to a
+    -- protected path: widen a copy of the set rather than touching the default.
+    local widened = {}
+    for name, enabled in pairs(gating) do
+      widened[name] = enabled
+    end
+    widened.blocking = true
+    gating = widened
+  end
+  local current, fresh = assess(findings, previous_findings, gating)
+
+  if #current == 0 then
+    -- Approved, but the status is untouched: the pipeline opens the PR. The
+    -- findings (minor/nit) stay stored and were mirrored by the caller.
+    result.ok = true
+    result.approved = true
+    return result
+  end
+
+  if #fresh == 0 then
+    -- Every gating finding was already reported last round. Re-asking for the
+    -- same change would loop; escalate with the typed cause instead.
+    local escalated, eerr = M.escalate(opts.state, root, task_id, {
+      round = round,
+      max_rounds = max_rounds,
+      findings = current,
+      sha = sha,
+      cause = "review_stuck",
+    })
+    result.ok = false
+    if not escalated then
+      result.error = eerr
+      return result
+    end
+    result.escalated = true
+    result.escalation = "review_stuck"
+    result.escalation_cause = "review_stuck"
+    return result
+  end
+
+  if round >= max_rounds then
+    -- The safety valve: new gating findings keep arriving and there is no
+    -- round left. The escalation carries the last round's findings and SHA.
+    local escalated, eerr = M.escalate(opts.state, root, task_id, {
+      round = round,
+      max_rounds = max_rounds,
+      findings = findings,
+      sha = sha,
+    })
+    result.ok = false
+    if not escalated then
+      result.error = eerr
+      return result
+    end
+    result.escalated = true
+    return result
+  end
+
+  local moved, merr = opts.state.transition(root, task_id, "changes_requested", { phase = "review" })
+  result.ok = false
+  if not moved then
+    result.error = merr
+    return result
+  end
+  result.changes_requested = true
+  return result
 end
 
 -- Review ----------------------------------------------------------------------
@@ -1014,38 +1274,11 @@ local function review_impl(opts)
       }
     end
     local _, comment_error = post_findings(opts, task_id, protected, round, sha)
-
-    if round >= max_rounds then
-      local escalated, eerr = M.escalate(opts.state, root, task_id, {
-        round = round, max_rounds = max_rounds,
+    return apply_verdict(opts, task_id, root, round, max_rounds, protected,
+      previous.findings, sha, {
+        protected = true,
+        comment_error = comment_error,
       })
-      if not escalated then
-        return {
-          ok = false, error = eerr, findings = protected,
-          round = round, sha = sha, protected = true,
-          comment_error = comment_error,
-        }
-      end
-      return {
-        ok = false, findings = protected, round = round, sha = sha,
-        protected = true, escalated = true,
-        comment_error = comment_error,
-      }
-    end
-
-    local moved, merr = opts.state.transition(root, task_id, "changes_requested", { phase = "review" })
-    if not moved then
-      return {
-        ok = false, error = merr, findings = protected,
-        round = round, sha = sha, protected = true,
-        comment_error = comment_error,
-      }
-    end
-    return {
-      ok = false, findings = protected, round = round, sha = sha,
-      protected = true, escalated = false,
-      comment_error = comment_error,
-    }
   end
 
   -- Past the bound there is nothing left to review: escalate rather than
@@ -1179,54 +1412,11 @@ local function review_impl(opts)
     }
   end
   local _, comment_error = post_findings(opts, task_id, findings, round, sha)
-
-  local unresolved = {}
-  for _, finding in ipairs(findings) do
-    if finding.severity == "blocking" or finding.severity == "major" then
-      unresolved[#unresolved + 1] = finding
-    end
-  end
-
-  if #unresolved == 0 then
-    -- Approved, but the status is untouched: the pipeline opens the PR.
-    return {
-      ok = true, approved = true, findings = findings,
-      round = round, sha = sha, run = run,
+  return apply_verdict(opts, task_id, root, round, max_rounds, findings,
+    previous.findings, sha, {
+      run = run,
       comment_error = comment_error,
-    }
-  end
-
-  if round >= max_rounds then
-    local escalated, eerr = M.escalate(opts.state, root, task_id, {
-      round = round, max_rounds = max_rounds,
     })
-    if not escalated then
-      return {
-        ok = false, error = eerr, findings = findings,
-        round = round, sha = sha, run = run,
-        comment_error = comment_error,
-      }
-    end
-    return {
-      ok = false, escalated = true, findings = findings,
-      round = round, sha = sha, run = run,
-      comment_error = comment_error,
-    }
-  end
-
-  local moved, merr = opts.state.transition(root, task_id, "changes_requested", { phase = "review" })
-  if not moved then
-    return {
-      ok = false, error = merr, findings = findings,
-      round = round, sha = sha, run = run,
-      comment_error = comment_error,
-    }
-  end
-  return {
-    ok = false, changes_requested = true, findings = findings,
-    round = round, sha = sha, run = run,
-    comment_error = comment_error,
-  }
 end
 
 -- One round, never raises: a reviewer that dies cannot report why.
