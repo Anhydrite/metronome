@@ -1730,26 +1730,52 @@ function M.new(deps)
         -- The isolated re-run runs against the same (edited) tree that just
         -- failed: only that can tell a genuine flake from a real red.
         local rerun = rerun_checks_once()
-        local rerun_green = type(rerun) == "table" and rerun.ok == true
+        local rerun_ran = type(rerun) == "table"
+        local rerun_green = rerun_ran and rerun.ok == true
+        -- A red is *confirmed* only when the re-run really ran and stayed red.
+        -- A nil re-run (checks.verify raised, or the first verify never
+        -- returned a result: a mkdir failure, an invalid check entry, a job
+        -- start error) proves nothing about the code, so it must never take
+        -- the destructive path: rolling back on it would hard-reset the
+        -- branch and discard the implementer's already-committed turn on a
+        -- non-check incident. The worktree is left untouched then.
+        local rerun_red = rerun_ran and rerun.ok == false
         -- A confirmed red is rolled back to the checkpoint right before the
         -- implementer is relaunched, so the task stays relaunchable from a
         -- clean state. A green re-run keeps the turn's commit: nothing to undo.
         local rolled = nil
-        if not rerun_green then
+        if rerun_red then
           rolled = rollback_to_checkpoint()
         end
-        if type(rerun) == "table" and type(deps.state.append) == "function" then
+        if type(deps.state.append) == "function" then
           local where = type(rolled) == "table" and is_non_empty(rolled.checkpoint)
             and ("rolled back to the checkpoint " .. tostring(rolled.checkpoint))
             or "the checkpoint rollback was not available"
-          pcall(deps.state.append, paths.root, {
+          local text
+          if rerun_green then
+            text = "checks re-run once in a separate environment against the edited tree: green, the red was a false one (flaky or concurrency), continuing"
+          elseif rerun_red then
+            text = "checks re-run once in a separate environment against the edited tree: still red, "
+              .. where .. ", the implementer is relaunched with the report"
+          else
+            -- The incident left no red behind and undid nothing: say so, so an
+            -- external verifier never reads a silent gap as a clean rollback.
+            text = "checks infrastructure error: the isolated re-run returned no verdict, "
+              .. "the red is unconfirmed and the worktree was left as committed (no rollback), "
+              .. "the task is retried"
+          end
+          -- `state.append` refuses a note by returning `nil, err` without
+          -- raising: the pcall status alone would hide a refused trace.
+          local appended_ok, appended, append_err = pcall(deps.state.append, paths.root, {
             kind = "note",
             task_id = task_id,
-            text = rerun_green
-              and "checks re-run once in a separate environment against the edited tree: green, the red was a false one (flaky or concurrency), continuing"
-              or ("checks re-run once in a separate environment against the edited tree: still red, "
-                .. where .. ", the implementer is relaunched with the report"),
+            text = text,
           })
+          if not appended_ok or appended == nil then
+            log(paths, "task " .. tostring(task_id)
+              .. ": cannot journal the checks re-run verdict: "
+              .. tostring(appended_ok and append_err or appended))
+          end
         end
         if rerun_green then
           -- The declarative half of the verdict is the report the deploy guard
@@ -1780,6 +1806,13 @@ function M.new(deps)
             reason = verify_err
           else
             reason = "checks failed"
+          end
+          if not rerun_ran then
+            -- The verdict itself is unavailable: name that, so the retry's
+            -- message never claims a red the code was blamed for and the
+            -- operator can see the worktree was preserved.
+            reason = reason .. " (the checks re-run returned no verdict: the red is"
+              .. " unconfirmed and the worktree was left as committed, no rollback)"
           end
           return nil, {
             ok = false,
@@ -3783,7 +3816,12 @@ function M.new(deps)
     retry_attempts[task_id] = attempt
     local cause = tostring(type(failure) == "table" and failure.cause or "transient")
     if type(deps.state.append) == "function" then
-      pcall(deps.state.append, paths.root, {
+      -- `state.append` signals a refused note by returning `nil, err` without
+      -- raising: the pcall status alone would report a refused note as
+      -- journaled and leave the retry trace missing. Inspect the returned
+      -- state, exactly like the pipeline's `journal_note`, so an external
+      -- verifier's "the retry was attempted" trace is trustworthy.
+      local appended_ok, appended, append_err = pcall(deps.state.append, paths.root, {
         kind = "note",
         task_id = task_id,
         text = string.format(
@@ -3791,6 +3829,11 @@ function M.new(deps)
           cause, attempt, tonumber(type(decision) == "table" and decision.max_attempts) or 0,
           math.floor(delay), tostring(phase)),
       })
+      if not appended_ok or appended == nil then
+        log(paths, "automatic retry of " .. tostring(task_id)
+          .. " could not be journaled: "
+          .. tostring(appended_ok and append_err or appended))
+      end
     end
     local function job()
       -- One dispatch per failure: if a human retry, a `/reload` resume or an

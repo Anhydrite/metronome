@@ -811,7 +811,7 @@ return function()
         end,
       },
       recover = recover,
-      state = mem_state(record, captured),
+      state = overrides.state or mem_state(record, captured),
       implement = overrides.implement or {
         run = function()
           return { ok = false, error = "checks failed: bash tests/run-lua.sh exited 1" }
@@ -863,7 +863,12 @@ return function()
       analyze = { gate = function() return { ok = true } end },
       calibrate = {}, fence = {}, mode = {},
     }
-    return runtime.new(deps)
+    local rt = runtime.new(deps)
+    -- The resolved paths, so a test can prove what the runtime actually wrote
+    -- (its log, a checks report) instead of recomputing the workspace root —
+    -- which `test_dir` would wipe.
+    rt.test_paths = paths
+    return rt
   end
 
   local saved_notify, saved_prompt = maki.session.notify, maki.session.prompt
@@ -1115,6 +1120,105 @@ return function()
   eq(type(reset_note), "table", "the review budget reset is journaled")
   eq(reset_note and reset_note.task_id, "T-20261128-0005c1",
     "the reset note names the task")
+
+  -- 6e. A checks *infrastructure* error is not a red. When checks.verify
+  --     returns no verdict (a mkdir failure, an invalid check entry, a job
+  --     start error) the isolated re-run cannot confirm anything, so the
+  --     worktree is never rolled back: the implementer's already-committed turn
+  --     survives, the incident is journaled, and the task is still retried.
+  local infra_verifies = 0
+  local infra_rollbacks = 0
+  local infra_record = {
+    id = "T-20261128-0005a1", status = "ready", title = "checks infra",
+    checks = { "true" }, branch = "metronome/i", worktree = "/tmp/wt-i",
+  }
+  local infra_notes = {}
+  local infra_deferred = {}
+  local rt_infra = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    infra_record, infra_notes, {
+      deferred = infra_deferred,
+      implement = {
+        run = function()
+          return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = {
+        verify = function()
+          infra_verifies = infra_verifies + 1
+          -- The infrastructure failed before any check could run: no verdict.
+          return nil, "cannot run the checks: cannot create checks/T-20261128-0005a1.json"
+        end,
+        rollback = function()
+          infra_rollbacks = infra_rollbacks + 1
+          return { ok = true, checkpoint = "cp-i", sha = "sha-i" }
+        end,
+        write_report = function() end,
+      },
+    })
+  rt_infra.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_infra.run_pending()
+  eq(infra_record.status, "failed", "a checks infrastructure error still fails the turn")
+  eq(infra_rollbacks, 0,
+    "no red was confirmed: a checks infrastructure error never rolls the worktree back")
+  eq(infra_verifies, 1, "a nil verdict is not re-run: there is no red to explore")
+  local infra_note
+  for _, event in ipairs(infra_notes) do
+    if tostring(event.text or ""):find("infrastructure error", 1, true) then
+      infra_note = event
+    end
+  end
+  eq(type(infra_note), "table", "the checks infrastructure error is journaled")
+  eq(infra_note and infra_note.task_id, "T-20261128-0005a1",
+    "the incident note names the task")
+  has(tostring(infra_note and infra_note.text), "left as committed",
+    "the incident note records that the committed turn was preserved")
+  has(tostring(infra_record.failure_reason or ""), "no verdict",
+    "the failure message says no verdict was obtained")
+  eq(#infra_deferred, 1,
+    "a checks infrastructure error still schedules one bounded retry")
+
+  -- 6f. A journal that refuses the retry note is never reported as journaled:
+  --     state.append signals a refusal by returning nil plus an error (it does
+  --     not raise), so the runtime must inspect the returned state. A refused
+  --     trace is logged as lost, and the bounded retry still runs.
+  local refused_verifies = 0
+  local refused_record = {
+    id = "T-20261128-0005a2", status = "ready", title = "refused journal",
+    checks = { "true" }, branch = "metronome/r", worktree = "/tmp/wt-r",
+  }
+  local refused_notes = {}
+  local refused_deferred = {}
+  local refused_state = mem_state(refused_record, refused_notes)
+  refused_state.append = function() return nil, "journal is read-only" end
+  local rt_refused = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    refused_record, refused_notes, {
+      state = refused_state,
+      deferred = refused_deferred,
+      implement = {
+        run = function()
+          return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = {
+        verify = function()
+          refused_verifies = refused_verifies + 1
+          return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
+        end,
+        rollback = function() return { ok = true, checkpoint = "cp-r", sha = "sha-r" } end,
+        write_report = function() end,
+      },
+    })
+  rt_refused.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_refused.run_pending()
+  eq(refused_record.status, "failed", "the red check still fails the turn")
+  eq(#refused_deferred, 1, "the retry is scheduled even when the note is refused")
+  eq(#refused_notes, 0, "the refusing journal took no note")
+  local refused_log = maki.fs.read(maki.fs.joinpath(
+    rt_refused.test_paths.root, "runtime.log")) or ""
+  has(refused_log, "automatic retry of T-20261128-0005a2 could not be journaled",
+    "a refused retry note is reported as lost, never as journaled")
 
   maki.session.notify = saved_notify
   maki.session.prompt = saved_prompt

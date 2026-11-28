@@ -920,6 +920,17 @@ local function tick_once(opts)
         -- note never announces a retry the state refused. A parked retry was
         -- also announced when it was scheduled; this second note marks the
         -- moment it actually entered the pipeline, with the same fields.
+        --
+        -- Scope: the runtime's own drain is *not* this note's driver. It calls
+        -- `M.tick` with `max_attempts = 0` because `schedule_retry` owns the
+        -- automatic retries there, so `retry_ready` selects nothing and the
+        -- production trace for a runtime retry is the `automatic retry:` note
+        -- `schedule_retry` writes (same fields). This branch is the trace for a
+        -- caller that runs the drain as the sole dispatch authority (a host
+        -- without the runtime's scheduler job, the recover-policy tests), where
+        -- `retry_ready` is what re-dispatches the failed task. Both paths share
+        -- `slot_wait` admission and `retry_note_text`, so the contract (task id,
+        -- typed cause, attempt, delay) is identical whichever wrote it.
         if retry_ids[task.id] then
           local text = retry_note_text(task, phase, schedule_opts)
           journal_note(state, root, text, task.id)
