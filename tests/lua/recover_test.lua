@@ -480,8 +480,11 @@ return function()
   eq(recover.decide(recover.record(stuck_message, nil, { now = 0 }), { now = 0 }).action,
     "human", "review_stuck escalates to a human instead of auto-retrying")
 
-  -- The disagreement grants no round 0: recycling the budget would replay the
-  -- same finding and turn the escalation back into a silent loop.
+  -- Operator amendment (2026-11-28): review_stuck stays a typed, non-transient
+  -- cause (never a silent auto-retry) but IS a relaunchable review escalation:
+  -- a human relaunch gets a fresh round 0 with the findings kept as feedback.
+  -- Without it the relaunch would restart at the round already consumed and
+  -- re-escalate before any review could happen (T-20261122-0057 / #85).
   local stuck_task = {
     status = "failed",
     failure = { cause = "review_stuck", phase = "review", message = stuck_message },
@@ -490,10 +493,24 @@ return function()
         path = "maki/lua/metronome/recover.lua", sha = "4f2a1c9" },
     } },
   }
-  eq(recover.is_review_escalation(stuck_task), false,
-    "review_stuck is not a review budget escalation")
-  eq(recover.review_budget_reset(stuck_task), nil,
-    "review_stuck never recycles the review round budget")
+  eq(recover.is_review_escalation(stuck_task), true,
+    "review_stuck is a relaunchable review escalation")
+  local stuck_reset = recover.review_budget_reset(stuck_task)
+  eq(type(stuck_reset), "table", "review_stuck gets a fresh review budget on relaunch")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.round, 0,
+    "review_stuck goes back to round 0")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.max_rounds, 3,
+    "review_stuck keeps the review.max_rounds safety bound")
+  eq(stuck_reset and stuck_reset.review and #stuck_reset.review.findings, 1,
+    "review_stuck keeps the last findings as feedback")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.findings[1]
+    and stuck_reset.review.findings[1].path, "maki/lua/metronome/recover.lua",
+    "review_stuck keeps the disputed finding's file")
+  eq(type(stuck_reset and stuck_reset.note), "string",
+    "the review_stuck reset carries an auditable note")
+  -- The fresh budget does not make the cause auto-retryable: it still escalates
+  -- to a human.
+  eq(stuck.transient, false, "the fresh budget never makes review_stuck transient")
 
   -- A spent budget (review_escalated) keeps its fresh round 0 and its
   -- findings as implementer feedback.
