@@ -77,6 +77,10 @@ plan_file = "deploy.md"
 [quality]
 variants = 1
 stall_minutes = 20
+# A drain pass abandoned by the host leaves its flag set and freezes the queue.
+# After this many minutes the one-shot watchdog reclaims the flag, marks
+# pilotless `running` tasks stalled and re-launches one drain pass. Minimum 1.
+drain_guard_minutes = 5
 
 [limits]
 max_task_cost_usd = 5.0

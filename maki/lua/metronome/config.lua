@@ -226,6 +226,17 @@ function M.validate(config)
     end
   end
 
+  local quality = config.quality
+  if type(quality) == "table" and quality.drain_guard_minutes ~= nil then
+    local guard = quality.drain_guard_minutes
+    if type(guard) ~= "number" or guard ~= math.floor(guard) or guard < 1 then
+      problems[#problems + 1] = string.format(
+        "quality.drain_guard_minutes must be an integer of at least 1, got %q",
+        tostring(guard)
+      )
+    end
+  end
+
   if #problems > 0 then
     return nil, problems
   end
@@ -267,6 +278,7 @@ function M.validate(config)
   config.quality = config.quality or {}
   config.quality.variants = config.quality.variants or 1
   config.quality.stall_minutes = config.quality.stall_minutes or 20
+  config.quality.drain_guard_minutes = config.quality.drain_guard_minutes or 5
 
   config.limits = config.limits or {}
   config.limits.max_task_cost_usd = config.limits.max_task_cost_usd or 5.0
