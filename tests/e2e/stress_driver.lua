@@ -4,23 +4,33 @@
 -- fake `gh` created by the shell script. It composes the real modules and real
 -- git for every one of the 16 tasks of tests/stress16/plan.json:
 --
---   * `implement.prepare` cuts a dedicated worktree + branch from the SAME base
---     (`stress16-base`) for every task, so every branch starts concrete;
---   * the injected implementer (deterministic, no model call) appends the
---     task's marked lines and applies its declared deletions, then `git.commit`;
---   * the branch is pushed to the remote so the loss verifier can diff it;
---   * the task goes through the production merge path (`merge.run`): real rebase
---     onto `origin/main`, real `gh pr merge --squash` (the fake `gh` really
---     pushes HEAD:main), 16 successive real merges.
+--   * `implement.run` (the production implementation turn) prepares the
+--     dedicated worktree + branch from the SAME base (`stress16-base`) for
+--     every task, runs the injected deterministic implementer (no model call),
+--     commits and pushes the branch;
+--   * the real declared check runs on the branch, then `git.pr_open` (real
+--     `gh`) records the PR and moves the task to `pr_open`;
+--   * the task goes through the production merge path (`merge.run`): real
+--     rebase onto `origin/main`, real `gh pr merge --squash` (the fake `gh`
+--     really pushes HEAD:main), real post-merge checks on a detached checkout
+--     of the merged base, 16 successive real merges.
 --
--- A rebase conflict is never resolved with `--ours`/`--theirs` and the driver
--- never writes a conflict resolution itself: it exercises the production
--- repair, which moves the branch back to the fresh `origin/main` and
--- RE-IMPLEMENTS the task there. Re-implementation is additive by construction
--- (the task's marked lines are appended to what the fresh base already holds),
--- so the union of every task's lines survives. Every conflict and its repair
--- are recorded in the result; a repair that cannot be additive is recorded with
--- its reason and fails the run.
+-- A rebase conflict is never resolved by this driver and never with
+-- `--ours`/`--theirs`. The driver reproduces the PRODUCTION repair of
+-- `runtime.lua` with the production functions: resolve the fresh `origin/main`
+-- with `git.rev_parse`, put the branch back on it with `git.reset_hard`, set
+-- the task back to `running`/`implement` and journal the conflict, then run
+-- the production `implement.run` turn again with the conflict facts. The
+-- re-implementation is therefore done by the production turn (its injected
+-- implementer appends the task's marked lines to what the fresh base already
+-- holds, so the union survives); a repair that cannot be additive fails the
+-- run instead of being silently substituted. So a loss in `merge.rebase` or in
+-- the production repair itself is revealed here, not hidden.
+--
+-- The branch published to the remote is the PRISTINE branch cut from the
+-- common base (recorded before any rebase and restored after the merge), so
+-- the verifier's `base..branch` diff per task is exactly that task's own
+-- change, never the accumulated union of earlier merges.
 --
 -- The result file holds one `BRANCH <id> <branch>` line per task plus a final
 -- `PASS`/`FAIL`, which tests/stress16.sh reads.
@@ -29,6 +39,7 @@ local PLAN_PATH = maki.uv.os_getenv("STRESS_PLAN")
 local REPO = maki.uv.os_getenv("STRESS_REPO")
 local STATE_ROOT = maki.uv.os_getenv("STRESS_STATE")
 local WORKTREES = maki.uv.os_getenv("STRESS_WORKTREES")
+local TASKS_DIR = maki.uv.os_getenv("STRESS_TASKS")
 local RESULT = maki.uv.os_getenv("STRESS_RESULT")
 local BASE_REF = maki.uv.os_getenv("STRESS_BASE")
 local REMOTE = maki.uv.os_getenv("STRESS_REMOTE_NAME")
@@ -38,11 +49,18 @@ end
 if not BASE_REF or BASE_REF == "" then
   BASE_REF = "stress16-base"
 end
+local RUNS = maki.fs.joinpath(STATE_ROOT, "runs")
+
+-- The production repair bound: `merge.max_conflict_retries` in the real
+-- runtime, mirrored here so a conflict that cannot be reconciled escalates
+-- instead of looping forever.
+local MAX_REPAIRS = 4
 
 local state = load_module("state")
 local git = load_module("git")
 local implement = load_module("implement")
 local merge = load_module("merge")
+local checks = load_module("checks")
 
 local out = {}
 local failed = false
@@ -87,8 +105,9 @@ local function write_file(path, text)
 end
 
 -- Additive write: the task's marked lines are appended to whatever the file
--- already holds. On a re-implementation the fresh base already carries the
--- earlier tasks' lines, so appending is exactly the union the intent requires.
+-- already holds. On a re-implementation on the fresh base the file already
+-- carries the earlier tasks' lines, so appending is exactly the union the
+-- intent requires.
 local function append_lines(path, lines)
   local existing = maki.fs.read(path) or ""
   if existing ~= "" and existing:sub(-1) ~= "\n" then
@@ -120,6 +139,7 @@ end
 -- Plan -----------------------------------------------------------------------
 
 local plan
+local plan_by_id = {}
 do
   local text = maki.fs.read(PLAN_PATH)
   if not text then
@@ -132,6 +152,9 @@ do
     return
   end
   plan = decoded
+  for _, task in ipairs(plan.tasks) do
+    plan_by_id[task.id] = task
+  end
 end
 
 local function load_task(id)
@@ -139,30 +162,106 @@ local function load_task(id)
   return loaded and loaded.tasks and loaded.tasks[id] or nil
 end
 
--- Repair ---------------------------------------------------------------------
-
--- Re-implement the task on the fresh `origin/main`. This is the production
--- repair path: the branch is moved to the fresh base and the work is redone
--- there. Nothing is taken from an old conflict side, so no `--ours`/`--theirs`
--- can drop a change: the marked lines are appended and the declared deletions
--- applied, exactly as on the first implementation.
-local function reimplement(worktree, task)
-  local reset = git.run({ "git", "-C", worktree, "reset", "--hard", REMOTE .. "/main" })
-  if not reset or not reset.ok then
-    return nil, "reset --hard " .. REMOTE .. "/main failed: "
-      .. tostring(reset and (reset.stderr or reset.stdout) or "no result")
-  end
-  local applied, aerr = apply_task(worktree, task)
-  if not applied then
-    return nil, aerr
-  end
-  local sha, cerr = git.commit(worktree,
-    task.id .. ": re-implement additively on the fresh base")
-  if not sha then
-    return nil, cerr
-  end
-  return sha
+-- The real check of a task, run in its worktree before the PR and again on the
+-- merged base by `merge.run`: its own marker must live in its own exclusive
+-- file. A real command (the production checks module), not a no-op.
+local function task_check(task)
+  return "grep -q " .. task.marker .. " exclusive/" .. task.id .. ".txt"
 end
+
+-- Injected deterministic implementer (no model call): it writes the plan's
+-- marked lines into the worktree `implement.run` prepared. Everything around
+-- it -- prepare, checkpoint, commit, push -- is the production turn.
+local function implementer(request)
+  local task = plan_by_id[request.task_id]
+  if not task then
+    return { ok = false, error = "unknown task: " .. tostring(request.task_id) }
+  end
+  local worktree = join(WORKTREES, tostring(request.task_id))
+  local applied, err = apply_task(worktree, task)
+  if not applied then
+    return { ok = false, error = err }
+  end
+  return { ok = true, text = "wrote the marked lines of " .. task.id }
+end
+
+local SESSION = {
+  system = "stress16-system",
+  model_spec = "stress16/deterministic",
+  thinking = "low",
+  tools = { "read", "write", "run" },
+}
+
+-- Implementation turn (production) ------------------------------------------
+
+local function run_implement(task, conflict, feedback)
+  local result = implement.run({
+    task = load_task(task.id),
+    repo = REPO,
+    state = state,
+    root = STATE_ROOT,
+    git = git,
+    worktree_root = WORKTREES,
+    tasks_dir = TASKS_DIR,
+    remote = REMOTE,
+    base_ref = BASE_REF,
+    runner = implementer,
+    session_opts = SESSION,
+    state_root = RUNS,
+    max_attempts = 1,
+    conflict = conflict,
+    feedback = feedback,
+  })
+  if not result.ok then
+    return nil, result.error or "implement run failed", result
+  end
+  return result, nil
+end
+
+-- Verify turn -----------------------------------------------------------------
+
+local function verify_task(task, worktree)
+  local moved = state.transition(STATE_ROOT, task.id, "verifying", { phase = "verify" })
+  if not moved then
+    return nil, "cannot move " .. task.id .. " to verifying"
+  end
+  local result, err = checks.run({ task_check(task) }, {
+    worktree = worktree,
+    root = STATE_ROOT,
+    task_id = task.id,
+  })
+  if not result then
+    return nil, "checks of " .. task.id .. " could not run: " .. tostring(err)
+  end
+  if result.ok == false then
+    return nil, "checks of " .. task.id .. " failed on its branch"
+  end
+  local reviewing = state.transition(STATE_ROOT, task.id, "reviewing", { phase = "review" })
+  if not reviewing then
+    return nil, "cannot move " .. task.id .. " to reviewing"
+  end
+  return true
+end
+
+-- PR -------------------------------------------------------------------------
+
+local function open_pr(task, worktree, branch)
+  local pr, err = git.pr_open(state, STATE_ROOT, task.id, {
+    repo = REPO,
+    worktree = worktree,
+    base = "main",
+    head = branch,
+    title = task.id .. " stress16",
+    body = "stress16 real-run driver",
+    gh = "gh",
+  })
+  if not pr then
+    return nil, err
+  end
+  return pr
+end
+
+-- Merge ----------------------------------------------------------------------
 
 local function conflict_files(result)
   if type(result.conflict_file_list) == "table"
@@ -175,46 +274,61 @@ local function conflict_files(result)
   return "unknown"
 end
 
--- Merge ----------------------------------------------------------------------
-
-local function open_pr(task)
-  local loaded = load_task(task.id)
-  local status = loaded and loaded.status or "running"
-  if status == "running" then
-    local moved, err = state.transition(STATE_ROOT, task.id, "verifying", { phase = "verify" })
-    if not moved then
-      return nil, err
-    end
-    status = "verifying"
+local function journal_conflict(task, details, summary)
+  if type(state.append) ~= "function" then
+    return
   end
-  if status == "verifying" then
-    local moved, err = state.transition(STATE_ROOT, task.id, "reviewing", { phase = "review" })
-    if not moved then
-      return nil, err
+  local lines = { summary }
+  for _, hunk in ipairs(details.conflict_hunks or {}) do
+    if type(hunk) == "table" then
+      lines[#lines + 1] = string.format("--- %s:%s\n%s",
+        tostring(hunk.file or "unknown"), tostring(hunk.start or "?"),
+        tostring(hunk.text or ""))
     end
   end
-  local pr, err = git.pr_open(state, STATE_ROOT, task.id, {
-    repo = REPO,
-    worktree = task.worktree,
-    base = "main",
-    head = task.branch,
-    title = task.id .. " stress16",
-    body = "stress16 real-run driver",
-    gh = "gh",
+  pcall(state.append, STATE_ROOT, {
+    kind = "note",
+    task_id = task.id,
+    text = table.concat(lines, "\n"),
   })
-  if not pr then
-    return nil, err
+end
+
+-- The production repair of `runtime.lua`, verbatim in its steps: the fresh base
+-- SHA (never a ref, `reset_hard` refuses refs), the reset onto it, the task back
+-- to running/implement, the conflict journalled, the reset branch pushed, then
+-- the production implement turn again with the conflict facts. The driver never
+-- writes a resolution itself and never takes a conflict side.
+local function repair_conflict(task, worktree, branch, merge_result)
+  local base_sha, rerr = git.rev_parse(worktree, REMOTE .. "/main")
+  if not base_sha then
+    return nil, "cannot resolve " .. REMOTE .. "/main: " .. tostring(rerr)
   end
-  return pr
+  local reset, serr = git.reset_hard(worktree, base_sha)
+  if not reset then
+    return nil, "reset_hard onto the fresh base failed: " .. tostring(serr)
+  end
+  local moved, merr = state.set_fields(STATE_ROOT, task.id, {
+    status = "running",
+    phase = "implement",
+    conflict_retried = true,
+  })
+  if not moved then
+    return nil, "cannot set " .. task.id .. " back to running: " .. tostring(merr)
+  end
+  local files = conflict_files(merge_result)
+  journal_conflict(task, merge_result,
+    "merge conflict (repairable) on " .. REMOTE .. "/main: " .. files
+    .. "; re-implementing on " .. base_sha)
+  local pushed, perr = git.push(worktree, branch, { remote = REMOTE, force = true })
+  if not pushed then
+    return nil, "cannot push the branch put back on the fresh base: " .. tostring(perr)
+  end
+  return base_sha
 end
 
 local function merge_task(task, worktree, branch)
-  local pr, perr = open_pr({ id = task.id, worktree = worktree, branch = branch })
-  if not pr then
-    return nil, "issue/PR: " .. tostring(perr)
-  end
-
-  for attempt = 1, 4 do
+  local repairs = 0
+  while true do
     local result = merge.run({
       task = task.id,
       worktree = worktree,
@@ -224,47 +338,89 @@ local function merge_task(task, worktree, branch)
       root = STATE_ROOT,
       remote = REMOTE,
       base = "main",
+      checks = checks,
       gh = "gh",
       method = "squash",
-      verify = false,
+      -- The post-merge check path is production behaviour: never skipped.
+      verify = true,
+      commands = { task_check(task) },
       delete_branch = false,
     })
     if result and result.ok then
-      return true
+      return true, result
     end
-    if result and result.conflict then
-      emit("CONFLICT " .. task.id .. " files=" .. conflict_files(result)
-        .. " resolution=additive-reimplementation")
-      local sha, rerr = reimplement(worktree, task)
-      if not sha then
-        emit("NONADDITIVE " .. task.id .. " reason=" .. tostring(rerr))
-        return nil, "cannot re-implement additively: " .. tostring(rerr)
-      end
-      emit("REDO " .. task.id .. " additive=union sha=" .. tostring(sha))
-    else
+    local conflict = result and (result.conflict or result.conflict_files) or nil
+    if not conflict then
       return nil, tostring(result and result.error or "merge failed")
     end
+    if repairs >= MAX_REPAIRS then
+      return nil, "conflict cannot be repaired within " .. MAX_REPAIRS
+        .. " attempts: " .. tostring(result.error)
+    end
+    repairs = repairs + 1
+    local base_sha, rerr = repair_conflict(task, worktree, branch, result)
+    if not base_sha then
+      return nil, rerr
+    end
+    emit("CONFLICT " .. task.id .. " files=" .. conflict_files(result)
+      .. " resolution=production-reimplementation base=" .. base_sha)
+    local impl, ierr = run_implement(task, result,
+      "the base moved under the branch; reconcile the conflict and re-implement")
+
+    if not impl then
+      return nil, "production re-implementation failed: " .. tostring(ierr)
+    end
+    emit("REDO " .. task.id .. " via=implement.run repair=" .. repairs
+      .. " sha=" .. tostring(impl.sha))
+    local verified, verr = verify_task(task, worktree)
+    if not verified then
+      return nil, verr
+    end
+    local pr, perr = open_pr(task, worktree, branch)
+    if not pr then
+      return nil, "issue/PR after repair: " .. tostring(perr)
+    end
   end
-  return nil, "merge still conflicting after 4 attempts"
+end
+
+-- Publish the pristine branch -------------------------------------------------
+
+-- The verifier compares `base..branch` per task: it must see exactly that
+-- task's change, so the remote branch is restored to the pristine commit cut
+-- from the common base. The rebased/merged commits live in `main` only.
+local function restore_pristine(worktree, branch, sha)
+  if not sha then
+    return nil, "no pristine commit recorded"
+  end
+  local result, err = git.run({
+    "git", "-C", worktree, "push", "--force", REMOTE,
+    sha .. ":refs/heads/" .. branch,
+  })
+  if not result then
+    return nil, tostring(err)
+  end
+  if not result.ok then
+    return nil, tostring(result.stderr or result.stdout or "push failed")
+  end
+  return true
 end
 
 -- Run ------------------------------------------------------------------------
 
 for _, task in ipairs(plan.tasks) do
+  local files = {}
+  for path in pairs(task.files or {}) do
+    files[#files + 1] = path
+  end
+  table.sort(files)
   local record, cerr = state.create(STATE_ROOT, {
     id = task.id,
     title = task.id .. " stress16",
     status = "ready",
     branch = task.branch,
     base_ref = BASE_REF,
-    files = (function()
-      local list = {}
-      for path in pairs(task.files or {}) do
-        list[#list + 1] = path
-      end
-      table.sort(list)
-      return list
-    end)(),
+    files = files,
+    checks = { task_check(task) },
   })
   if not record then
     if not die("cannot create " .. task.id .. ": " .. tostring(cerr)) then
@@ -274,44 +430,35 @@ for _, task in ipairs(plan.tasks) do
 end
 
 for _, task in ipairs(plan.tasks) do
-  local prepared, perr = implement.prepare({
-    task = load_task(task.id),
-    repo = REPO,
-    root = STATE_ROOT,
-    git = git,
-    state = state,
-    worktree_root = WORKTREES,
-    remote = REMOTE,
-    base_ref = BASE_REF,
-  })
-  if not prepared then
-    if not die("prepare " .. task.id .. ": " .. tostring(perr)) then
+  local impl, ierr = run_implement(task, nil, nil)
+  if not impl then
+    if not die("implement " .. task.id .. ": " .. tostring(ierr)) then
       return
     end
   end
 
-  local worktree = prepared.worktree
-  local branch = prepared.branch
-  local applied, aerr = apply_task(worktree, task)
-  if not applied then
-    if not die("implement " .. task.id .. ": " .. tostring(aerr)) then
+  local worktree = impl.ctx and impl.ctx.worktree
+  local branch = impl.ctx and impl.ctx.branch
+  if not worktree or not branch then
+    if not die("implement " .. task.id .. ": no worktree/branch returned") then
       return
     end
   end
-  local sha, cerr = git.commit(worktree, task.id .. ": apply marked lines")
-  if not sha then
-    if not die("commit " .. task.id .. ": " .. tostring(cerr)) then
+  -- The pristine commit: cut from the common base, carrying only this task's
+  -- own change. It is what the verifier diffs; it is restored on the remote
+  -- after the merge.
+  local pristine = impl.sha
+
+  local verified, verr = verify_task(task, worktree)
+  if not verified then
+    if not die(verr) then
       return
     end
   end
 
-  -- Publish the PRISTINE branch (cut from the common base, carrying only this
-  -- task's own changes) before any rebase. The verifier compares base..branch
-  -- per task, so it must see exactly that task's change; the rebased/merged
-  -- commits live only locally and land on main through the merge.
-  local pushed, push_err = git.push(worktree, branch)
-  if not pushed then
-    if not die("push " .. task.id .. ": " .. tostring(push_err)) then
+  local pr, perr = open_pr(task, worktree, branch)
+  if not pr then
+    if not die("issue/PR " .. task.id .. ": " .. tostring(perr)) then
       return
     end
   end
@@ -319,6 +466,13 @@ for _, task in ipairs(plan.tasks) do
   local merged, merr = merge_task(task, worktree, branch)
   if not merged then
     if not die("merge " .. task.id .. ": " .. tostring(merr)) then
+      return
+    end
+  end
+
+  local restored, rerr = restore_pristine(worktree, branch, pristine)
+  if not restored then
+    if not die("restore pristine branch " .. branch .. ": " .. tostring(rerr)) then
       return
     end
   end
