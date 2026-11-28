@@ -328,6 +328,37 @@ return function()
   has(prompt, "## Intention (verbatim)", "prompt has the intention section")
   has(prompt, "## Repository", "prompt has the repository section")
   has(prompt, "## Output contract", "prompt has the output contract")
+  -- A binding answer that names a repository path widens the perimeter: the
+  -- rule must be visible even when the prompt carries no answers yet.
+  has(
+    prompt,
+    "Every repository file path named by a binding answer to a question must be declared in files",
+    "prompt states the widening rule in the output contract"
+  )
+  eq(
+    prompt:find("Réponses déjà données", 1, true),
+    nil,
+    "a prompt without answers has no answers section"
+  )
+
+  local answered_prompt = q.build_prompt("Add a login page", ctx, {
+    answers = {
+      { id = "q1", text = "Quels fichiers ?", answer = "ajoute schemas/config.schema.json et docs/configuration.md" },
+    },
+  })
+  has(
+    answered_prompt,
+    "## Réponses déjà données (contraignantes)",
+    "a prompt with answers carries the answers section"
+  )
+  has(answered_prompt, "ajoute schemas/config.schema.json et docs/configuration.md", "the answer is rendered verbatim")
+  has(answered_prompt, "Quels fichiers ?", "the answered question is rendered verbatim")
+  has(answered_prompt, "q1", "the answer carries its question id")
+  has(
+    answered_prompt,
+    "Every repository file path named by a binding answer to a question must be declared in files",
+    "the answers section repeats the widening rule"
+  )
 
   -- run --------------------------------------------------------------------
 
@@ -382,6 +413,22 @@ return function()
 
   local ran_e = q.run({ intention = "", runner = runner_a, session_opts = session_opts })
   eq(ran_e and ran_e.ok, false, "an empty intention is refused")
+
+  -- Re-qualification: M.run hands the already-given answers to build_prompt, so
+  -- the qualifier re-reads the binding answers and widens files accordingly.
+  local runner_f, calls_f = scripted({ { text = valid_answer } })
+  q.run({
+    intention = "add login",
+    runner = runner_f,
+    session_opts = session_opts,
+    repo = repo,
+    answers = { { id = "q1", text = "Quels fichiers ?", answer = "ajoute docs/login.md" } },
+  })
+  has(
+    calls_f[1] and calls_f[1].prompt or "",
+    "## Réponses déjà données (contraignantes)",
+    "run forwards the answers to the qualification prompt"
+  )
 
   -- next_id ----------------------------------------------------------------
 

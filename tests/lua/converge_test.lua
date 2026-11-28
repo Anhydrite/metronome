@@ -13,6 +13,8 @@ return function()
   local git = load_module("git")
   local state = load_module("state")
   local fence = load_module("fence")
+  local questions = load_module("questions")
+  local qualify = load_module("qualify")
 
   -- test_dir() empties and recreates the per-test workspace, so two runs (or
   -- two tests) never share a journal, a temporary repository or a worktree.
@@ -484,6 +486,100 @@ return function()
   })
   eq(unknown, nil, "gate refuses an unknown task")
   eq(type(unknown_err), "string", "gate explains the unknown task")
+
+  -- answer: a constraining reply widens the declaration (T-20261128-0029) ------
+
+  -- Replay the observed failure: q1 names four repository files, the branch
+  -- changes exactly those. Before the answer they are unexpected; after it the
+  -- declaration carries them and analyze no longer finds an unexpected file.
+  local widen_root = maki.fs.joinpath(base, "widen-state")
+  local widen_tasks = maki.fs.joinpath(widen_root, "tasks")
+  maki.fs.mkdir(widen_tasks, { parents = true })
+  local widen_wt, widen_id = seed_worktree({
+    "README.md",
+    "schemas/config.schema.json",
+    "maki/lua/metronome/config.lua",
+    "templates/config.toml",
+    "docs/configuration.md",
+  })
+  local widen_task, widen_create_err = state.create(widen_root, {
+    id = widen_id,
+    title = "Widen the declared files",
+    status = "awaiting_answers",
+    files = { "README.md" },
+    questions = { { id = "q1", text = "Which files should change?" } },
+  })
+  eq(widen_create_err, nil, widen_id .. ": task created: " .. tostring(widen_create_err))
+
+  local before_widen, before_widen_err = converge.analyze(widen_task, widen_wt, "main", { git = git })
+  eq(before_widen_err, nil, "pre-answer analyze has no error: " .. tostring(before_widen_err))
+  local before_unexpected = {}
+  for _, finding in ipairs(before_widen and before_widen.findings or {}) do
+    if finding.rule == "unexpected_file" then
+      before_unexpected[finding.file] = true
+    end
+  end
+  eq(before_unexpected["docs/configuration.md"], true,
+    "before the answer the named files are still unexpected (the T0 red half)")
+
+  local widen_reply, widen_answer_err = questions.answer(state, widen_root, {
+    [widen_id .. "/q1"] = "Ajoutez `schemas/config.schema.json`, maki/lua/metronome/config.lua, "
+      .. "templates/config.toml et docs/configuration.md.",
+  }, { qualify = qualify, tasks_dir = widen_tasks, now = "2026-11-14T12:30:00Z" })
+  eq(widen_answer_err, nil, "the widening answer has no error: " .. tostring(widen_answer_err))
+  eq(table.concat(widen_reply and widen_reply.widened[widen_id] or {}, ","),
+    "docs/configuration.md,maki/lua/metronome/config.lua,schemas/config.schema.json,templates/config.toml",
+    "the answer widened files with the four named paths")
+
+  local widen_relisted = state.load(widen_root).tasks[widen_id]
+  eq(table.concat(widen_relisted.files, ","),
+    "README.md,docs/configuration.md,maki/lua/metronome/config.lua,"
+      .. "schemas/config.schema.json,templates/config.toml",
+    "the reloaded projection carries the widened declaration")
+
+  local after_widen, after_widen_err = converge.analyze(widen_relisted, widen_wt, "main", { git = git })
+  eq(after_widen_err, nil, "post-answer analyze has no error: " .. tostring(after_widen_err))
+  eq(after_widen and after_widen.ok, true, "the widened declaration converges")
+  eq(after_widen and #after_widen.findings, 0, "no finding remains after the widening")
+  eq(table.concat(after_widen and after_widen.comparison.unexpected or {}, ""), "",
+    "no file is unexpected after the widening")
+
+  -- answer: scope creep stays blocking ---------------------------------------
+
+  -- A changed file that is neither declared nor named by an answer must still
+  -- block: widening is not a blanket tolerance.
+  local creep_root = maki.fs.joinpath(base, "creep-state")
+  local creep_tasks = maki.fs.joinpath(creep_root, "tasks")
+  maki.fs.mkdir(creep_tasks, { parents = true })
+  local creep_wt, creep_id = seed_worktree({ "README.md", "src/stray.lua" })
+  local creep_task, creep_create_err = state.create(creep_root, {
+    id = creep_id,
+    title = "Unrelated creep",
+    status = "awaiting_answers",
+    files = { "README.md" },
+    questions = { { id = "q1", text = "Anything else?" } },
+  })
+  eq(creep_create_err, nil, creep_id .. ": task created: " .. tostring(creep_create_err))
+  local creep_reply, creep_answer_err = questions.answer(state, creep_root, {
+    [creep_id .. "/q1"] = "Rien de plus.",
+  }, { qualify = qualify, tasks_dir = creep_tasks, now = "2026-11-14T12:31:00Z" })
+  eq(creep_answer_err, nil, "the prose answer has no error: " .. tostring(creep_answer_err))
+  eq(creep_reply and creep_reply.widened[creep_id], nil,
+    "a prose answer widens nothing")
+  local creep_relisted = state.load(creep_root).tasks[creep_id]
+  local creep, creep_err = converge.analyze(creep_relisted, creep_wt, "main", { git = git })
+  eq(creep_err, nil, "creep analyze has no error: " .. tostring(creep_err))
+  eq(creep and creep.ok, false, "an undeclared, unnamed change still blocks")
+  local creep_finding = nil
+  for _, finding in ipairs(creep and creep.findings or {}) do
+    if finding.rule == "unexpected_file" and finding.file == "src/stray.lua" then
+      creep_finding = finding
+    end
+  end
+  eq(creep_finding and creep_finding.severity, "blocking",
+    "the stray change is an unexpected_file blocking finding")
+  eq(creep_finding and creep_finding.file, "src/stray.lua",
+    "the blocking finding names the stray file")
 
   -- Cleanup ------------------------------------------------------------------
 
