@@ -200,7 +200,8 @@ local function retryable(task, opts)
     -- causes: their record is non-transient by classification, and their retry
     -- re-runs the step that repairs them. Kept in step with `recover.REPAIRABLE`.
     local cause = tostring(failure.cause or "unknown")
-    if cause ~= "conflict" and cause ~= "checks_failed" and cause ~= "unknown" then
+    if cause ~= "conflict" and cause ~= "checks_failed" and cause ~= "unknown"
+      and cause ~= "review_escalated" then
       return false
     end
   end

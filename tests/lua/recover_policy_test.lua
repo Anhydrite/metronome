@@ -257,9 +257,15 @@ return function()
 
   -- A journal that refuses the note (append returns nil, err without raising)
   -- must not be reported as journaled: the pcall status alone would lie about
-  -- the very trace the crash result exists to guarantee.
+  -- the very trace the crash result exists to guarantee. The state loads and
+  -- the task goes in flight (so the note has a scope), then the transition
+  -- raises and the journal refuses the write — the refusal, not a missing task
+  -- id, is what the result must report.
   local refused = {
-    load = function()
+    load = function(root)
+      return real_load(root)
+    end,
+    transition = function()
       error("state exploded")
     end,
     append = function()
@@ -275,6 +281,8 @@ return function()
   })
   eq(refused_ok, true, "a refused journal does not escape the tick")
   eq(refused_result and refused_result.caught, true, "the crash is still caught")
+  eq(refused_result and refused_result.task_id, "T-20261128-0005z",
+    "the refused-journal crash has a task scope, so the note was actually attempted")
   eq(refused_result and refused_result.journaled, false,
     "a refused append is reported as not journaled")
   has(tostring(refused_result and refused_result.error), "state exploded",

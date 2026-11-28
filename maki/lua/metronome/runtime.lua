@@ -1755,10 +1755,8 @@ function M.new(deps)
           -- The declarative half of the verdict is the report the deploy guard
           -- reads: a red file with a green re-run would block the deploy of a
           -- task that is in fact green, so the isolation's result replaces it.
+          -- The shared block below writes the report when the re-run did not.
           verified = rerun
-          if type(deps.checks.write_report) == "function" then
-            pcall(deps.checks.write_report, paths.root, task_id, rerun, {})
-          end
           log(paths, "task " .. tostring(task_id)
             .. ": checks were red once, green on an isolated re-run: continuing")
         else
