@@ -13,6 +13,10 @@ local M = {}
 
 M.MAX_OUTPUT_DEFAULT = 8000
 M.TIMEOUT_DEFAULT = 300000
+-- An error message is read by a human and replayed by a model: it names the
+-- command, its exit code and the report path, then a bounded excerpt of the
+-- output. A noisy check must not turn the failure reason into a log dump.
+M.MESSAGE_EXCERPT_DEFAULT = 600
 
 local fs = maki.fs
 
@@ -38,6 +42,74 @@ local function truncate(text, limit)
     return text:sub(1, limit)
   end
   return text
+end
+
+-- The failure message quotes the report path: an operator (or the next turn)
+-- must be able to open the file without resolving a relative path against the
+-- state root they happen to remember.
+local function absolute(path)
+  if type(path) ~= "string" or path == "" then
+    return path
+  end
+  if path:sub(1, 1) == "/" then
+    return path
+  end
+  local ok, cwd = pcall(function()
+    return maki.uv.cwd()
+  end)
+  if ok and is_non_empty(cwd) then
+    return fs.joinpath(cwd, path)
+  end
+  return path
+end
+
+-- A bounded excerpt of what the failing command printed, marked as truncated
+-- when it was, so a reader never mistakes a cut report for the whole story.
+local function excerpt(entry, limit)
+  limit = tonumber(limit) or M.MESSAGE_EXCERPT_DEFAULT
+  local parts = {}
+  if is_non_empty(entry.stderr) then
+    parts[#parts + 1] = "stderr: " .. trim(entry.stderr)
+  end
+  if is_non_empty(entry.stdout) then
+    parts[#parts + 1] = "stdout: " .. trim(entry.stdout)
+  end
+  local text = trim(table.concat(parts, "\n"))
+  if text == "" then
+    return "(no output)"
+  end
+  if #text > limit then
+    return text:sub(1, limit) .. "... (truncated)"
+  end
+  return text
+end
+
+-- The single error string a red run reports. It names where the durable report
+-- was written, the first failing command, how it failed, and what it printed:
+-- the runtime relays it verbatim, so the diagnosis reaches the journal instead
+-- of a generic "checks failed".
+local function failure_message(result, report_path)
+  local failed = type(result) == "table" and result.failed or {}
+  local first = failed[1] or {}
+  local status
+  if first.timed_out then
+    status = "timed out"
+  elseif first.code ~= nil then
+    status = "exited " .. tostring(first.code)
+  else
+    status = "failed without an exit code"
+  end
+
+  local parts = {
+    string.format("check failed: %s (%s)", tostring(first.command or "unknown command"), status),
+  }
+  if is_non_empty(report_path) then
+    parts[#parts + 1] = "report: " .. absolute(report_path)
+  else
+    parts[#parts + 1] = "report: not written"
+  end
+  parts[#parts + 1] = excerpt(first)
+  return table.concat(parts, "\n")
 end
 
 -- A declared check must answer the same way whatever the user's locale is: a
@@ -1293,6 +1365,12 @@ end
 -- The verdict: run the checks, and when they are red, go back to the last
 -- checkpoint unless the caller asked to keep the tree for inspection.
 --
+-- The report is written on EVERY run that names a root and a task: a green run
+-- is the proof the deploy guard reads, and a red run must leave a file the
+-- failure message can point at. The result carries `report_path` (the path
+-- actually written) and, when red, an `error` string that names that path, the
+-- first failing command, its exit code (or timeout) and a bounded excerpt.
+--
 -- A cancellation is not a red check: it keeps `cancelled`/`skipped` so the
 -- caller can tell "a check failed" from "we stopped before the checks were
 -- done", and it never rolls the tree back -- there is no failed edit to undo,
@@ -1320,43 +1398,31 @@ function M.verify(opts)
 
   if run.ok then
     verdict.failed = {}
-    return verdict
+  elseif run.cancelled or opts.rollback == false then
+    -- A cancelled run keeps its verdict: no failed edit to undo.
+  else
+    local rb, berr = M.rollback(opts)
+    if not rb then
+      return nil, berr
+    end
+    verdict.rolled_back = true
+    verdict.checkpoint = rb.checkpoint
+    verdict.sha = rb.sha
   end
 
-  if run.cancelled or opts.rollback == false then
-    return verdict
+  if is_non_empty(opts.root) and is_non_empty(opts.task_id) then
+    local path, werr = M.write_report(opts.root, opts.task_id, verdict, opts)
+    if not path then
+      return nil, werr
+    end
+    verdict.report_path = path
   end
 
-  local rb, berr = M.rollback(opts)
-  if not rb then
-    return nil, berr
+  if verdict.ok ~= true then
+    verdict.error = failure_message(verdict, verdict.report_path)
   end
 
-  verdict.rolled_back = true
-  verdict.checkpoint = rb.checkpoint
-  verdict.sha = rb.sha
   return verdict
-end
-
--- The report must be citable: callers put its path in a failure message, so the
--- path has to be one they can open from anywhere, not one relative to whoever
--- happens to have written it.
-local function absolute(path)
-  if type(path) ~= "string" or path == "" then
-    return path
-  end
-  if path:sub(1, 1) == "/" then
-    return path
-  end
-  local ok_cwd, cwd = pcall(function()
-    return maki.uv.cwd()
-  end)
-  if not ok_cwd or not is_non_empty(cwd) then
-    -- The report promises an absolute path, so refuse to write rather than
-    -- cite a path that cannot be opened from an arbitrary cwd.
-    return nil, "cannot resolve an absolute path for " .. path
-  end
-  return fs.joinpath(cwd, path)
 end
 
 -- A cause is a single line: a failure message is read on one line, so any
@@ -1418,7 +1484,7 @@ function M.write_report(root, task_id, result, opts)
     return nil, "cannot create checks directory: " .. tostring(mkerr)
   end
 
-  local path = fs.joinpath(dir, tostring(task_id) .. ".json")
+  local path = absolute(fs.joinpath(dir, tostring(task_id) .. ".json"))
   local payload = {
     at = opts.now or os.date("!%Y-%m-%dT%H:%M:%SZ"),
     task_id = task_id,
