@@ -8,14 +8,12 @@
 # T1 (the real 16-task run), so the detection premise is established before the
 # verifier is applied to the real base.
 #
-# T0 — negative control on a throwaway control repository:
-#   builds a small, valid merged base (a few real plan tasks merged additively
-#   into `main`), checks the verifier PASSES on it, then injects each of the
-#   three loss kinds the intent names and demands exit 1 with a
-#   `LOSS task=... file=... hunk=... reason=...` line:
-#     * marker removed        -> reason=absent (file and hunk named);
-#     * shared file overwritten -> reason=overwritten;
-#     * file deleted          -> reason=file-deleted.
+# T0 — negative control, delegated to the verifier's own self-test
+#   (`tests/loss-verifier-selftest.sh`, which owns the fixtures and covers every
+#   loss kind, including the T16 `deletes` case). It builds a throwaway base,
+#   checks the verifier PASSES on it, then injects each loss kind and demands
+#   exit 1 with a `LOSS task=... file=... hunk=... reason=...` line. Reusing it
+#   keeps a single copy of the detection contract: the two cannot drift.
 #   A negative control that PASSES is a harness failure.
 #
 # T1 — the real 16-task run, on a throwaway environment (`mktemp -d`):
@@ -35,10 +33,14 @@
 #      verifier diffs are exactly the 16 the driver declared (`BRANCH` lines).
 #
 # With --inject-loss <task>, a loss is injected on a clone of the real merged
-# base and the run exits 1 once the verifier names it.
+# base and the run exits 1 once the verifier names it. WITHOUT it, the default
+# run still injects a loss for a real plan task on a clone of the real base and
+# must see it detected: the real-base path is exercised by every run, not only
+# by the optional flag.
 #
 # Exit codes:
-#   0  the real run is PASS and the T0 negative controls are detected;
+#   0  the real run is PASS and every negative control (T0 self-test and the
+#      real-base injection) was detected;
 #   1  a loss is present (or a negative control was NOT detected, which is a
 #      harness failure), or the real run/verification failed.
 #
@@ -64,8 +66,10 @@ Usage: $0 [--keep] [--inject-loss <task>]
                          detect it; exits 1 (a loss is present).
   --help                 Show this help.
 
-Without --inject-loss, the T0 negative controls must be detected and the real
-run must PASS; then the script exits 0.
+Every run injects a loss for a real task on a clone of the real merged base
+(T01 unless --inject-loss names another) and requires the verifier to name it.
+Without --inject-loss the real run must PASS and the T0 self-test must detect
+every simulated loss; then the script exits 0.
 EOF
 }
 
@@ -129,148 +133,15 @@ run_verify() {
 
 # ---------------------------------------------------------------------------
 # T0 FIRST: prove the verifier detects a simulated loss before it is applied to
-# the real run. The control repository is built from a subset of the real plan,
-# so it exercises the same markers, files and verifier code paths.
+# the real run. The fixtures and the loss kinds live in ONE place --
+# tests/loss-verifier-selftest.sh -- which covers more loss kinds than this
+# harness needs (including the T16 `deletes` case), so two copies of the
+# detection contract cannot drift apart.
 # ---------------------------------------------------------------------------
-CONTROL="$TMP/t0"
-CONTROL_REPO="$CONTROL/repo"
-CONTROL_PLAN="$CONTROL/plan.json"
-mkdir -p "$CONTROL"
-
-python3 - "$PLAN" "$CONTROL_REPO" "$CONTROL_PLAN" <<'PY' || fail "T0: cannot build the control repository"
-import json
-import os
-import subprocess
-import sys
-
-plan_path, repo, out_plan = sys.argv[1:4]
-real = json.load(open(plan_path, encoding="utf-8"))
-wanted = ["T01", "T02", "T05"]
-tasks = [t for t in real["tasks"] if t["id"] in wanted]
-if len(tasks) != len(wanted):
-    sys.exit("control plan: missing tasks in the real plan")
-with open(out_plan, "w", encoding="utf-8") as fh:
-    json.dump({"base": "stress16-base", "tasks": tasks}, fh, indent=2)
-
-def git(*args):
-    subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
-
-subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
-git("config", "user.email", "t0@example.invalid")
-git("config", "user.name", "T0")
-git("config", "commit.gpgsign", "false")
-for path in ("shared/a.txt", "shared/b.txt", "shared/c.txt", "shared/obsolete.txt"):
-    full = os.path.join(repo, path)
-    os.makedirs(os.path.dirname(full), exist_ok=True)
-    with open(full, "w", encoding="utf-8") as fh:
-        fh.write("base %s\n" % path)
-git("add", "-A")
-git("commit", "-q", "-m", "chore: t0 base")
-git("branch", "stress16-base")
-
-def apply(task):
-    for path, lines in task["files"].items():
-        full = os.path.join(repo, path)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "a", encoding="utf-8") as fh:
-            for line in lines:
-                fh.write(line + "\n")
-    for path in task.get("deletes") or []:
-        full = os.path.join(repo, path)
-        if os.path.exists(full):
-            os.remove(full)
-
-for task in tasks:
-    git("checkout", "-q", "-b", task["branch"], "stress16-base")
-    apply(task)
-    git("add", "-A")
-    git("commit", "-q", "-m", "%s: change" % task["id"])
-
-# The good merged base: `main` starts at the base and receives every task's
-# change additively -- exactly what a loss-free merge must produce.
-git("checkout", "-q", "main")
-for task in tasks:
-    apply(task)
-git("add", "-A")
-git("commit", "-q", "-m", "merge: t0 union")
-PY
-ok "T0: control repository built (3 real plan tasks merged additively)"
-
-# The control base must be accepted: a verifier that rejected a correct base
-# would make the negative controls meaningless.
-run_verify "$CONTROL_PLAN" "$CONTROL_REPO"
-[[ $RC -eq 0 ]] || fail "T0: verifier rejected the good control base: $OUT"
-grep -qx 'PASS' <<<"$OUT" || fail "T0: verifier printed no PASS on the control base: $OUT"
-ok "T0: verifier accepts the good control base"
-
-# Inject a loss into a private copy of the control base.
-inject_control() {
-  local mode="$1" task="$2" file="$3" reason="$4"
-  local dir="$CONTROL/$mode"
-  cp -a "$CONTROL_REPO" "$dir"
-  python3 - "$mode" "$dir" "$CONTROL_PLAN" "$task" "$file" <<'PY' \
-    || fail "T0/$mode: cannot inject the simulated loss"
-import json
-import os
-import subprocess
-import sys
-
-mode, repo, plan_path, task_id, path = sys.argv[1:6]
-plan = json.load(open(plan_path, encoding="utf-8"))
-task = next(t for t in plan["tasks"] if t["id"] == task_id)
-full = os.path.join(repo, path)
-
-if mode == "absent":
-    with open(full, encoding="utf-8") as fh:
-        lines = fh.readlines()
-    kept = [line for line in lines if task["marker"] not in line]
-    if len(kept) == len(lines):
-        sys.exit("no marker line to remove in %s" % path)
-    with open(full, "w", encoding="utf-8") as fh:
-        fh.writelines(kept)
-elif mode == "overwritten":
-    # Replace the shared file with a SINGLE other task's branch version.
-    other = next(t for t in plan["tasks"] if t["id"] != task_id and path in t["files"])
-    content = subprocess.run(
-        ["git", "-C", repo, "show", "%s:%s" % (other["branch"], path)],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    with open(full, "w", encoding="utf-8") as fh:
-        fh.write(content)
-elif mode == "deleted":
-    if not os.path.exists(full):
-        sys.exit("nothing to delete at %s" % path)
-    os.remove(full)
-else:
-    sys.exit("unknown mode %s" % mode)
-
-subprocess.run(["git", "-C", repo, "add", "-A"], check=True, capture_output=True)
-subprocess.run(
-    ["git", "-C", repo, "commit", "-q", "-m", "test: inject %s loss for %s" % (mode, task_id)],
-    check=True, capture_output=True,
-)
-PY
-  run_verify "$CONTROL_PLAN" "$dir"
-  [[ $RC -eq 1 ]] \
-    || fail "T0/$mode: expected exit 1, got $RC (a passing negative control is a harness failure): $OUT"
-  awk -v t="$task" -v f="$file" -v r="$reason" '
-    $1 == "LOSS" && $2 == "task=" t && $3 == "file=" f \
-      && $4 ~ /^hunk=[^: ]+:[^ ]+$/ && $5 == "reason=" r { found = 1 }
-    END { exit found ? 0 : 1 }' <<<"$OUT" \
-    || fail "T0/$mode: no LOSS naming task=$task file=$file reason=$reason; output: $OUT"
-  local line
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    [[ "$line" =~ $LOSS_SHAPE ]] || fail "T0/$mode: malformed LOSS line: $line"
-  done <<<"$(grep '^LOSS ' <<<"$OUT" || true)"
-  ok "T0: $mode loss detected ($(grep -c '^LOSS ' <<<"$OUT") LOSS line(s), reason=$reason)"
-}
-
-inject_control absent     T01 shared/a.txt       absent
-inject_control overwritten T05 shared/a.txt      overwritten
-inject_control deleted    T05 exclusive/T05.txt  file-deleted
-
-echo ""
+SELFTEST="$ROOT/tests/loss-verifier-selftest.sh"
+[[ -f "$SELFTEST" ]] || fail "T0: verifier self-test missing at $SELFTEST"
+bash "$SELFTEST" || fail "T0: the verifier self-test did not prove loss detection"
+ok "T0: verifier self-test detects every simulated loss"
 
 # ---------------------------------------------------------------------------
 # T1: the real 16-task run.
@@ -284,8 +155,6 @@ STRESS_WORKTREES="$STRESS_DIR/worktrees"
 STRESS_RESULT="$STRESS_DIR/result.txt"
 STRESS_BIN="$STRESS_DIR/bin"
 STRESS_GH_DIR="$STRESS_DIR/gh-state"
-STRESS_BRANCHES="$STRESS_DIR/branches.txt"
-STRESS_DECLARED_PLAN="$STRESS_DIR/plan.declared.json"
 
 mkdir -p "$STRESS_DIR" "$STRESS_STATE" "$STRESS_TASKS" \
   "$STRESS_WORKTREES" "$STRESS_BIN" "$STRESS_GH_DIR"
@@ -383,16 +252,18 @@ if grep -q '^FAIL' "$STRESS_RESULT"; then
 fi
 grep -qx 'PASS' "$STRESS_RESULT" || fail "the stress16 driver did not finish with PASS"
 
-# The driver declares the branch of every task. Turn those declarations into
-# (a) the branches file and (b) a plan whose `branch` fields are EXACTLY the
-# declared branches, so the verifier's union coverage compares the 16 branches
-# the driver reported and nothing else. The set must equal the plan's.
-python3 - "$PLAN" "$STRESS_RESULT" "$STRESS_BRANCHES" "$STRESS_DECLARED_PLAN" <<'PY' \
+# The driver declares the branch of every task (`BRANCH <id> <branch>`). Those
+# declarations must be EXACTLY the plan's branches: the verifier diffs the
+# plan's branches against the fresh base, so a drift between what the driver
+# did and what the plan says would audit the wrong set. tests/loss_verify.py
+# takes no branch-list flag, so the check is the declaration equality, and the
+# verifier then reads the plan itself.
+python3 - "$PLAN" "$STRESS_RESULT" <<'PY' \
   || fail "BRANCH declarations do not match the plan"
 import json
 import sys
 
-plan_path, result_path, branches_path, declared_path = sys.argv[1:5]
+plan_path, result_path = sys.argv[1:3]
 plan = json.load(open(plan_path, encoding="utf-8"))
 expected = {t["id"]: t["branch"] for t in plan["tasks"]}
 seen = {}
@@ -404,21 +275,14 @@ with open(result_path, encoding="utf-8") as fh:
 if seen != expected:
     print(f"BRANCH mismatch: {seen} != {expected}", file=sys.stderr)
     sys.exit(1)
-with open(branches_path, "w", encoding="utf-8") as fh:
-    for tid in sorted(seen):
-        fh.write(f"{tid} {seen[tid]}\n")
-for task in plan["tasks"]:
-    task["branch"] = seen[task["id"]]
-with open(declared_path, "w", encoding="utf-8") as fh:
-    json.dump(plan, fh, indent=2)
 PY
 ok "driver: 16 declared worktrees/branches, 16 real merges, 16 real post-merge checks"
 
 # Verify the FRESH final base: the remote's main, not a branch or worktree, and
-# the union of exactly the 16 branches the driver declared.
+# the union of the 16 declared branches (declared == plan, just proven).
 OUT=""
 RC=0
-run_verify "$STRESS_DECLARED_PLAN" "$STRESS_REMOTE" main
+run_verify "$PLAN" "$STRESS_REMOTE" main
 [[ $RC -eq 0 ]] || fail "verifier rejected the real merged base: $OUT"
 grep -qx 'PASS' <<<"$OUT" || fail "verifier printed no PASS: $OUT"
 ok "verifier: remote main holds all 16 markers and the union of the 16 declared branches"
@@ -427,14 +291,23 @@ ok "verifier: remote main holds all 16 markers and the union of the 16 declared 
 ! grep -q '^LOSS ' <<<"$OUT" || fail "verifier printed LOSS on the real base: $OUT"
 
 # ---------------------------------------------------------------------------
-# Optional post-run control: inject a loss on a clone of the real merged base
-# and require the verifier to catch it, naming the task, the file and the hunk.
+# Post-run control: inject a loss on a clone of the real merged base and require
+# the verifier to catch it, naming the task, the file and the hunk. This runs on
+# EVERY pass (T01 unless --inject-loss names another task), so the real-base
+# path is never left unexercised.
 # ---------------------------------------------------------------------------
 inject_and_check() {
   local task="$1"
   local clone="$TMP/inject-$task"
 
   git clone -q "$STRESS_REMOTE" "$clone"
+  # A clone does NOT inherit the source repo's local config, so the identity
+  # must be set here: without it `git commit` aborts with "Author identity
+  # unknown" on any machine without a global git identity, and the harness would
+  # die before the verifier ever ran.
+  git -C "$clone" config user.email "stress16@example.invalid"
+  git -C "$clone" config user.name "Stress16"
+  git -C "$clone" config commit.gpgsign false
   # A plain clone only has origin/* refs; the verifier reads the task branches
   # and the plan base by name, so materialise them locally.
   local ref
@@ -481,7 +354,7 @@ PY
   git -C "$clone" add -A
   git -C "$clone" commit -q -m "test: inject intentional loss for $task"
 
-  run_verify "$STRESS_DECLARED_PLAN" "$clone" main
+  run_verify "$PLAN" "$clone" main
   # A negative control that PASSES is a harness failure: the verifier failed to
   # see a known loss.
   [[ $RC -eq 1 ]] || fail "negative control for $task: expected exit 1, got $RC; output: $OUT"
@@ -498,11 +371,16 @@ PY
   ok "negative-control: $task loss detected ($(grep -c '^LOSS ' <<<"$OUT") LOSS line(s))"
 }
 
+# Every pass proves the verifier sees a loss on the FRESH real base, not only on
+# the synthetic T0 fixture. Without --inject-loss the probe task is T01; the run
+# still exits 0 because the real base itself is loss-free and the probe is a
+# private clone.
+inject_and_check "${INJECT:-T01}"
+
 if [[ -n "$INJECT" ]]; then
-  inject_and_check "$INJECT"
   echo "LOSS injected for $INJECT was detected: the verifier fails as required" >&2
   exit 1
 fi
 
 echo ""
-echo "PASS: T0 negative controls proven, real 16-task run is loss-free"
+echo "PASS: T0 self-test proven, real 16-task run is loss-free, real-base control detected"

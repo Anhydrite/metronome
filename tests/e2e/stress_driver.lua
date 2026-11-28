@@ -51,16 +51,18 @@ if not BASE_REF or BASE_REF == "" then
 end
 local RUNS = maki.fs.joinpath(STATE_ROOT, "runs")
 
--- The production repair bound: `merge.max_conflict_retries` in the real
--- runtime, mirrored here so a conflict that cannot be reconciled escalates
--- instead of looping forever.
-local MAX_REPAIRS = 4
-
 local state = load_module("state")
 local git = load_module("git")
 local implement = load_module("implement")
 local merge = load_module("merge")
 local checks = load_module("checks")
+local config = load_module("config")
+
+-- The production repair bound: `merge.max_conflict_retries`, whose default in
+-- config.lua is 2. It is read from the project's config when there is one, so
+-- the harness never invents a bound of its own, and it is used with the
+-- persisted `conflict_retries` counter exactly as runtime.lua does.
+local DEFAULT_CONFLICT_RETRIES = 2
 
 local out = {}
 local failed = false
@@ -94,6 +96,19 @@ end
 
 local function join(a, b)
   return maki.fs.joinpath(a, b)
+end
+
+-- The project's repair bound, read from its config when there is one, exactly
+-- like runtime.lua's `conflict_retry_bound`: a config that tightens or loosens
+-- `merge.max_conflict_retries` must drive this harness too, and the default is
+-- config.lua's, never a constant invented here.
+local function conflict_retry_bound()
+  local cfg = config.load(join(REPO, "config.toml"))
+  local configured = cfg and cfg.merge and tonumber(cfg.merge.max_conflict_retries)
+  if configured ~= nil then
+    return math.floor(configured)
+  end
+  return DEFAULT_CONFLICT_RETRIES
 end
 
 local function write_file(path, text)
@@ -263,15 +278,80 @@ end
 
 -- Merge ----------------------------------------------------------------------
 
-local function conflict_files(result)
-  if type(result.conflict_file_list) == "table"
-    and #result.conflict_file_list > 0 then
-    return table.concat(result.conflict_file_list, ",")
+local function trim(s)
+  return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_non_empty(s)
+  return type(s) == "string" and trim(s) ~= ""
+end
+
+-- The production `conflict_file_list` (runtime.lua): the normalised files from
+-- any of the three shapes merge.run reports. `conflict = true` names no file,
+-- so the hunks git printed name them.
+local function conflict_file_list(result)
+  result = type(result) == "table" and result or {}
+  if type(result.conflict_file_list) == "table" and #result.conflict_file_list > 0 then
+    return result.conflict_file_list
   end
-  if type(result.conflict_files) == "string" then
-    return result.conflict_files:gsub("%s*,\s*", ",")
+  local raw = result.conflict_files or result.conflict
+  if type(raw) == "table" then
+    return raw
   end
-  return "unknown"
+  local out = {}
+  if type(raw) == "string" then
+    for piece in raw:gmatch("[^,]+") do
+      local name = trim(piece)
+      if name ~= "" then
+        out[#out + 1] = name
+      end
+    end
+  end
+  if #out == 0 then
+    local hunks = type(result.conflict_hunks) == "table" and result.conflict_hunks
+      or (type(result.hunks) == "table" and result.hunks or nil)
+    for _, hunk in ipairs(hunks or {}) do
+      if type(hunk) == "table" and is_non_empty(hunk.file) then
+        out[#out + 1] = hunk.file
+      end
+    end
+  end
+  return out
+end
+
+local function conflict_files_text(result)
+  local files = conflict_file_list(result)
+  if #files == 0 then
+    return "unknown"
+  end
+  return table.concat(files, ",")
+end
+
+-- The production `conflict_details` (runtime.lua): the ONE shape the runtime
+-- hands to `implement.run`, aliases normalised. The repair prompt
+-- (`implement.render_prompt`) reads `files`/`hunks`/`base`/`base_sha`/
+-- `upstream`/`commit`/`command`, so a raw `merge.run` result would render no
+-- facts at all; the driver therefore passes exactly what the runtime passes,
+-- and a real implementer would receive the conflict it must resolve.
+local function conflict_details(result, base)
+  result = type(result) == "table" and result or {}
+  local upstream = is_non_empty(result.upstream) and result.upstream
+    or (REMOTE .. "/" .. tostring(is_non_empty(base) and base or "main"))
+  local hunks = type(result.conflict_hunks) == "table" and result.conflict_hunks
+    or (type(result.hunks) == "table" and result.hunks or nil)
+  local commit = is_non_empty(result.conflict_commit) and result.conflict_commit
+    or (is_non_empty(result.commit) and result.commit or nil)
+  local command = is_non_empty(result.rebase_command) and result.rebase_command
+    or (is_non_empty(result.command) and result.command or nil)
+  return {
+    files = conflict_file_list(result),
+    hunks = hunks,
+    base = is_non_empty(result.base) and result.base or (is_non_empty(base) and base or nil),
+    base_sha = is_non_empty(result.base_sha) and result.base_sha or nil,
+    upstream = upstream,
+    commit = commit,
+    command = command or ("git rebase " .. upstream),
+  }
 end
 
 local function journal_conflict(task, details, summary)
@@ -279,7 +359,7 @@ local function journal_conflict(task, details, summary)
     return
   end
   local lines = { summary }
-  for _, hunk in ipairs(details.conflict_hunks or {}) do
+  for _, hunk in ipairs(type(details.hunks) == "table" and details.hunks or {}) do
     if type(hunk) == "table" then
       lines[#lines + 1] = string.format("--- %s:%s\n%s",
         tostring(hunk.file or "unknown"), tostring(hunk.start or "?"),
@@ -293,12 +373,14 @@ local function journal_conflict(task, details, summary)
   })
 end
 
--- The production repair of `runtime.lua`, verbatim in its steps: the fresh base
--- SHA (never a ref, `reset_hard` refuses refs), the reset onto it, the task back
--- to running/implement, the conflict journalled, the reset branch pushed, then
--- the production implement turn again with the conflict facts. The driver never
--- writes a resolution itself and never takes a conflict side.
-local function repair_conflict(task, worktree, branch, merge_result)
+-- The production repair of `runtime.lua`, in its steps and its data: the fresh
+-- base SHA (never a ref, `reset_hard` refuses refs), the reset onto it, the
+-- task back to running/implement with the PERSISTED counter the runtime writes
+-- (`conflict_retried` AND `conflict_retries`), the normalised conflict
+-- journalled, the reset branch pushed, then the production implement turn again
+-- with the conflict facts. The driver never writes a resolution itself and
+-- never takes a conflict side.
+local function repair_conflict(task, worktree, branch, details, repairs)
   local base_sha, rerr = git.rev_parse(worktree, REMOTE .. "/main")
   if not base_sha then
     return nil, "cannot resolve " .. REMOTE .. "/main: " .. tostring(rerr)
@@ -307,17 +389,19 @@ local function repair_conflict(task, worktree, branch, merge_result)
   if not reset then
     return nil, "reset_hard onto the fresh base failed: " .. tostring(serr)
   end
+  details.base_sha = details.base_sha or base_sha
   local moved, merr = state.set_fields(STATE_ROOT, task.id, {
     status = "running",
     phase = "implement",
     conflict_retried = true,
+    conflict_retries = repairs,
   })
   if not moved then
     return nil, "cannot set " .. task.id .. " back to running: " .. tostring(merr)
   end
-  local files = conflict_files(merge_result)
-  journal_conflict(task, merge_result,
-    "merge conflict (repairable) on " .. REMOTE .. "/main: " .. files
+  journal_conflict(task, details,
+    "merge conflict (repairable) on " .. details.upstream .. ": "
+    .. (#details.files > 0 and table.concat(details.files, ", ") or "unknown")
     .. "; re-implementing on " .. base_sha)
   local pushed, perr = git.push(worktree, branch, { remote = REMOTE, force = true })
   if not pushed then
@@ -328,6 +412,7 @@ end
 
 local function merge_task(task, worktree, branch)
   local repairs = 0
+  local bound = conflict_retry_bound()
   while true do
     local result = merge.run({
       task = task.id,
@@ -349,24 +434,26 @@ local function merge_task(task, worktree, branch)
     if result and result.ok then
       return true, result
     end
-    local conflict = result and (result.conflict or result.conflict_files) or nil
-    if not conflict then
+    -- The three repairable shapes are recognised exactly as runtime.lua does:
+    -- `conflict = true`, `conflict` as the file list, or `conflict_files` alone.
+    local details = (result and (result.conflict or result.conflict_files))
+      and conflict_details(result, "main") or nil
+    if not details then
       return nil, tostring(result and result.error or "merge failed")
     end
-    if repairs >= MAX_REPAIRS then
-      return nil, "conflict cannot be repaired within " .. MAX_REPAIRS
-        .. " attempts: " .. tostring(result.error)
+    if repairs >= bound then
+      return nil, "conflict cannot be repaired within " .. bound
+        .. " attempt(s) (merge.max_conflict_retries): " .. tostring(result.error)
     end
     repairs = repairs + 1
-    local base_sha, rerr = repair_conflict(task, worktree, branch, result)
+    local base_sha, rerr = repair_conflict(task, worktree, branch, details, repairs)
     if not base_sha then
       return nil, rerr
     end
-    emit("CONFLICT " .. task.id .. " files=" .. conflict_files(result)
+    emit("CONFLICT " .. task.id .. " files=" .. conflict_files_text(result)
       .. " resolution=production-reimplementation base=" .. base_sha)
-    local impl, ierr = run_implement(task, result,
+    local impl, ierr = run_implement(task, details,
       "the base moved under the branch; reconcile the conflict and re-implement")
-
     if not impl then
       return nil, "production re-implementation failed: " .. tostring(ierr)
     end
