@@ -239,7 +239,6 @@ def verify_markers(
 def verify_hunks(
     git: Git, base: str, final: str, tasks: list[dict], report: Report
 ) -> None:
-    declared_deletes = {p for task in tasks for p in task["deletes"]}
     task_files: dict[str, set[str]] = {}
     touched: dict[str, list[str]] = {}
     expectations: list[tuple[dict, str, str]] = []
@@ -263,7 +262,10 @@ def verify_hunks(
                 expectations.append((task, path, line.strip()))
 
     # 1. Files that vanished without an explicit request.
+    # The exemption is scoped to the task that declared the deletion: a shared
+    # file deleted by task A is still a loss for task B, which did not declare it.
     for task in tasks:
+        declared_deletes = set(task["deletes"])
         for path in sorted(task_files[task["id"]]):
             if git.exists(final, path):
                 continue
@@ -282,6 +284,13 @@ def verify_hunks(
             report.loss(task["id"], path, hunk, "file-deleted")
 
     # 2. Every expected hunk must be present in the fresh final base.
+    #
+    # Hunk matching below is line-based, not positional: an added line is
+    # considered present if the same text appears anywhere in the final file.
+    # A non-unique added line (e.g. a closing brace) could therefore be masked
+    # by a copy elsewhere. Per-hunk uniqueness is guaranteed by the separate
+    # `verify_markers` pass, whose markers MUST be unique per task; this hunk
+    # audit is what attributes a loss to a cause.
     for task, path, line in expectations:
         content = git.show(final, path)
         if content is None:

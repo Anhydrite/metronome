@@ -77,7 +77,6 @@ git -C "$REPO" symbolic-ref HEAD refs/heads/main
 
 printf 'base\n' >"$REPO/base.txt"
 printf 'base shared\n' >"$REPO/shared.txt"
-printf 'old file\n' >"$REPO/old.txt"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "base"
 BASE="$(git -C "$REPO" rev-parse HEAD)"
@@ -85,9 +84,11 @@ BASE="$(git -C "$REPO" rev-parse HEAD)"
 branch_from_main() { git -C "$REPO" checkout -q main && git -C "$REPO" checkout -q -b "$1"; }
 commit_all() { git -C "$REPO" add -A && git -C "$REPO" commit -q -m "$1"; }
 
-# Task A: creates a.txt, adds a line to the shared file.
+# Task A: creates a.txt and gone.txt (a non-marker file it may later delete),
+# adds a line to the shared file.
 branch_from_main task-a
 printf 'A created\nMARKER_A\n' >"$REPO/a.txt"
+printf 'A scratch\n' >"$REPO/gone.txt"
 printf 'base shared\nMARKER_A_SHARED\n' >"$REPO/shared.txt"
 commit_all "task a"
 
@@ -99,6 +100,7 @@ commit_all "task b"
 
 write_union() {
   printf 'A created\nMARKER_A\n' >"$REPO/a.txt"
+  printf 'A scratch\n' >"$REPO/gone.txt"
   printf 'B created\nMARKER_B\n' >"$REPO/b.txt"
   printf 'base shared\nMARKER_A_SHARED\nMARKER_B_SHARED\n' >"$REPO/shared.txt"
 }
@@ -126,10 +128,11 @@ write_union
 rm -f "$REPO/a.txt"
 commit_all "final file deleted"
 
-# (e) old.txt is deleted, and the plan explicitly declares that deletion.
+# (e) gone.txt (created by task A) is deleted, and the plan explicitly declares
+# that deletion for task A.
 branch_from_main final-declared
 write_union
-rm -f "$REPO/old.txt"
+rm -f "$REPO/gone.txt"
 commit_all "final declared delete"
 
 cat >"$PLAN" <<JSON
@@ -143,7 +146,7 @@ cat >"$PLAN" <<JSON
         {"marker": "MARKER_A", "file": "a.txt"},
         {"marker": "MARKER_A_SHARED", "file": "shared.txt"}
       ],
-      "deletes": ["old.txt"]
+      "deletes": ["gone.txt"]
     },
     {
       "id": "T-B",
