@@ -2,8 +2,10 @@
 --
 -- Runs inside maki's Lua host against a throwaway repository created by the
 -- shell. It uses the deterministic fixture (tests/e2e/stress_fixture.lua) and
--- the pure invariants (tests/e2e/stress_assert.lua) so the harness is only a
--- driver: every judgement lives in the assertion module.
+-- the pure invariants (tests/e2e/stress_assert.lua). The journal-level
+-- judgements live in that module; the checks this task owns (the scheduler
+-- bound and the final-base content) run here because they need the fixture's
+-- intentions and the live git repository, which the pure module must not touch.
 --
 -- Model turns are scripted: `EPS` writes the files the fixture declares and
 -- returns a synthetic result. No model is called, so the CI mode costs nothing
@@ -11,10 +13,12 @@
 -- pipeline, implement, checks, review, merge, deploy, git -- against a real
 -- git repository, a bare remote and a fake `gh`.
 --
--- The tasks are driven as interleaved coroutines: one pipeline per task, one
--- admission-controlled scheduler that keeps up to max_parallel of them in
--- flight, and a peak the driver measures itself (its in-flight counter), never a
--- replay of the journal. `--timeout` is a hard bound: every module call gets a
+-- The tasks are driven as interleaved coroutines: one pipeline per task. The
+-- concurrency peak is replayed from the journal's active-status transitions,
+-- never from a driver-side counter, and the hard `max_parallel` bound is proven
+-- by `bound_probe()`: the same N tasks are submitted to a second state root
+-- under a deliberately smaller bound, so an overrun is observable from the real
+-- slot accounting. `--timeout` is a hard bound: every module call gets a
 -- timeout clamped to the remaining budget, so the run cannot drift past it.
 --
 -- Two phases share this file:
@@ -46,9 +50,13 @@ local EXPECTED = tonumber(env("E2E_STRESS_TASKS") or "") or 16
 local TIMEOUT = tonumber(env("E2E_STRESS_TIMEOUT") or "") or 300
 local FAULT = env("E2E_STRESS_FAULT") or ""
 local SEED = env("E2E_STRESS_SEED") or "stress"
--- The scheduler bound the harness exercises. The generated config must agree;
--- the admission control below enforces this number on real in-flight tasks.
-local MAX_PARALLEL = 16
+-- The scheduler bound the harness exercises. The generated config must agree
+-- (the config checks below assert 16); the value is then read back from the
+-- config so a smaller bound is honoured instead of silently ignored. The real
+-- bound is proven by `bound_probe()` below, which provisions every task against
+-- a deliberately smaller max_parallel and reads the peak from `pipeline.slots`.
+local DEFAULT_MAX_PARALLEL = 16
+local MAX_PARALLEL = DEFAULT_MAX_PARALLEL
 
 local out = {}
 local failed = false
@@ -226,18 +234,30 @@ local function run_cmd(args, cwd, timeout_ms)
   }
 end
 
-local function content_for(intent, path)
+local function content_for(intent, path, existing)
   if path:match("^shared/") then
-    -- Every task of a cluster writes its own bytes into the same eight files:
-    -- that is the deliberate merge conflict the harness must repair.
-    return string.format("# %s\n\nwritten by %s\n", path, intent.id)
+    -- Every task appends its own marker to the shared file it finds in its
+    -- worktree. The marker is an addition, never a replacement: a conflict
+    -- repair resets onto the fresh base (which already carries the markers of
+    -- the tasks merged before) and appends this task's line, so the final base
+    -- holds the UNION of every writer's bytes instead of the last writer's.
+    local base = type(existing) == "string" and existing or ""
+    if base ~= "" and base:sub(-1) ~= "\n" then
+      base = base .. "\n"
+    end
+    local marker = "written by " .. intent.id
+    if base:find(marker, 1, true) then
+      return base
+    end
+    return base .. marker .. "\n"
   end
   return string.format("# %s\n\nowned by %s\n", path, intent.id)
 end
 
 local function apply_files(worktree, intent)
   for _, path in ipairs(intent.files) do
-    write(join(worktree, path), content_for(intent, path))
+    local existing = read(join(worktree, path))
+    write(join(worktree, path), content_for(intent, path, existing))
   end
 end
 
@@ -266,8 +286,11 @@ end
 
 -- Task selection -------------------------------------------------------------
 
--- With fewer than 16 tasks the first four must still share a cluster, otherwise
--- the bounded CI run (`--tasks 4`) would never exercise a real merge conflict.
+-- With fewer than 16 tasks the run must still exercise a real merge conflict.
+-- Indices 1, 5, 9 and 13 all belong to cluster alpha (the fixture assigns
+-- clusters with `((index - 1) % 4) + 1`), so selecting them first guarantees
+-- that at least four selected tasks share the same eight files -- even for the
+-- bounded CI run (`--tasks 4`). Remaining slots are filled in ascending order.
 local function select_indices(n)
   local selected, used = {}, {}
   local function add(index)
@@ -314,6 +337,7 @@ if cfg then
   config_check(cfg.merge and cfg.merge.auto_merge == true, "config auto_merge is on")
   config_check(cfg.deploy and cfg.deploy.auto_deploy == true, "config auto_deploy is on")
   config_check(cfg.deploy and cfg.deploy.confirm == false, "config deploy confirm is off")
+  MAX_PARALLEL = tonumber(cfg.project and cfg.project.max_parallel) or MAX_PARALLEL
 end
 
 if not config_ok or not cfg then
@@ -364,15 +388,165 @@ if not applied then
 end
 ok("submit " .. #task_ids .. " intentions")
 
--- Scheduler ------------------------------------------------------------------
+-- Bound proof ----------------------------------------------------------------
+--
+-- The main run submits exactly as many tasks as the configured max_parallel,
+-- so on its own it can never demonstrate that the scheduler refuses one task
+-- too many. This second, isolated state root submits the SAME N tasks (>= 5 in
+-- the bounded CI mode) against a deliberately smaller bound and reads the peak
+-- from the real slot accounting (`pipeline.slots` over state.jsonl) after
+-- `pipeline.tick` -- the real scheduler, not a driver-side counter. With more
+-- tasks than slots, an overrun is observable: the tick that admits a fifth task
+-- under a bound of four fails the run by name. Relaxing the bound to N must
+-- then admit the remaining queue, which proves the earlier peak came from the
+-- bound and not from the fixture size.
 
+-- The bound is smaller than the task count, so an admission past it is
+-- observable. It caps at 4 (the sheet's example) but halves on a small batch:
+-- the bounded CI run (`--tasks 4`) still provisions more tasks than slots.
+local function probe_bound(count)
+  local bound = math.floor(count / 2)
+  if bound > 4 then
+    bound = 4
+  end
+  if bound < 1 then
+    bound = 1
+  end
+  return bound
+end
+
+local function probe_tick(probe_root, bound)
+  local called, result = pcall(pipeline.tick, {
+    state = state,
+    root = probe_root,
+    max_parallel = bound,
+    stall = false,
+    apply = true,
+    dispatch = function() end,
+  })
+  if not called then
+    return nil, "pipeline.tick raised: " .. tostring(result)
+  end
+  if type(result) ~= "table" or not result.ok then
+    return nil, "scheduler tick failed: " .. tostring(result and result.error)
+  end
+  return result
+end
+
+-- Returns `true` on success, or `nil, cause, offender_id`. `offender_id` is
+-- the task the scheduler admitted past the bound (or the task in flight beyond
+-- it), so the failure names a real task instead of a bare count.
+local function bound_probe(batch)
+  local probe_root = join(env("E2E_DIR") or (STATE_ROOT .. "-bound"), "bound-probe")
+  local ids = {}
+  for _, task in ipairs(batch) do
+    ids[#ids + 1] = task.id
+  end
+  local bound = probe_bound(#ids)
+  if #ids <= bound then
+    return nil, string.format("the bound probe needs more than %d tasks, got %d",
+      bound, #ids)
+  end
+
+  local called, applied, apply_err = pcall(qualify.apply, state, probe_root,
+    { ok = true, tasks = batch }, { tasks_dir = TASKS_DIR })
+  if not called then
+    applied, apply_err = nil, applied
+  end
+  if not applied then
+    return nil, "cannot submit the bound-probe tasks: " .. tostring(apply_err)
+  end
+
+  local first, err = probe_tick(probe_root, bound)
+  if not first then
+    return nil, err
+  end
+  if #first.started ~= bound then
+    local offender = first.started[bound + 1]
+    return nil, string.format("the scheduler admitted %d tasks under max_parallel %d",
+      #first.started, bound), offender and offender.id
+  end
+
+  local loaded = state.load(probe_root)
+  local inflight = pipeline.slots(loaded and loaded.tasks or {},
+    { max_parallel = bound })
+  if inflight ~= bound then
+    local offender = first.started[inflight + 1]
+    return nil, string.format(
+      "slot accounting reports %d tasks in flight under max_parallel %d",
+      inflight, bound), offender and offender.id
+  end
+
+  local second, serr = probe_tick(probe_root, bound)
+  if not second then
+    return nil, serr
+  end
+  if #second.started ~= 0 then
+    return nil, string.format(
+      "the scheduler admitted %d more tasks while the %d slots were taken",
+      #second.started, bound), second.started[1] and second.started[1].id
+  end
+  local queued = #ids - bound
+  local waiting = 0
+  for _, entry in ipairs(second.skipped or {}) do
+    if type(entry.reason) == "string" and entry.reason:find("free slot", 1, true) then
+      waiting = waiting + 1
+    end
+  end
+  if waiting ~= queued then
+    return nil, string.format("%d of %d queued tasks named the slot limit %d",
+      waiting, queued, bound)
+  end
+
+  local wide, werr = probe_tick(probe_root, #ids)
+  if not wide then
+    return nil, werr
+  end
+  if #wide.started ~= queued then
+    return nil, string.format("the wider bound started %d of the %d queued tasks",
+      #wide.started, queued)
+  end
+  local loaded_wide = state.load(probe_root)
+  local wide_inflight = pipeline.slots(loaded_wide and loaded_wide.tasks or {},
+    { max_parallel = #ids })
+  if wide_inflight ~= #ids then
+    return nil, string.format("the wider bound reached %d tasks in flight, expected %d",
+      wide_inflight, #ids)
+  end
+
+  ok(string.format(
+    "scheduler bound proven: %d tasks, max_parallel %d -> %d in flight (%d queued), max_parallel %d -> %d in flight",
+    #ids, bound, inflight, queued, #ids, wide_inflight))
+  return true
+end
+
+local probe_ok, probe_cause, probe_offender = bound_probe(batch)
+if not probe_ok then
+  fail_line(probe_offender or "(global)",
+    "max_parallel invariant: " .. tostring(probe_cause))
+end
+
+-- Scheduler ------------------------------------------------------------------
+--
+-- The real scheduler decides what runs: `pipeline.tick` walks the journal and
+-- hands only the admitted tasks to the dispatch callback. The driver runs
+-- exactly those tasks -- it never invents its own work list -- so admission is
+-- the pipeline's decision, and the bound it applies is the configured
+-- max_parallel (proven non-vacuously by `bound_probe` above with more tasks
+-- than slots).
+
+local dispatched_ids = {}
 local tick_ok, tick = pcall(pipeline.tick, {
   state = state,
   root = STATE_ROOT,
   max_parallel = MAX_PARALLEL,
   stall = false,
   apply = true,
-  dispatch = function() end,
+  dispatch = function(task)
+    if type(task) == "table" and task.id then
+      dispatched_ids[#dispatched_ids + 1] = task.id
+    end
+  end,
 })
 if not tick_ok then
   tick = { ok = false, error = "pipeline.tick raised: " .. tostring(tick) }
@@ -383,7 +557,7 @@ elseif #tick.started ~= #task_ids then
   fail_line("(global)", string.format("scheduler started %d of %d tasks",
     #tick.started, #task_ids))
 else
-  ok("scheduler started " .. #tick.started .. " tasks under max_parallel "
+  ok("scheduler dispatched " .. #dispatched_ids .. " tasks under max_parallel "
     .. MAX_PARALLEL)
 end
 
@@ -461,9 +635,13 @@ end
 --
 -- Implement, verify, review and PR run for every task through
 -- `maki.async.gather`, which really overlaps the coroutines on the host
--- scheduler: the peak the driver reports is its own in-flight count, measured
--- while the turns overlapped, not a replay of the journal. Merge and deploy stay
--- sequential because both move the shared base.
+-- scheduler. The peak is not a driver-side counter: it is replayed from the
+-- `state.jsonl` status events (a task occupies a slot while it is in an active
+-- status), i.e. from the same journal a supervisor reads. A sequential run
+-- therefore shows a peak of 1 and fails `peak < #tasks`; a genuine overrun
+-- shows more than `max_parallel` and fails `peak > max_parallel`. The hard
+-- bound itself is proven separately by `bound_probe()` with more tasks than
+-- slots. Merge and deploy stay sequential because both move the shared base.
 --
 -- Without a real async host the parallel stage cannot exist, so the driver says
 -- so by name instead of degrading into a sequential run labelled parallel.
@@ -479,25 +657,6 @@ end
 local max_conflict_retries =
   tonumber(cfg.merge and cfg.merge.max_conflict_retries) or 2
 local conflict_repairs = 0
-
-local inflight = 0
-local peak_inflight = 0
-
-local function enter()
-  inflight = inflight + 1
-  if inflight > peak_inflight then
-    peak_inflight = inflight
-  end
-end
-
-local function leave()
-  inflight = inflight - 1
-end
-
-for index = MAX_PARALLEL + 1, #task_ids do
-  fail_task(task_ids[index], string.format(
-    "driver: %d tasks submitted for a max_parallel of %d", #task_ids, MAX_PARALLEL))
-end
 
 -- Stage 1: implement, verify, review, PR -------------------------------------
 --
@@ -600,26 +759,40 @@ local function stage_one(id)
   return nil
 end
 
+-- The injected fault already failed its task before this stage ran: scheduling
+-- it here would report a second failure for the same task and blur the cause
+-- the fault path is supposed to prove. Every other task runs.
+local stage_ids = {}
+for _, id in ipairs(dispatched_ids) do
+  if not (fault_applied and id == fault_id) then
+    stage_ids[#stage_ids + 1] = id
+  end
+end
+if #stage_ids == 0 then
+  -- Nothing was dispatched: the run would look terminal while no task was ever
+  -- driven. Name it instead of reporting a silent PASS.
+  fail_line("(global)", "the scheduler dispatched no task to run")
+end
+
 local stage_one_fns = {}
-for _, id in ipairs(task_ids) do
+for _, id in ipairs(stage_ids) do
   stage_one_fns[#stage_one_fns + 1] = function()
-    enter()
-    local cause = stage_one(id)
-    leave()
-    return cause
+    return stage_one(id)
   end
 end
 
+local stage_one_failures = 0
 local gathered, stage_one_results = pcall(gather, stage_one_fns)
 if not gathered then
   -- The host raised instead of returning per-task results: name every task
   -- rather than aborting with no result file.
-  for _, id in ipairs(task_ids) do
+  for _, id in ipairs(stage_ids) do
     fail_task(id, "driver: the parallel stage raised: " .. tostring(stage_one_results))
   end
+  stage_one_failures = #stage_ids
   stage_one_results = nil
 end
-for index, id in ipairs(task_ids) do
+for index, id in ipairs(stage_ids) do
   local result = stage_one_results and stage_one_results[index]
   local cause
   if type(result) ~= "table" then
@@ -630,6 +803,7 @@ for index, id in ipairs(task_ids) do
     cause = result.value
   end
   if cause then
+    stage_one_failures = stage_one_failures + 1
     fail_task(id, cause)
   end
 end
@@ -846,19 +1020,50 @@ local function git_residue_entries()
   return entries
 end
 
-local function leftover_children()
-  local result = run_cmd({ "ps", "-eo", "pid=,ppid=,args=" }, REPO, 30000)
-  local children = {}
-  if not result or result.code ~= 0 then
-    return children
-  end
-  local self_pid = ""
+-- Our own pid, from the host when it exposes one, else from the file the shell
+-- writes just before `exec`-ing maki (so it really is the driver's pid). A
+-- missing source is not "no children": the orphan invariant must fail by name.
+local function self_pid()
   if type(maki.uv.os_getpid) == "function" then
-    self_pid = tostring(maki.uv.os_getpid())
+    local called, pid = pcall(maki.uv.os_getpid)
+    if called and pid then
+      return tostring(pid)
+    end
   end
+  local path = env("E2E_STRESS_PIDFILE")
+  if type(path) == "string" and path ~= "" then
+    local text = read(path)
+    local pid = type(text) == "string" and text:match("^%s*(%d+)%s*$")
+    if pid then
+      return pid
+    end
+  end
+  return nil
+end
+
+local function leftover_children()
+  local result, err = run_cmd({ "ps", "-eo", "pid=,ppid=,args=" }, REPO, 30000)
+  if not result or result.code ~= 0 then
+    -- An unreadable process table is not "no children": returning an empty
+    -- list would silently skip the orphan invariant. Hand the invariant a
+    -- parentless entry so it fails by name instead.
+    local detail = err
+    if not detail and result then
+      detail = result.stderr
+    end
+    return { { pid = "?", ppid = nil, cmd = "cannot read the process table: " .. tostring(detail) } }
+  end
+  local pid_self = self_pid()
+  if not pid_self then
+    -- Without our own pid we cannot tell a leftover child from the harness
+    -- itself, so the orphan invariant must fail rather than pass blind.
+    return { { pid = "?", ppid = nil,
+      cmd = "no pid source: neither maki.uv.os_getpid nor E2E_STRESS_PIDFILE is available" } }
+  end
+  local children = {}
   for line in result.stdout:gmatch("[^\r\n]+") do
     local pid, ppid, cmd = line:match("^%s*(%d+)%s+(%d+)%s+(.+)$")
-    if pid and cmd and pid ~= self_pid then
+    if pid and cmd and pid ~= pid_self then
       if cmd:find(WORKTREES or "\0", 1, true) or cmd:find(STATE_ROOT or "\0", 1, true) then
         children[#children + 1] = { pid = pid, ppid = ppid, cmd = cmd }
       end
@@ -888,18 +1093,57 @@ if terminal < #task_ids then
   problem("(missing)", string.format("%d of %d tasks are terminal", terminal, #task_ids))
 end
 
--- The peak is the driver's own in-flight count, measured while the pipelines
--- ran, so the bound is asserted as an upper bound on real overlap -- not as a
--- claim replayed from the journal.
-if peak_inflight > MAX_PARALLEL then
-  problem("(global)", string.format("peak in-flight %d exceeds max_parallel %d",
-    peak_inflight, MAX_PARALLEL))
-elseif peak_inflight < #task_ids then
-  problem("(global)", string.format("only %d of %d tasks were ever in flight together",
-    peak_inflight, #task_ids))
-else
-  ok(string.format("concurrency: %d tasks in flight, max_parallel %d never exceeded",
-    peak_inflight, MAX_PARALLEL))
+-- The peak is replayed from the journal: a task occupies a slot while it is in
+-- an active status. Allowing for an injected fault (whose task never enters the
+-- parallel stage), the reached peak must be exactly the number of driven tasks:
+-- fewer means the stages did not actually overlap, more means the bound was
+-- overrun. Both failures name the consequence instead of passing a counter.
+local ACTIVE_STATUS = {
+  running = true,
+  verifying = true,
+  reviewing = true,
+  merging = true,
+  deploying = true,
+}
+
+local function peak_active(list)
+  local active, count, peak = {}, 0, 0
+  for _, event in ipairs(list) do
+    if type(event) == "table" and event.kind == "status"
+      and type(event.task_id) == "string" then
+      local id = event.task_id
+      if ACTIVE_STATUS[event.status] then
+        if not active[id] then
+          active[id] = true
+          count = count + 1
+          if count > peak then
+            peak = count
+          end
+        end
+      elseif active[id] then
+        active[id] = nil
+        count = count - 1
+      end
+    end
+  end
+  return peak
+end
+
+local observed_parallel = peak_active(events)
+if stage_one_failures == 0 then
+  local expected_parallel = #stage_ids
+  if observed_parallel > MAX_PARALLEL then
+    problem("(global)", string.format(
+      "journal shows %d tasks active at once, max_parallel %d",
+      observed_parallel, MAX_PARALLEL))
+  elseif observed_parallel < expected_parallel then
+    problem("(global)", string.format(
+      "journal shows only %d of %d tasks active at once: the pipeline did not overlap them",
+      observed_parallel, expected_parallel))
+  else
+    ok(string.format("concurrency: %d tasks active at once, max_parallel %d never exceeded",
+      observed_parallel, MAX_PARALLEL))
+  end
 end
 
 local worktrees = invariants.parse_worktree_list(worktree_list and worktree_list.stdout or "")
@@ -909,6 +1153,92 @@ for _, path in ipairs(worktrees) do
       "worktree still registered after merge: " .. path)
   end
 end
+
+-- Final base -----------------------------------------------------------------
+--
+-- The journal says a task merged; it does not say its bytes survived. Read the
+-- final base itself (`origin/main`, the tip the fake gh really pushed) and
+-- assert, for every task, that each of its private files is present with its own
+-- content AND that every deliberately shared file carries the union of all its
+-- writers' markers. A repair that resets the branch onto the fresh base and
+-- rewrites the files must therefore preserve what was merged before; a
+-- last-writer-wins repair loses a marker and fails the run by name. Each
+-- expectation is also written to `base-expect.tsv` so the shell can re-check the
+-- same facts against the bare remote.
+
+local function base_file(path)
+  local result = run_cmd({ "git", "-C", REPO, "show", "origin/main:" .. path },
+    REPO, 30000)
+  if not result or result.code ~= 0 then
+    return nil, result and result.stderr or "git show failed"
+  end
+  return result.stdout
+end
+
+local function verify_final_base()
+  local fetched, ferr = run_cmd({ "git", "-C", REPO, "fetch", "origin" },
+    REPO, math.max(1, budget_ms(30000)))
+  if not fetched or fetched.code ~= 0 then
+    problem("(global)", "cannot fetch the final base: "
+      .. tostring(fetched and fetched.stderr or ferr))
+    return
+  end
+
+  local base_lines = {}
+  for _, file in ipairs(fixture.base_tree({ seed = SEED }).files) do
+    base_lines[file.path] = (file.content:match("^[^\n]*") or file.content)
+  end
+
+  local expected_rows = {}
+  local defects = 0
+  for _, id in ipairs(task_ids) do
+    local intent = intents_by_id[id]
+    -- Only a task that claims to have landed is checked: a task that never
+    -- merged is reported by `terminal_outcomes`, and its absence from the base
+    -- is not a second defect. The fault-injection mode relies on this, so the
+    -- injected task is reported exactly once with its injected cause.
+    local status = status_of(id)
+    if intent and (status == "merged" or status == "deployed") then
+      local reported = false
+      local function defect(cause)
+        defects = defects + 1
+        if not reported then
+          reported = true
+          fail_line(id, cause)
+        end
+      end
+      for _, path in ipairs(intent.files) do
+        local content = base_file(path)
+        if content == nil then
+          defect("file missing from the final base: " .. path)
+        elseif path:match("^shared/") then
+          expected_rows[#expected_rows + 1] = "shared\t" .. id .. "\t" .. path
+          if not content:find("written by " .. id, 1, true) then
+            defect("the final base lost this task's bytes in the shared file " .. path)
+          elseif base_lines[path] and not content:find(base_lines[path], 1, true) then
+            defect("the final base lost the base content of " .. path)
+          end
+        else
+          expected_rows[#expected_rows + 1] = "private\t" .. id .. "\t" .. path
+          if not content:find("owned by " .. id, 1, true) then
+            defect("the final base does not carry this task's bytes in " .. path)
+          end
+        end
+      end
+    end
+  end
+
+  local evidence_dir = env("E2E_DIR")
+  if evidence_dir then
+    write(join(evidence_dir, "base-expect.tsv"),
+      table.concat(expected_rows, "\n") .. "\n")
+  end
+  if defects == 0 then
+    ok("final base: every task's files and every shared file's full union present")
+  end
+end
+
+verify_final_base()
 
 local evidence = {
   expected = #task_ids,
@@ -923,16 +1253,23 @@ local evidence = {
   git_meta = git_residue_entries(),
   git_status = git_status and git_status.stdout or "",
   children = leftover_children(),
-  observed_parallel = peak_inflight,
+  observed_parallel = observed_parallel,
   merge = { max_conflict_retries = max_conflict_retries },
 }
 
 local invariants_ok, failures = invariants.validate(evidence)
 if not invariants_ok then
   for _, failure in ipairs(failures or {}) do
-    -- `diagnostic` is already `TASK <id>: <cause>`; keep the contract exact.
-    failed = true
-    push("FAIL: " .. tostring(failure.diagnostic))
+    local diagnostic = tostring(failure.diagnostic)
+    -- The injected fault is the whole point of that mode: its task was already
+    -- reported failed once with the injected cause, so the invariants must not
+    -- repeat it. Every other task's failure is still surfaced.
+    local is_faulted = fault_applied and diagnostic:find("TASK " .. fault_id .. ":", 1, true) == 1
+    if not is_faulted then
+      -- `diagnostic` is already `TASK <id>: <cause>`; keep the contract exact.
+      failed = true
+      push("FAIL: " .. diagnostic)
+    end
   end
 end
 

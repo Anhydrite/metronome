@@ -34,7 +34,8 @@ usage() {
 Usage: $0 [--tasks N] [--timeout SECS] [--keep] [--help]
 
   --tasks N       Number of intentions to run (1..16, default 16).
-  --timeout SECS  Bound for the run in seconds (default 300).
+  --timeout SECS  Bound for the WHOLE harness, base phase and run
+                  phase together (default 300).
   --keep          Keep the temporary repository for inspection.
   --help          Show this help.
 EOF
@@ -70,6 +71,10 @@ done
   echo "error: --timeout must be a positive integer" >&2
   exit 2
 }
+
+# The single wall clock the whole harness shares: `run_driver` draws each phase's
+# bound from what is left of it.
+DEADLINE=$(( SECONDS + TIMEOUT ))
 
 TMP="$(mktemp -d)"
 cleanup() {
@@ -187,21 +192,36 @@ export E2E_CONFIG E2E_RESULT E2E_GH_STATE E2E_GH_PR_LOG E2E_GH_CALL_LOG
 export XDG_STATE_HOME
 export E2E_STRESS_ROOT="$ROOT"
 export E2E_STRESS_TASKS="$TASKS"
-export E2E_STRESS_TIMEOUT="$TIMEOUT"
 export METRONOME_E2E_DRIVER="$ROOT/tests/e2e/stress_driver.lua"
 export PATH="$E2E_DIR/bin:$PATH"
 
 run_driver() {
   local phase="$1"
-  local bound="$TIMEOUT"
-  [[ "$phase" == "base" ]] && bound=60
+  # One wall clock for the WHOLE harness: the base phase and the run phase draw
+  # from the same `--timeout` budget, so no hardcoded per-phase bound can make
+  # the total exceed it. Two seconds are reserved for the grace kill and the
+  # post-phase assertions below.
+  local left=$(( DEADLINE - SECONDS ))
+  local bound=$(( left > 2 ? left - 2 : left ))
+  if (( bound < 1 )); then
+    echo "FAIL: TASK (global): the ${TIMEOUT}s timeout ran out before the $phase phase" >&2
+    exit 1
+  fi
   export E2E_STRESS_PHASE="$phase"
+  export E2E_STRESS_TIMEOUT="$bound"
+  # `exec` keeps the pid: the driver reads this file as its own pid, so the
+  # orphan check can tell a leftover child from the harness itself.
+  local pidfile="$E2E_DIR/maki.pid"
+  rm -f "$pidfile"
+  export E2E_STRESS_PIDFILE="$pidfile"
   rm -f "$E2E_ERRFILE" "$E2E_RESULT"
   # `maki index` exits non-zero for reasons unrelated to plugins, so the
   # driver's result file is the judge, not the exit code -- except for the hard
   # wall-clock bound below, which must never pass silently.
   local rc=0
-  (cd "$ROOT" && timeout --kill-after=10 "$bound" maki --trust index "$ROOT/README.md" >/dev/null 2>&1) || rc=$?
+  (cd "$ROOT" && timeout --kill-after=1 "$bound" \
+    sh -c 'printf "%s" "$$" >"$1"; shift; exec "$@"' sh "$pidfile" \
+    maki --trust index "$ROOT/README.md" >/dev/null 2>&1) || rc=$?
   if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
     echo "FAIL: TASK (global): the $phase phase exceeded its ${bound}s bound" >&2
     exit 1
@@ -296,16 +316,48 @@ if ! grep -q '^PASS$' "$E2E_RESULT"; then
   exit 1
 fi
 
-# 4. The fake gh really pushed the merged work to the remote base. `check.sh`
-#    alone is part of the green base and proves nothing, so assert a task-owned
-#    private file (the fixture only creates `tasks/tNN/files/NN.md`) landed.
-remote_tree="$(git --git-dir="$E2E_REMOTE" ls-tree -r --name-only main 2>/dev/null || true)"
-if [[ -z "$remote_tree" ]]; then
-  echo "FAIL: cannot read the remote main tree" >&2
+# 4. The final base must carry every task's own files AND the full union of
+#    every deliberately shared file. The driver judged those facts through
+#    `origin/main` and wrote one expectation per row; each row is re-checked
+#    here against the bare remote, so the proof is the pushed tree itself and
+#    not a driver-side claim. A repair that dropped a previously merged task's
+#    bytes leaves a missing file or a missing marker, and fails by task id.
+expect="$E2E_DIR/base-expect.tsv"
+[[ -s "$expect" ]] || {
+  echo "FAIL: the driver wrote no final-base expectations" >&2
   exit 1
-fi
-if ! grep -qE '^tasks/t[0-9][0-9]/files/[0-9]+\.md$' <<<"$remote_tree"; then
-  echo "FAIL: no task-owned private file landed on the remote main" >&2
+}
+private_rows=0
+shared_rows=0
+while IFS=$'\t' read -r kind id path; do
+  [[ -n "${kind:-}" ]] || continue
+  if ! content="$(git --git-dir="$E2E_REMOTE" show "main:$path" 2>/dev/null)"; then
+    echo "FAIL: TASK $id: missing from the remote main: $path" >&2
+    exit 1
+  fi
+  case "$kind" in
+    shared)
+      if ! grep -qF "written by $id" <<<"$content"; then
+        echo "FAIL: TASK $id: the remote main lost this task's bytes in the shared file $path" >&2
+        exit 1
+      fi
+      shared_rows=$((shared_rows + 1))
+      ;;
+    private)
+      if ! grep -qF "owned by $id" <<<"$content"; then
+        echo "FAIL: TASK $id: the remote main does not carry this task's bytes in $path" >&2
+        exit 1
+      fi
+      private_rows=$((private_rows + 1))
+      ;;
+    *)
+      echo "FAIL: TASK $id: unknown final-base expectation '$kind'" >&2
+      exit 1
+      ;;
+  esac
+done <"$expect"
+if (( private_rows == 0 || shared_rows == 0 )); then
+  echo "FAIL: the final-base expectations cover no private and/or no shared file" >&2
   exit 1
 fi
 # Count distinct merged tasks and distinct PR numbers as well as raw lines: the
@@ -325,6 +377,7 @@ if [[ "$merged_numbers" -lt "$TASKS" ]]; then
   echo "FAIL: the fake gh merged $merged_numbers distinct PR numbers, expected at least $TASKS" >&2
   exit 1
 fi
+echo "ok[remote]: $private_rows private files and $shared_rows shared-file markers verified on the remote main"
 echo "ok[remote]: $merged_tasks merged tasks / $merged_numbers distinct PRs landed on the remote main"
 
 echo "PASS"
