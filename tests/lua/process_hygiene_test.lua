@@ -441,6 +441,50 @@ return function()
   })
   eq(clean_scan.ok, true, "an empty session scan leaves a green run green")
 
+  -- The scan reaches the real job API ---------------------------------------
+  --
+  -- `Session:id()` is a class method (`fn id(_lua, this)`) and
+  -- `maki.fn.joblist` parses its argument as a `MakiId` that a plugin/task job
+  -- never carries: an unbound `id()` raises and a per-id `joblist` returns
+  -- `nil, err`. The scan therefore binds the method to its session and, when no
+  -- listing by id comes back, matches the rows of the full listing on their
+  -- `session` field -- still only the sessions this run opened.
+
+  local owned_stopped = {}
+  local method_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h13",
+    prompt = "do it",
+    ctx = { session = "sess-h13-shared" },
+    open_session = function()
+      local session = {
+        task_id = "session-h13own",
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+      -- A real class method: called unbound, it raises on `self`.
+      function session:id() return self.task_id end
+      return session
+    end,
+    joblist = function(sid)
+      if sid ~= nil then
+        return nil, "joblist: not a maki id"
+      end
+      return {
+        { id = 31, pid = 7101, command = "sleep 81", status = "running", session = "session-h13own" },
+        { id = 32, pid = 7102, command = "sleep 82", status = "running", session = "session-h13shared" },
+        { id = 33, pid = 7103, command = "true", status = "exited", session = "session-h13own" },
+      }
+    end,
+    jobstop = function(id) owned_stopped[#owned_stopped + 1] = id end,
+  })
+  eq(method_run.ok, false, "a running job of the run's own session is a survivor")
+  has(method_run.error, "7101", "the scan names the pid reached through the row's session")
+  has(method_run.error, "sleep 81", "the scan names that survivor's command")
+  has(method_run.error, "T-20261128-h13", "the scan names the task")
+  eq(#owned_stopped, 1, "only the run's own running job is stopped")
+  eq(owned_stopped[1], 31, "the stopped job is the run's own")
+
   -- The shared ctx session is never scanned ---------------------------------
   --
   -- `background_ctx` gives every task of a parallel run the same `ctx.session`,
@@ -573,6 +617,53 @@ return function()
     "a blind drain is reported as unreapable")
   has(tostring(degraded and degraded.results[1].error), "ps: not installed",
     "the degraded report names the failure of the process table")
+
+  -- A truncated process table is never a clean drain ------------------------
+  --
+  -- maki keeps at most the job's `tail` lines per stream (DEFAULT_TAIL = 20) and
+  -- flags the result `truncated` when it cut. A `ps -e` table longer than that
+  -- tail would arrive as its last rows only: the group's members and the ppid
+  -- walk's root could both be missing from it, and a reaper parsing it would
+  -- vouch for a drain it never verified. Every helper is therefore started with
+  -- an explicit, large tail, and a result maki still flags as truncated is
+  -- reported as `unreapable` instead of being read as an empty table.
+
+  local real_jobstart = maki.fn.jobstart
+  local real_jobwait = maki.fn.jobwait
+  local ps_jobs, ps_tail = {}, nil
+  local patched_ok, partial, perr = pcall(function()
+    maki.fn.jobstart = function(argv, job_opts)
+      local job = real_jobstart(argv, job_opts)
+      if type(argv) == "table" and argv[1] == "ps" then
+        if job ~= nil then
+          ps_jobs[job] = true
+        end
+        ps_tail = type(job_opts) == "table" and job_opts.tail or nil
+      end
+      return job
+    end
+    maki.fn.jobwait = function(job, ms)
+      local result = real_jobwait(job, ms)
+      if ps_jobs[job] and type(result) == "table" then
+        -- Exactly the shape a too-small tail produces: a few rows and the flag.
+        result.stdout = "       1       0       1 Ss   init\n"
+        result.truncated = true
+      end
+      return result
+    end
+    return checks.run({ "true" }, { worktree = work, timeout_ms = 10000 })
+  end)
+  maki.fn.jobstart = real_jobstart
+  maki.fn.jobwait = real_jobwait
+  eq(patched_ok, true, "the truncated-table run did not raise: " .. tostring(partial))
+  eq(perr, nil, "truncated-table run has no error: " .. tostring(perr))
+  eq(type(ps_tail), "number", "the process table helper is started with an explicit tail")
+  eq((ps_tail or 0) >= 1000, true, "that tail is large enough for a full ps -e table")
+  eq(partial and partial.results[1].ok, false, "a truncated process table does not mark a check ok")
+  eq(partial and partial.results[1].cause, "unreapable",
+    "a truncated process table is reported as unreapable, not as a clean drain")
+  has(tostring(partial and partial.results[1].error), "truncated",
+    "the report says the process table was truncated")
 
   -- The runner's survivor scan is scoped to the run it belongs to -----------
   --

@@ -111,13 +111,16 @@ M._default_tools = default_tools
 --     is reported, never propagated);
 --   * `scan(opts)` returns the survivors found after the session was closed.
 --     `runner.run` defaults to `M.scan_session_jobs`, which asks maki for the
---     jobs of the session this run owned (`maki.fn.joblist(sid)`) and reports
---     the ones still running. That filter is what makes the scan safe in a
---     parallel pipeline: only a session id the RUN opened is scanned, never the
---     one its ctx names, because in the pipeline every task shares that id
---     (`runtime.lua`'s `background_ctx` reuses the orchestrator's session and
---     every role request forwards it unchanged). Scanning the shared id would
---     `jobstop` a sibling task's running jobs and fail a clean 16-way run.
+--     jobs of the session this run owned and reports the ones still running. A
+--     job is attributed through its row's `session` field (the id a session
+--     reports through its `id()` method), because `maki.fn.joblist` parses its
+--     argument as a `MakiId` that a plugin/task job never carries. That filter
+--     is what makes the scan safe in a parallel pipeline: only a session id the
+--     RUN opened is scanned, never the one its ctx names, because in the
+--     pipeline every task shares that id (`runtime.lua`'s `background_ctx`
+--     reuses the orchestrator's session and every role request forwards it
+--     unchanged). Scanning the shared id would `jobstop` a sibling task's
+--     running jobs and fail a clean 16-way run.
 --
 -- Returns `{ ok, closed, survivors }` where every survivor is named by pid,
 -- command and task, plus the class that found it (`kind`).
@@ -175,6 +178,11 @@ end
 -- empty (a session that cannot report an id, or one opened on the shared ctx
 -- id) the scan reports nothing rather than guessing. A bare global process
 -- scan would be worse still.
+--
+-- `id` is a `lua_class` method (`fn id(_lua, this)`), so it is called BOUND to
+-- its session: an unbound call raises on the first `self.` access and the pcall
+-- that guards it would swallow the error, leaving the run with no id at all and
+-- the survivor scan permanently empty.
 local function owned_session_ids(ctx, sessions)
   -- The ctx id is shared by every task of the pipeline: an opened session that
   -- reports it back does not make its jobs attributable to this run.
@@ -192,10 +200,10 @@ local function owned_session_ids(ctx, sessions)
   end
 
   local ids, seen = {}, {}
-  local function add(value)
+  local function add(value, owner)
     local id = value
     if type(id) == "function" then
-      local ok, got = pcall(id)
+      local ok, got = pcall(id, owner)
       id = ok and got or nil
     end
     if type(id) == "table" then
@@ -213,12 +221,28 @@ local function owned_session_ids(ctx, sessions)
   for i = 1, #(sessions or {}) do
     local session = sessions[i]
     if type(session) == "table" then
-      add(session.id)
-      add(session.session_id)
+      add(session.id, session)
+      add(session.session_id, session)
     end
   end
   return ids
 end
+
+-- The session a job row belongs to, normalised to a string like the ids
+-- `owned_session_ids` returns. A plugin/task job carries no `MakiId`, and
+-- `maki.fn.joblist` parses its argument as one, so the row's `session` field is
+-- the only handle that ties a job back to the session that started it.
+local function row_session(row)
+  local session = type(row) == "table" and row.session or nil
+  if type(session) == "table" then
+    session = session.id or session.session or session.session_id
+  end
+  if type(session) == "number" then
+    session = tostring(session)
+  end
+  return type(session) == "string" and session or nil
+end
+
 
 -- Default survivor scan: the jobs of this run's own session that are still
 -- running once it is closed. Each one is named (pid, command, task) before it
@@ -229,6 +253,12 @@ end
 -- `opts.joblist` / `opts.jobstop` are injectable, so the policy is testable
 -- without maki. A host without `joblist` reports nothing rather than guessing:
 -- an unscoped process scan would name another task's child.
+--
+-- Two listing shapes are supported, because the real one is the second:
+-- `joblist(sid)` when the host can address a session's jobs by id, else
+-- `joblist()` with the rows filtered by their `session` field. A `MakiId` is
+-- what `joblist` parses, and a plugin/task job never carries one, so without the
+-- second shape the run's own survivors would be invisible in production.
 --
 -- The scan is strictly scoped to `opts.session_ids`, the ids the run itself can
 -- attribute to itself. There is deliberately no fallback to
@@ -262,26 +292,59 @@ function M.scan_session_jobs(opts)
     return list
   end
 
+  local owned = {}
+  for i = 1, #ids do
+    owned[ids[i]] = true
+  end
+
   local seen = {}
+  local function absorb(jobs)
+    for _, row in ipairs(jobs) do
+      local id = type(row) == "table" and row.id or nil
+      if id ~= nil and not seen[id] and is_running(row) then
+        seen[id] = true
+        list[#list + 1] = {
+          kind = "job",
+          pid = tonumber(row.pid),
+          command = row.command or row.name or ("job " .. tostring(id)),
+          task = row.task or opts.task_id,
+        }
+        -- Name first, stop after: the report must not depend on the kill.
+        if type(stop) == "function" then
+          pcall(stop, id)
+        end
+      end
+    end
+  end
+
+  -- First shape: the host lists a session's jobs by id. A plugin/task job never
+  -- carries the `MakiId` that `joblist` parses its argument as, though, so on
+  -- the real API this path returns `nil, err` -- which is why the run must not
+  -- treat "no listing" as "no survivor".
+  local listed_by_id = false
   for i = 1, #ids do
     local ok, jobs = pcall(joblist, ids[i])
     if ok and type(jobs) == "table" then
+      listed_by_id = true
+      absorb(jobs)
+    end
+  end
+
+  -- Second shape: list every job and keep the rows whose `session` is one this
+  -- run opened. The row's `session` field is the real owner of a job, so a
+  -- survivor is still named against a host that cannot address jobs by session
+  -- id; a row of a sibling's session is never touched.
+  if not listed_by_id then
+    local ok, jobs = pcall(joblist)
+    if ok and type(jobs) == "table" then
+      local mine = {}
       for _, row in ipairs(jobs) do
-        local id = type(row) == "table" and row.id or nil
-        if id ~= nil and not seen[id] and is_running(row) then
-          seen[id] = true
-          list[#list + 1] = {
-            kind = "job",
-            pid = tonumber(row.pid),
-            command = row.command or row.name or ("job " .. tostring(id)),
-            task = row.task or opts.task_id,
-          }
-          -- Name first, stop after: the report must not depend on the kill.
-          if type(stop) == "function" then
-            pcall(stop, id)
-          end
+        local session = row_session(row)
+        if session and owned[session] then
+          mine[#mine + 1] = row
         end
       end
+      absorb(mine)
     end
   end
   return list

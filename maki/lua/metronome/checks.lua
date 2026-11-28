@@ -101,11 +101,21 @@ local function env_prefix(check, state_home)
   return prefix
 end
 
+-- How many lines of a helper's streams maki may keep. `jobstart` defaults to
+-- DEFAULT_TAIL (20) lines per stream and caps `tail` at 1024; `jobwait` and
+-- `jobinfo` hand back only that tail plus a `truncated` flag. A `ps -e` table is
+-- easily longer than 20 rows on a host running sixteen tasks, so a helper
+-- started without an explicit tail would give the reaper the LAST rows of the
+-- table. That is a blind reader silently vouching for a drain it never verified
+-- (see `process_table`), so every helper asks for the largest tail the host
+-- allows, and a table the host still had to truncate is refused.
+local MAX_TAIL_LINES = 1024
+
 -- jobstart raises (rather than returning nil) when there is no active task to
 -- own the job, which happens at plugin top level. Retrying with a plugin scope
 -- keeps the same code usable from a tool handler and from a test.
 local function spawn(argv, cwd)
-  local job_opts = { cwd = cwd }
+  local job_opts = { cwd = cwd, tail = MAX_TAIL_LINES }
   local ok_start, job, err = pcall(maki.fn.jobstart, argv, job_opts)
   if not ok_start then
     err = job
@@ -130,11 +140,13 @@ end
 -- helper that cannot be started or does not answer is reported as nil: the
 -- reaper degrades, it never raises inside a verdict.
 --
--- A helper past its timeout is stopped, not trusted: maki reports a timed out
--- jobwait as a table whose `exit_code` is nil (the same signal checks.run uses
--- to detect a timed out check), so a hung `ps` or `kill` must be recognised by
--- that field -- otherwise it would be handed back as a valid, empty result and
--- the survivor scan would loop on stale output while the helper lingers.
+-- A helper past its timeout is stopped, not trusted: `maki.fn.jobwait` returns
+-- `(nil, "jobwait: timed out")` on timeout -- a nil first value, not a table
+-- with a nil `exit_code` -- so the guarded pcall yields a non-table result and a
+-- hung `ps` or `kill` is recognised by that. A result maki itself flagged as
+-- `truncated` is refused for the same reason: a partially kept stream cannot
+-- prove anything, and handing it back as a valid result would make the survivor
+-- scan loop on a partial process table while the rest of it lingers.
 local function capture(argv, cwd, timeout_ms)
   local job, err = spawn(argv, cwd)
   if not job then
@@ -150,6 +162,9 @@ local function capture(argv, cwd, timeout_ms)
       return nil, tostring(result)
     end
     return nil, "helper timed out: " .. table.concat(argv, " ")
+  end
+  if result.truncated then
+    return nil, "helper output was truncated: " .. table.concat(argv, " ")
   end
   return result
 end
@@ -417,7 +432,10 @@ end
 -- `ps` that is missing, broken or hung cannot prove that nothing survived, and
 -- returning an empty list for it would turn the reaper green on a host where it
 -- is blind. The error is returned instead, and every caller turns it into an
--- `unreapable` report rather than a clean one.
+-- `unreapable` report rather than a clean one. The same holds for a table maki
+-- truncated (`capture` already refuses those) and for an output that parsed
+-- into no row at all: `ps -e` always describes at least one process, so an
+-- empty parse is a broken reader, never an empty system.
 local function process_table(cwd)
   local result, perr = capture({ "ps", "-e", "-o", "pid=,ppid=,pgid=,stat=,args=" }, cwd, 10000)
   if not result then
@@ -445,8 +463,8 @@ local function process_table(cwd)
       }
     end
   end
-  if parsed == 0 and lines > 0 then
-    return nil, "ps output could not be parsed"
+  if parsed == 0 then
+    return nil, "ps returned no process row (" .. tostring(lines) .. " line(s) read)"
   end
   return list
 end
