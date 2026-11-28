@@ -164,6 +164,7 @@ An intention that qualifies into several tasks goes through an epic branch, and 
 | --- | --- | --- | --- |
 | `variants` | integer, 1–3 | `1` | Best-of-N: run the task N times and keep the best diff. |
 | `stall_minutes` | integer | `20` | An active task with no progress for this long is stale. |
+| `drain_guard_minutes` | integer, ≥ 1 | `5` | How long a drain pass may hold its flag without progress before the one-shot watchdog reclaims it (logging `stale drain reclaimed after Ns`), marks pilotless `running` tasks stalled and re-launches one drain pass. |
 
 ## `[limits]`
 
@@ -235,6 +236,7 @@ plan_file = "deploy.md"
 [quality]
 variants = 1
 stall_minutes = 20
+drain_guard_minutes = 5
 
 [limits]
 max_task_cost_usd = 5.0

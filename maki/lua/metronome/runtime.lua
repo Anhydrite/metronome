@@ -396,6 +396,8 @@ local function normalize_init(input, paths, current)
     quality = {
       variants = as_number(pick(flat, current_quality, "quality.variants", 1), 1),
       stall_minutes = as_number(pick(flat, current_quality, "quality.stall_minutes", 20), 20),
+      drain_guard_minutes = as_number(
+        pick(flat, current_quality, "quality.drain_guard_minutes", 5), 5),
     },
     limits = {
       max_task_cost_usd = as_number(pick(flat, current_limits, "limits.max_task_cost_usd", 5.0), 5.0),
@@ -472,6 +474,7 @@ local function render_config(answers)
   lines[#lines + 1] = "[quality]"
   lines[#lines + 1] = "variants = " .. s(quality.variants or 1)
   lines[#lines + 1] = "stall_minutes = " .. s(quality.stall_minutes or 20)
+  lines[#lines + 1] = "drain_guard_minutes = " .. s(quality.drain_guard_minutes or 5)
   lines[#lines + 1] = ""
   lines[#lines + 1] = "[limits]"
   lines[#lines + 1] = "max_task_cost_usd = " .. s(limits.max_task_cost_usd or 5.0)
@@ -2405,6 +2408,20 @@ function M.new(deps)
     return fn()
   end
 
+  -- Epoch milliseconds for the drain watchdog. The host clock is the default,
+  -- `deps.now` is the injectable seam: a test can move time forward instead of
+  -- sleeping, and every age the watchdog compares comes from this one clock.
+  local function now_ms()
+    if type(deps.now) == "function" then
+      local called, value = pcall(deps.now)
+      value = called and tonumber(value) or nil
+      if value then
+        return value
+      end
+    end
+    return os.time() * 1000
+  end
+
   -- Run `fn` after `ms` milliseconds, off the caller's turn. The host seam is
   -- `deps.defer` (tests), then `maki.defer_fn`; nil means no timer is available
   -- and the caller falls back to an immediate, still bounded, action.
@@ -2416,6 +2433,31 @@ function M.new(deps)
       return nil
     end
     local ok, handle = pcall(defer, fn, ms)
+    if not ok then
+      return nil
+    end
+    return handle or true
+  end
+
+  -- The watchdog timer path. `deps.defer_watchdog` is the dedicated seam: a
+  -- test that counts retry backoffs in `deps.defer` must not see the watchdog's
+  -- timer entries, and a test that owns the watchdog timer fires it by hand.
+  -- Without it the host timer (`maki.defer_fn`) is used, so the watchdog is one
+  -- one-shot host timer in production either way. It deliberately does not fall
+  -- through to `deps.defer`: that queue belongs to retry backoffs, and a drain
+  -- pass must never be mistaken for one of them.
+  local function watchdog_defer(fn, ms)
+    if type(deps.defer_watchdog) == "function" then
+      local called, handle = pcall(deps.defer_watchdog, fn, ms)
+      if not called then
+        return nil
+      end
+      return handle or true
+    end
+    if type(maki.defer_fn) ~= "function" then
+      return nil
+    end
+    local ok, handle = pcall(maki.defer_fn, fn, ms)
     if not ok then
       return nil
     end
@@ -2827,10 +2869,32 @@ function M.new(deps)
 
   -- Scheduler state. Declared here, before `after_questions`, so the drain and
   -- a task finishing in its own spawn share the same upvalues.
+  --
+  -- `scheduler_running` is the exclusion flag, but it is never a bare boolean:
+  -- `scheduler_pass_since` carries the epoch-ms start of the pass that owns it,
+  -- so an abandoned pass has a computable age and the watchdog can reclaim it.
+  -- `scheduler_claim` is the token of the current claim: a pass that was
+  -- reclaimed while it was suspended sees a different token and stands down
+  -- instead of running beside its replacement.
   local scheduler_running = false
+  local scheduler_pass_since = nil
+  local scheduler_claim = nil
+  local scheduler_executing = false
+  local scheduler_last_pass_at = now_ms()
   local scheduler_dirty = false
   local scheduler_job = nil
   local scheduler_extra = {}
+
+  -- Drain watchdog bounds. The guard delay itself is `quality.drain_guard_minutes`
+  -- (config); these are the internal, bounded fallbacks and backoff caps, so a
+  -- missing or invalid config never makes the watchdog fail.
+  local DRAIN_GUARD_FALLBACK_MINUTES = 5
+  local DRAIN_GUARD_BACKOFF_CAP = 8
+  local DRAIN_RECOVERY_MAX = 3
+  local watchdog_armed = false
+  local watchdog_handle = nil
+  local watchdog_fires = 0
+  local drain_recoveries = {}
 
   -- One handle per task in flight. Stopping a task means cancelling its spawn,
   -- not only moving its status: the session it opened has to die too.
@@ -3135,6 +3199,203 @@ function M.new(deps)
       return true
     end
     return nil, "the state module cannot persist a slot wait"
+  end
+
+  -- Drain watchdog ------------------------------------------------------------
+  --
+  -- A drain pass is a coroutine spawned by the host. If the host kills it
+  -- (turn end, agent reload, a kill) while it holds `scheduler_running`, the
+  -- queue freezes for good: `run_pending` returns at the flag forever and no
+  -- line explains it. The watchdog makes that state recoverable with a single
+  -- one-shot deferred timer. It never loops and never suspends a coroutine: it
+  -- is re-armed only by a fire that had work to examine, and it stops arming
+  -- entirely once the queue is empty.
+
+  -- The guard delay in milliseconds. `quality.drain_guard_minutes` is the
+  -- setting; a missing or invalid value falls back to the bounded constant, so
+  -- the watchdog can never fail because of the config.
+  local function drain_guard_ms(cfg)
+    local quality = type(cfg) == "table" and type(cfg.quality) == "table" and cfg.quality or nil
+    local minutes = quality and tonumber(quality.drain_guard_minutes) or nil
+    if not minutes or minutes < 1 then
+      minutes = DRAIN_GUARD_FALLBACK_MINUTES
+    end
+    return minutes * 60 * 1000
+  end
+
+  -- Is there work the drain owes a pass for? `scheduler_dirty` and a non-empty
+  -- extra queue are direct; otherwise an active task idle past `stall_minutes`
+  -- is work too, because a dead drain leaves it `running` with no pilot.
+  local function drain_has_work(job)
+    if scheduler_dirty or #scheduler_extra > 0 then
+      return true
+    end
+    if type(job) ~= "table" or type(job.paths) ~= "table" then
+      return false
+    end
+    local cfg = type(job.cfg) == "table" and job.cfg or {}
+    local quality = type(cfg.quality) == "table" and cfg.quality or {}
+    local stall_minutes = tonumber(quality.stall_minutes) or 20
+    if type(deps.pipeline) ~= "table" or type(deps.pipeline.stall) ~= "function" then
+      return false
+    end
+    local called, loaded = pcall(deps.state.load, job.paths.root)
+    if not called or type(loaded) ~= "table" or type(loaded.tasks) ~= "table" then
+      return false
+    end
+    local stalled_ok, stale = pcall(deps.pipeline.stall, loaded.tasks, {
+      stall_minutes = stall_minutes,
+      now = math.floor(now_ms() / 1000),
+    })
+    return stalled_ok and type(stale) == "table" and #stale > 0
+  end
+
+  local function disarm_watchdog()
+    if watchdog_handle ~= nil and type(watchdog_handle) == "table"
+      and type(watchdog_handle.cancel) == "function" then
+      pcall(watchdog_handle.cancel, watchdog_handle)
+    end
+    watchdog_handle = nil
+    watchdog_armed = false
+  end
+
+  local on_watchdog
+
+  -- Arm one one-shot watchdog. `force` arms it even though a pass is in flight,
+  -- which is what a pass does when it takes the flag: its own timer is the only
+  -- thing that can recover it if the host kills the coroutine before it clears
+  -- the flag. Without `force`, a fresh pass in flight already owns recovery and
+  -- no second timer is armed.
+  local function arm_watchdog(force)
+    local job = scheduler_job
+    if type(job) ~= "table" or watchdog_armed then
+      return
+    end
+    if not drain_has_work(job) then
+      return
+    end
+    if scheduler_running and scheduler_pass_since ~= nil and not force then
+      return
+    end
+    local guard = drain_guard_ms(job.cfg)
+    -- Minimum interval plus bounded backoff: never a hot loop, never an
+    -- unbounded delay.
+    local factor = 2 ^ math.min(watchdog_fires, 3)
+    local delay = math.min(guard * factor, guard * DRAIN_GUARD_BACKOFF_CAP)
+    local handle = watchdog_defer(function()
+      on_watchdog(job)
+    end, delay)
+    if handle ~= nil then
+      watchdog_armed = true
+      watchdog_handle = handle
+    end
+  end
+
+  -- The state `mark_stalled` sees, with every task that still has a live spawn
+  -- handle filtered out. A stale verdict is never decided on a bare liveness
+  -- timer: a model turn legitimately outlives `stall_minutes`, and marking a
+  -- task whose pilot is still working would create a second pilot for one
+  -- worktree.
+  local function pilotless_state()
+    return {
+      load = function(root)
+        local loaded = deps.state.load(root)
+        if type(loaded) ~= "table" then
+          return loaded
+        end
+        local tasks = {}
+        for id, task in pairs(loaded.tasks or {}) do
+          if task_handles[id] == nil then
+            tasks[id] = task
+          end
+        end
+        return { tasks = tasks }
+      end,
+      transition = deps.state.transition,
+      set_fields = deps.state.set_fields,
+    }
+  end
+
+  -- A reclaimed drain leaves `running` tasks with no pilot. Mark them `stalled`
+  -- through the existing detector, then hand them back to the drain exactly
+  -- like `metronome_retry` does (a persisted slot wait), with a bounded retry
+  -- budget so a durably broken environment does not loop.
+  local function recover_stalled(job)
+    local cfg = type(job.cfg) == "table" and job.cfg or {}
+    local quality = type(cfg.quality) == "table" and cfg.quality or {}
+    local stall_minutes = tonumber(quality.stall_minutes) or 20
+    local called, applied = pcall(deps.pipeline.mark_stalled, pilotless_state(), job.paths.root, {
+      stall_minutes = stall_minutes,
+      now = math.floor(now_ms() / 1000),
+      apply = true,
+    })
+    if not called or type(applied) ~= "table" then
+      log(job.paths, "reclaimed drain could not run stall detection: " .. tostring(applied))
+      return
+    end
+    for _, item in ipairs(applied) do
+      local id = type(item) == "table" and item.id or nil
+      if id and item.error == nil and task_handles[id] == nil then
+        drain_recoveries[id] = (drain_recoveries[id] or 0) + 1
+        if drain_recoveries[id] > DRAIN_RECOVERY_MAX then
+          log(job.paths, string.format(
+            "task %s: stalled by a reclaimed drain, retry budget spent (%d)",
+            tostring(id), DRAIN_RECOVERY_MAX))
+        else
+          local marked = mark_slot_wait(job.paths, id, "requeued after a reclaimed drain")
+          if marked then
+            log(job.paths, string.format(
+              "task %s: stalled by a reclaimed drain (idle %ss), requeued for dispatch",
+              tostring(id), tostring(item.idle_secs or "?")))
+          end
+        end
+      end
+    end
+  end
+
+  -- One watchdog fire. It never dispatches: it either reclaims a stale flag and
+  -- re-launches exactly one drain, logs that work waits with no pass, or stands
+  -- down on a fresh pass or an empty queue.
+  on_watchdog = function(job)
+    watchdog_armed = false
+    watchdog_handle = nil
+    if watchdog_fires < 8 then
+      watchdog_fires = watchdog_fires + 1
+    end
+    local now = now_ms()
+    local guard = drain_guard_ms(job.cfg)
+    if scheduler_running and scheduler_pass_since ~= nil then
+      local age = now - scheduler_pass_since
+      if age >= guard and drain_has_work(job) then
+        log(job.paths, string.format("stale drain reclaimed after %ds",
+          math.floor(age / 1000)))
+        -- Release the flag before anything else, so the pass below can claim it.
+        scheduler_running = false
+        scheduler_pass_since = nil
+        scheduler_claim = nil
+        scheduler_executing = false
+        recover_stalled(job)
+        -- The drain stays the single dispatch authority: the watchdog only
+        -- restarts it, it never starts a task itself.
+        runtime.run_pending()
+        return
+      end
+      -- A fresh pass in flight: its own timer still guards it.
+      arm_watchdog(true)
+      return
+    end
+    if drain_has_work(job) then
+      local since = scheduler_last_pass_at or now
+      local idle = now - since
+      if idle >= guard then
+        log(job.paths, string.format("work pending, no drain pass for %ds",
+          math.floor(idle / 1000)))
+        runtime.run_pending()
+        return
+      end
+      arm_watchdog(true)
+    end
+    -- Empty queue, or a pass ran within the guard: arm nothing, do not spin.
   end
 
   -- Why a task is not running, in words a human can act on. Computed from the
@@ -3489,9 +3750,26 @@ function M.new(deps)
     -- ("Luau VM is suspended while GC is running"). A one-shot task per burst
     -- of work has no idle suspended coroutine.
     if not scheduler_running then
+      -- Claim the pass here, with its start timestamp, *before* spawning the
+      -- drain: if the host kills the spawned coroutine before `run_pending`
+      -- even starts, the flag still carries the claim and the watchdog can
+      -- reclaim it. The token lets a reclaimed pass stand down if it ever
+      -- resumes.
+      local token = {}
+      scheduler_claim = token
+      scheduler_running = true
+      scheduler_pass_since = now_ms()
+      arm_watchdog(true)
       spawn(function()
-        pcall(runtime.run_pending)
+        pcall(runtime.run_pending, token)
       end)
+    else
+      -- A pass is already claimed. Leave it alone while it is fresh; if it is
+      -- already past the guard, make sure a watchdog is armed so this new work
+      -- cannot wait forever behind a dead flag.
+      local stale = scheduler_pass_since ~= nil
+        and (now_ms() - scheduler_pass_since) >= drain_guard_ms(cfg)
+      arm_watchdog(stale)
     end
   end
 
@@ -4054,11 +4332,38 @@ function M.new(deps)
     return (scheduler_dirty or #scheduler_extra > 0) and not scheduler_running
   end
 
-  function runtime.run_pending()
-    if scheduler_running or not scheduler_job then
+  function runtime.run_pending(claim)
+    if not scheduler_job then
       return
     end
-    scheduler_running = true
+    if claim ~= nil then
+      -- A spawn claimed before it was started. If a watchdog reclaimed that
+      -- claim while the spawn was suspended, it is no longer ours: stand down
+      -- instead of running a second pass beside the new one.
+      if scheduler_claim ~= claim then
+        return
+      end
+    elseif scheduler_running and scheduler_executing then
+      -- A pass is actually running the loop; the caller must not start a
+      -- second one.
+      return
+    else
+      -- A direct call (`start_pending`, a redrain, the quarantine repoll) or a
+      -- caller draining right after `schedule_job` claimed but before its spawn
+      -- ran. Adopt the claim, give it a fresh token, and arm the watchdog that
+      -- can recover it if the host kills it.
+      claim = {}
+      scheduler_claim = claim
+      scheduler_running = true
+      if scheduler_pass_since == nil then
+        scheduler_pass_since = now_ms()
+      end
+      arm_watchdog(true)
+    end
+    if scheduler_pass_since == nil then
+      scheduler_pass_since = now_ms()
+    end
+    scheduler_executing = true
     local job = scheduler_job
     -- Set when the last pass left a task quarantined: a clean pass must be
     -- reached without a new submit, so one more pass is armed once the drain has
@@ -4097,7 +4402,23 @@ function M.new(deps)
         end
       end
     end)
-    scheduler_running = false
+    -- Release the flag and its timestamp on *every* exit path, including the
+    -- pcall failure below. Only the pass that still owns the claim does so: a
+    -- reclaimed pass must not clear the flag its replacement now holds.
+    if scheduler_claim == claim then
+      scheduler_executing = false
+      scheduler_running = false
+      scheduler_pass_since = nil
+      scheduler_claim = nil
+      scheduler_last_pass_at = now_ms()
+      watchdog_fires = 0
+      disarm_watchdog()
+      -- Work left behind by an early exit gets a fresh timer, so a freeze is
+      -- never silent and is retried within the bounded guard.
+      if drain_has_work(job) then
+        arm_watchdog(true)
+      end
+    end
     if not ok then
       log(job.paths, "background scheduler error: " .. tostring(err))
     end
@@ -5544,6 +5865,17 @@ function M.new(deps)
         end
       end
     end
+    -- A resume is the repair path: `/metronome resume` and the auto-resume
+    -- after `/reload` must not leave a drain flag a dead host left behind. Reset
+    -- the flag and its timestamp, drop any stale watchdog, and arm exactly one
+    -- pass below so the queue starts moving again with no second /reload.
+    scheduler_running = false
+    scheduler_pass_since = nil
+    scheduler_claim = nil
+    scheduler_executing = false
+    scheduler_last_pass_at = now_ms()
+    watchdog_fires = 0
+    disarm_watchdog()
     -- Always drain after a resume, even when no task was active: a task that
     -- was queued (`ready`) when the host died has no session to revive, and
     -- without a drain it would wait for the next submit to be noticed.
