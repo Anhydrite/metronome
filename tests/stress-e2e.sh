@@ -264,17 +264,47 @@ while read -r kind num id state; do
     || fail "TASK $id: the reported task never appears in the merge journal"
 done <"$prs"
 
-# Every merge must match a create for the same PR number and the same task.
+# Every merge must match a create for the same PR number and the same task, and
+# every created PR must really have been merged: an extra create with no merge is
+# residue the merge journal alone would hide.
 awk '$1 == "pr" && $2 == "create" { created[$4] = $3; next }
   $1 == "pr" && $2 == "merge" {
     n = $4
     if (created[n] != $3) {
       print "FAIL: TASK " $3 ": PR " n " merged but created for " (created[n] == "" ? "nobody" : created[n]); bad = 1
     }
+    merged[n] = 1
   }
-  END { exit bad ? 1 : 0 }' "$calls" >&2 \
-  || fail "a merged PR does not match its create call in the fake gh journal"
-ok "fake gh: $merged_tasks merged tasks / $merged_numbers distinct PRs, each create matched"
+  END {
+    for (n in created) {
+      if (!(n in merged)) {
+        print "FAIL: TASK " created[n] ": PR " n " was created but never merged (residue)"; bad = 1
+      }
+    }
+    exit bad ? 1 : 0
+  }' "$calls" >&2 \
+  || fail "a merged PR does not match its create call, or a created PR was never merged"
+
+# Exactly one PR create per task, no retries or stray creations.
+created_calls="$(awk '$1 == "pr" && $2 == "create"' "$calls" | wc -l | tr -d ' ')"
+[[ "$created_calls" -eq "$TASKS" ]] \
+  || fail "the fake gh recorded $created_calls PR create calls, expected exactly $TASKS"
+
+# No OPEN or leftover PR state may survive: every persisted PR must be MERGED,
+# and there must be exactly one state file per task.
+shopt -s nullglob
+state_files=0
+for f in "$evidence"/gh-state/*.state; do
+  n="$(basename "$f" .state)"
+  st="$(cat "$f")"
+  [[ "$st" == "MERGED" ]] \
+    || fail "PR #$n was left '$st' (not MERGED): an unmerged pull request remains"
+  state_files=$((state_files + 1))
+done
+shopt -u nullglob
+[[ "$state_files" -eq "$TASKS" ]] \
+  || fail "the fake gh persisted $state_files PR state files, expected exactly $TASKS"
+ok "fake gh: $merged_tasks merged tasks / $merged_numbers distinct PRs, $created_calls creates, $state_files states all MERGED"
 
 # --- Green base after every merge ---------------------------------------------
 
