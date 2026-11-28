@@ -2377,11 +2377,11 @@ function M.new(deps)
   -- ones is retried with a backoff while its budget is not spent (a red check, a
   -- conflict and an unknown included — their retry re-runs the step that repairs
   -- them), and only a spent budget escalates, with the cause, the remedy and the
-  -- attempts/max count. `unified = true` is kept in the table for the callers that
-  -- read it; the policy has no other variant.
+  -- attempts/max count. There is no other variant, so the options carry no
+  -- "unified" flag: `recover.decide` and `recover.policy` are the same decision.
   recover_opts = function(cfg)
     local section = type(cfg) == "table" and type(cfg.recover) == "table" and cfg.recover or nil
-    local out = { unified = true }
+    local out = {}
     if section then
       out.max_attempts = tonumber(section.max_attempts)
       out.backoff_base_secs = tonumber(section.backoff_base_secs)
@@ -2416,7 +2416,7 @@ function M.new(deps)
     decision = type(decision) == "table" and decision or {}
     local recover = recover_module()
     if recover and type(recover.describe) == "function" then
-      local ok, line = pcall(recover.describe, failure, { unified = true })
+      local ok, line = pcall(recover.describe, failure)
       if ok and type(line) == "string" and line ~= "" then
         -- `describe` recomputes the decision with the module's defaults; the
         -- runtime's decision may differ (project bounds, `auto_retry = false`),
