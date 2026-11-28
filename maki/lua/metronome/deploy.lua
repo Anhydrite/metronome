@@ -13,6 +13,10 @@
 
 local M = {}
 
+-- The note recorded when a deploy is refused for want of confirmation. It is
+-- exported so the runtime and its tests name the wait exactly the same way.
+M.CONFIRMATION_NOTE = "deploy awaiting confirmation"
+
 local fs = maki.fs
 
 local function trim(s)
@@ -449,8 +453,17 @@ local function run_impl(opts)
   end
 
   -- Confirmation comes before any state move and before the runner: an
-  -- unconfirmed deploy must leave the journal exactly as it found it.
+  -- unconfirmed deploy leaves the task in `merged`. The wait itself is
+  -- journaled, so a human can see that a deploy is owed and blocked on them,
+  -- not just a merged task with no trace of what happened next.
   if opts.confirm ~= false and opts.confirmed ~= true then
+    if type(state) == "table" and type(state.append) == "function" then
+      pcall(state.append, root, {
+        kind = "note",
+        task_id = id,
+        text = M.CONFIRMATION_NOTE,
+      })
+    end
     return { ok = false, needs_confirmation = true, task_id = id, plan = plan }
   end
 
