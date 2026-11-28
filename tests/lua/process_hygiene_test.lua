@@ -375,7 +375,7 @@ return function()
   -- runner.run scans for survivors by default, scoped to its own session -----
   --
   -- Without an injected scan the end of a run asks maki for the jobs of the
-  -- session it owned. A job still running there is named (pid, command, task)
+  -- session it opened. A job still running there is named (pid, command, task)
   -- and stopped; an exited one is not a survivor. Production therefore detects
   -- an orphan instead of only a test that injects one.
 
@@ -384,9 +384,10 @@ return function()
     role = "implementer",
     task_id = "T-20261128-h7",
     prompt = "do it",
-    ctx = { session = "sess-h7" },
+    ctx = { session = "sess-h7-shared" },
     open_session = function()
       return {
+        id = function() return "sess-h7-own" end,
         close = function() end,
         prompt = function() return { text = "done" } end,
       }
@@ -404,7 +405,7 @@ return function()
   has(default_scan_run.error, "4321", "the default scan names the surviving pid")
   has(default_scan_run.error, "sleep 77", "the default scan names the surviving command")
   has(default_scan_run.error, "T-20261128-h7", "the default scan names the task")
-  eq(listed[1], "sess-h7", "the scan is scoped to the run's own session")
+  eq(listed[1], "sess-h7-own", "the scan is scoped to the session the run opened")
   eq(stopped[1], 7, "the surviving job is stopped after being named")
   eq(#stopped, 1, "an exited job is not a survivor")
 
@@ -415,6 +416,7 @@ return function()
     ctx = { session = "sess-h8" },
     open_session = function()
       return {
+        id = function() return "sess-h8-own" end,
         close = function() end,
         prompt = function() return { text = "done" } end,
       }
@@ -422,6 +424,60 @@ return function()
     joblist = function() return {} end,
   })
   eq(clean_scan.ok, true, "an empty session scan leaves a green run green")
+
+  -- The shared ctx session is never scanned ---------------------------------
+  --
+  -- `background_ctx` gives every task of a parallel run the same `ctx.session`,
+  -- and every role request forwards it unchanged. A task that finished must not
+  -- `joblist` (let alone `jobstop`) that session, or it would stop its
+  -- siblings' running jobs and turn a green 16-way run red.
+
+  local siblings_listed, siblings_stopped = 0, 0
+  local sibling_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h10",
+    prompt = "do it",
+    ctx = { session = "sess-shared-16" },
+    open_session = function()
+      return {
+        -- A session opened on the shared chat id may well report it back: the
+        -- jobs of that id are still not attributable to this task.
+        id = function() return "sess-shared-16" end,
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    joblist = function()
+      siblings_listed = siblings_listed + 1
+      return { { id = 11, pid = 5555, command = "sleep 60", status = "running" } }
+    end,
+    jobstop = function() siblings_stopped = siblings_stopped + 1 end,
+  })
+  eq(sibling_run.ok, true, "a task does not fail on a sibling's shared-session job")
+  eq(siblings_listed, 0, "the shared ctx session is never listed")
+  eq(siblings_stopped, 0, "the shared ctx session's jobs are never stopped")
+
+  local anonymous_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h11",
+    prompt = "do it",
+    ctx = { session = "sess-shared-anon" },
+    open_session = function()
+      -- A session that reports no id at all: nothing can be attributed to it.
+      return {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    joblist = function()
+      siblings_listed = siblings_listed + 1
+      return { { id = 12, pid = 5556, command = "sleep 61", status = "running" } }
+    end,
+    jobstop = function() siblings_stopped = siblings_stopped + 1 end,
+  })
+  eq(anonymous_run.ok, true, "an id-less session keeps the run green")
+  eq(siblings_listed, 0, "an id-less run falls back to the ctx session for nothing")
+  eq(siblings_stopped, 0, "an id-less run stops no job")
 
   -- An escapee is drained on the success and ordinary-failure paths too ------
   --

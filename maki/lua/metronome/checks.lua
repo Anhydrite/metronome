@@ -228,33 +228,55 @@ local job_seq = 0
 -- appear early in the wrapper's command line. Returns `(files, err)`: a check
 -- whose process state cannot be recorded cannot be drained, and must not be
 -- started.
-local function scratch_files(cwd, state_home)
-  local base = state_home
-  if not is_non_empty(base) then
-    local ok_dir, dir = pcall(function()
-      return maki.env.state_dir()
-    end)
-    if ok_dir and is_non_empty(dir) then
-      base = dir
-    end
+--
+-- The worktree is never used as a base: a `checks-pids` directory there would
+-- be visible to a check that walks the tree and to a later commit, and a crash
+-- before removal would leave git residue. Without a state home the files go
+-- under the OS temp directory, in a directory private to the check and removed
+-- with them (`files.dir`, deleted by `remove_scratch`).
+local function scratch_base(state_home)
+  if is_non_empty(state_home) then
+    return state_home, false
   end
-  if not is_non_empty(base) then
-    base = cwd
+  local ok_dir, dir = pcall(function()
+    return maki.env.state_dir()
+  end)
+  if ok_dir and is_non_empty(dir) then
+    return dir, false
   end
+  local ok_tmp, tmp = pcall(function()
+    return os.getenv("TMPDIR")
+  end)
+  if not ok_tmp or not is_non_empty(tmp) then
+    tmp = "/tmp"
+  end
+  if not is_non_empty(tmp) then
+    return nil, true
+  end
+  return tmp, true
+end
+
+local function scratch_files(state_home)
+  local base, private = scratch_base(state_home)
   if not is_non_empty(base) then
     return nil, "no state directory to record the check's process state in"
-  end
-
-  local dir = fs.joinpath(base, PID_DIR)
-  local made, mkerr = fs.mkdir(dir, { parents = true })
-  if not made then
-    return nil, "cannot create " .. tostring(dir) .. ": " .. tostring(mkerr)
   end
 
   job_seq = job_seq + 1
   -- Three independent components (wall clock, in-process sequence, table
   -- address) so two maki processes sharing a state dir never collide.
   local unique = tostring({}):gsub("[^%w]", "")
+  local dir = fs.joinpath(base, PID_DIR)
+  if private then
+    -- One directory per check outside the worktree, so removing the files can
+    -- remove the directory with them and nothing is left even on a crash path.
+    dir = fs.joinpath(base, PID_DIR .. "-" .. unique)
+  end
+  local made, mkerr = fs.mkdir(dir, { parents = true })
+  if not made then
+    return nil, "cannot create " .. tostring(dir) .. ": " .. tostring(mkerr)
+  end
+
   local stem = fs.joinpath(dir, string.format(
     "%d-%d-%d-%s",
     os.time(),
@@ -263,6 +285,7 @@ local function scratch_files(cwd, state_home)
     unique
   ))
   return {
+    dir = private and dir or nil,
     stem = stem,
     leader = stem .. ".pid",
     status = stem .. ".status",
@@ -280,6 +303,11 @@ local function remove_scratch(files)
     if is_non_empty(files[key]) then
       pcall(fs.rm, files[key])
     end
+  end
+  -- A private directory goes away with its files: no residue for a later
+  -- commit or a tree-walking check to pick up.
+  if is_non_empty(files.dir) then
+    pcall(fs.rm, files.dir, { recursive = true })
   end
 end
 
@@ -322,7 +350,7 @@ local function start(check, cwd, state_home, opts)
   opts = type(opts) == "table" and opts or {}
   local prefix = env_prefix(check, state_home)
 
-  local files, ferr = scratch_files(cwd, state_home)
+  local files, ferr = scratch_files(state_home)
   if not files then
     return nil, "cannot record the check's process state: " .. tostring(ferr)
   end
@@ -950,6 +978,13 @@ local function await(job, files, timeout_ms)
       return code, false, nil
     end
     if remaining <= 0 then
+      -- The wrapper may have written its status between the last read and the
+      -- budget running out: re-read once before declaring a timeout, so a
+      -- check that completed on the boundary is never reported as timed out.
+      code = read_status(files)
+      if code ~= nil then
+        return code, false, nil
+      end
       return nil, true, nil
     end
     local slice = remaining < 50 and remaining or 50

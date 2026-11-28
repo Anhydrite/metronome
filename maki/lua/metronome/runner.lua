@@ -113,9 +113,11 @@ M._default_tools = default_tools
 --     `runner.run` defaults to `M.scan_session_jobs`, which asks maki for the
 --     jobs of the session this run owned (`maki.fn.joblist(sid)`) and reports
 --     the ones still running. That filter is what makes the scan safe in a
---     parallel pipeline: another task's jobs live in another session, and
---     plugin/task jobs carry no session at all, so a 16-way run never blames a
---     sibling's child for its own leak. A bare global process scan would.
+--     parallel pipeline: only a session id the RUN opened is scanned, never the
+--     one its ctx names, because in the pipeline every task shares that id
+--     (`runtime.lua`'s `background_ctx` reuses the orchestrator's session and
+--     every role request forwards it unchanged). Scanning the shared id would
+--     `jobstop` a sibling task's running jobs and fail a clean 16-way run.
 --
 -- Returns `{ ok, closed, survivors }` where every survivor is named by pid,
 -- command and task, plus the class that found it (`kind`).
@@ -160,11 +162,35 @@ local function is_running(row)
   return false
 end
 
--- The session ids a run can be attributed to: the one its ctx names (a
--- background ctx is `{ session = sid }`) and the one the opened session reports
--- (`id()` or an `id` field). Only non-empty ids are kept: an empty filter would
--- list every job this plugin can see, including a sibling task's.
-local function session_ids_of(ctx, sessions)
+-- The session ids that belong to THIS run: only the ones an opened session
+-- reports (`id()` or an `id` field), never `opts.ctx.session`.
+--
+-- In the parallel pipeline `ctx.session` is shared by every task: `background_ctx`
+-- reuses the orchestrator's session id and every role request forwards it
+-- unchanged (`ctx = opts.ctx` in implement/review/qualify, `ctx = request.ctx
+-- or opts.ctx` in the real_runner). A scan scoped to it would `joblist` the
+-- jobs of every sibling task and `jobstop` the ones still running, so one task
+-- finishing would stop another's work and turn a green 16-way run red. Only
+-- the ids the sessions this run opened report are attributable; when they are
+-- empty (a session that cannot report an id, or one opened on the shared ctx
+-- id) the scan reports nothing rather than guessing. A bare global process
+-- scan would be worse still.
+local function owned_session_ids(ctx, sessions)
+  -- The ctx id is shared by every task of the pipeline: an opened session that
+  -- reports it back does not make its jobs attributable to this run.
+  local shared = {}
+  if type(ctx) == "table" then
+    for _, key in ipairs({ "session", "session_id" }) do
+      local value = ctx[key]
+      if type(value) == "number" then
+        value = tostring(value)
+      end
+      if type(value) == "string" and value ~= "" then
+        shared[value] = true
+      end
+    end
+  end
+
   local ids, seen = {}, {}
   local function add(value)
     local id = value
@@ -178,16 +204,12 @@ local function session_ids_of(ctx, sessions)
     if type(id) == "number" then
       id = tostring(id)
     end
-    if type(id) == "string" and id ~= "" and not seen[id] then
+    if type(id) == "string" and id ~= "" and not seen[id] and not shared[id] then
       seen[id] = true
       ids[#ids + 1] = id
     end
   end
 
-  if type(ctx) == "table" then
-    add(ctx.session)
-    add(ctx.session_id)
-  end
   for i = 1, #(sessions or {}) do
     local session = sessions[i]
     if type(session) == "table" then
@@ -214,6 +236,9 @@ end
 -- report an id would otherwise scan whatever session happens to be current --
 -- the orchestrator's, or a sibling consumer's -- and `jobstop` every running
 -- job found there, failing a clean run and stopping unrelated background work.
+-- For the same reason an id shared by the whole parallel pipeline (the ctx's
+-- `session`) must never be passed here: `owned_session_ids` only yields the
+-- ids the sessions this run opened report.
 function M.scan_session_jobs(opts)
   opts = type(opts) == "table" and opts or {}
   local list = {}
@@ -390,13 +415,14 @@ function M.run(opts)
 
   -- The single exit of every path: scan for what outlived the run, attach the
   -- draining report, and never let a green run hide an orphan. The default
-  -- scan is the run's own sessions, so production detects survivors instead of
-  -- only tests injecting one.
+  -- scan is scoped to the sessions this run actually opened -- never to the
+  -- ctx's (shared) session -- so production detects its own survivors without
+  -- ever stopping a sibling task's jobs.
   local function finish(fields)
     local scanned = M.reap({
       task_id = task_id,
       scan = opts.scan_survivors or M.scan_session_jobs,
-      session_ids = session_ids_of(opts.ctx, owned_sessions),
+      session_ids = owned_session_ids(opts.ctx, owned_sessions),
       joblist = opts.joblist,
       jobstop = opts.jobstop,
     })
