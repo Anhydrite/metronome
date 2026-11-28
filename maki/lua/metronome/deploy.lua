@@ -802,7 +802,17 @@ local function run_impl(opts)
     return { ok = false, error = gerr, task_id = id }
   end
 
-  local plan, perr = M.plan(opts)
+  -- M.run resolves the plan once, so the cleanup can learn the declared ports
+  -- even when the plan raises. Reuse that result instead of calling the
+  -- injected plan a second time (and re-raising, or double-running a side
+  -- effect, on the way in).
+  local plan, perr
+  local cleanup_ctx = type(opts._cleanup) == "table" and opts._cleanup or nil
+  if cleanup_ctx and cleanup_ctx.plan_resolved then
+    plan, perr = cleanup_ctx.plan, cleanup_ctx.plan_error
+  else
+    plan, perr = M.plan(opts)
+  end
   if not plan then
     return { ok = false, error = perr, task_id = id }
   end
@@ -986,11 +996,21 @@ function M.run(opts)
 
   if type(opts.plan) == "string" then
     ctx.plan = opts.plan
+    ctx.plan_resolved = true
   else
     -- The plan is one of the injected calls and may raise; the cleanup below
-    -- must still run, so its failure becomes a missing plan, not a raise.
-    local plan_called, plan = pcall(M.plan, opts)
-    ctx.plan = plan_called and type(plan) == "string" and plan or nil
+    -- must still run, so its failure becomes a missing plan, not a raise. The
+    -- resolved value (or the failure) is handed to run_impl through `_cleanup`
+    -- so the plan is evaluated exactly once.
+    local plan_called, plan, perr = pcall(M.plan, opts)
+    ctx.plan_resolved = true
+    if plan_called and type(plan) == "string" then
+      ctx.plan = plan
+    else
+      ctx.plan = nil
+      ctx.plan_error = plan_called and (perr or "deploy plan is unavailable")
+        or tostring(plan)
+    end
   end
 
   local run_opts = {}
