@@ -157,6 +157,14 @@ return function()
   e.expected = 16
   expect_fail("terminal_outcomes", e, "(missing)", "journal records 2 tasks, expected 16")
 
+  -- A task the harness spawned beyond the declared list is reported, even when
+  -- every declared task is merged: a 17th task in `running` must not slip
+  -- through the declared list's count.
+  e = green()
+  local extra_id = "T-20261128-0017"
+  e.events[#e.events + 1] = { kind = "status", task_id = extra_id, status = "running" }
+  expect_fail("terminal_outcomes", e, extra_id, "beyond the 2 declared")
+
   -- A deployed task is a valid terminal outcome, not a failure.
   e = green()
   e.events[#e.events] = { kind = "status", task_id = IDS[2], status = "deployed" }
@@ -257,6 +265,41 @@ return function()
   e.worktrees = REPO .. "  abc1234 [main]\n/tmp/stray/" .. IDS[2] .. "  def5678 [x]\n"
   expect_fail("git_residue", e, IDS[2], "outside the declared worktree roots")
 
+  -- `git worktree list --porcelain` metadata lines (`HEAD <sha>`, `branch
+  -- <ref>`, `bare`, `detached`, `locked`, `prunable <reason>`) are not worktree
+  -- paths: only `worktree <path>` lines are, so a clean porcelain listing must
+  -- not inject bogus entries like `HEAD`.
+  e = green()
+  e.worktrees = "worktree " .. REPO .. "\nHEAD abc1234\nbranch refs/heads/main\nbare\n"
+  local porcelain_ok, porcelain_diag = A.git_residue(e)
+  eq(porcelain_ok, true, "git_residue: porcelain metadata lines are not worktree paths")
+  eq(porcelain_diag, nil, "git_residue: porcelain metadata lines yield no diagnostic")
+
+  -- A stray worktree in the porcelain form is still caught, past the metadata.
+  e = green()
+  e.worktrees = table.concat({
+    "worktree " .. REPO,
+    "HEAD 0123456789abcdef",
+    "branch refs/heads/main",
+    "worktree " .. WT_ROOT .. "/" .. IDS[1],
+    "HEAD abc1234",
+    "branch refs/heads/" .. IDS[1],
+    "worktree /tmp/stray/" .. IDS[2],
+    "HEAD def5678",
+    "detached",
+    "locked",
+    "prunable gitdir file points to non-existent location",
+  }, "\n")
+  expect_fail("git_residue", e, IDS[2], "outside the declared worktree roots")
+
+  -- A single worktree record (not wrapped in a list) is read as one worktree,
+  -- not flattened into its scalar fields.
+  e = green()
+  e.worktrees = { path = WT_ROOT .. "/" .. IDS[1], head = "abc1234" }
+  local one_wt_ok, one_wt_diag = A.git_residue(e)
+  eq(one_wt_ok, true, "git_residue: a single worktree record is accepted")
+  eq(one_wt_diag, nil, "git_residue: a single worktree record yields no diagnostic")
+
   e = green()
   e.git_status = "UU docs/" .. IDS[1] .. "/file.md\n"
   expect_fail("git_residue", e, IDS[1], "unmerged")
@@ -276,6 +319,20 @@ return function()
   e = green()
   e.children = { 4244 }
   expect_fail("no_orphan_children", e, "(global)", "4244")
+
+  -- A single child record (not wrapped in a list) is read as one child, not
+  -- flattened into its scalar fields.
+  e = green()
+  e.children = { pid = 4246, ppid = 1, cmd = "maki run " .. IDS[1] }
+  expect_fail("no_orphan_children", e, IDS[1], "orphaned")
+
+  -- Without any live set, every ppid is outside the (empty) live set: a
+  -- leftover child with a plausible-looking ppid is still an orphan.
+  e = green()
+  e.self_pid = nil
+  e.live_pids = nil
+  e.children = { { pid = 4245, ppid = 77, cmd = "maki run " .. IDS[2] } }
+  expect_fail("no_orphan_children", e, IDS[2], "orphaned")
 
   -- conflicts_repaired: note journaled, retries under the bound, no escalation -
 

@@ -96,7 +96,10 @@ local function extract_task_id(text)
 end
 
 -- Evidence lists: accept nil, a single value, or a list, so a caller with one
--- worktree or one child does not have to wrap it.
+-- worktree or one child does not have to wrap it. A table is a list when its
+-- first index is set; a map-like table is a single record (e.g. one
+-- `{number=..., state=...}` PR or one `{path=...}` worktree) and must not be
+-- flattened into its scalar fields.
 local function as_list(value)
   if value == nil then
     return {}
@@ -104,14 +107,13 @@ local function as_list(value)
   if type(value) ~= "table" then
     return { value }
   end
-  if value[1] ~= nil or next(value) == nil then
+  if next(value) == nil then
+    return {}
+  end
+  if value[1] ~= nil then
     return value
   end
-  local out = {}
-  for _, v in pairs(value) do
-    out[#out + 1] = v
-  end
-  return out
+  return { value }
 end
 
 local function is_under(path, root)
@@ -238,9 +240,24 @@ function M.terminal_outcomes(evidence)
   evidence = evidence or {}
   local projection = M.projection(evidence)
   local expected = expected_count(evidence)
+  local declared = type(evidence.task_ids) == "table" and #evidence.task_ids > 0
+    and evidence.task_ids or nil
 
-  if type(evidence.task_ids) == "table" then
-    for _, id in ipairs(evidence.task_ids) do
+  if declared then
+    local known = {}
+    for _, id in ipairs(declared) do
+      known[id] = true
+    end
+    -- A task the journal records but the caller never declared is a task the
+    -- harness spawned beyond the scenario; a running 17th task must be named,
+    -- not hidden behind the declared list's count.
+    for _, id in ipairs(projection.order) do
+      if not known[id] then
+        return fail(id, string.format(
+          "journal records a task beyond the %d declared tasks", #declared))
+      end
+    end
+    for _, id in ipairs(declared) do
       if projection.tasks[id] == nil then
         return fail(id, "no journal record (task never reached a terminal status)")
       end
@@ -250,7 +267,7 @@ function M.terminal_outcomes(evidence)
   local ids = declared_ids(evidence, projection)
   if #ids ~= expected then
     local offender = projection.order[expected + 1]
-      or (type(evidence.task_ids) == "table" and evidence.task_ids[expected + 1])
+      or (declared and declared[expected + 1])
       or "(missing)"
     return fail(offender, string.format(
       "journal records %d tasks, expected %d", #ids, expected))
@@ -457,6 +474,18 @@ end
 
 -- `git worktree list` output -> paths -----------------------------------------
 
+-- Porcelain metadata keys: a porcelain listing interleaves `worktree <path>`
+-- with `HEAD <sha>`, `branch <ref>`, `bare`, `detached`, `locked <reason>` and
+-- `prunable <reason>` lines that carry no worktree path.
+local PORCELAIN_KEYS = {
+  HEAD = true,
+  branch = true,
+  bare = true,
+  detached = true,
+  locked = true,
+  prunable = true,
+}
+
 -- Accepts both the human table (`/path  sha [branch]`) and the porcelain form
 -- (`worktree /path`). Blank lines and comments are skipped.
 function M.parse_worktree_list(text)
@@ -465,9 +494,18 @@ function M.parse_worktree_list(text)
     return out
   end
   for line in text:gmatch("[^\r\n]+") do
-    local path = line:match("^worktree%s+(.+)$") or line:match("^(%S+)")
-    if path and path:sub(1, 1) ~= "#" and path ~= "worktree" then
-      out[#out + 1] = path
+    local path = line:match("^worktree%s+(.+)$")
+    if path then
+      if path:sub(1, 1) ~= "#" and path ~= "worktree" then
+        out[#out + 1] = path
+      end
+    else
+      -- Human rows start with the path; porcelain metadata rows start with a
+      -- reserved key and must never be read as a worktree.
+      local first = line:match("^(%S+)")
+      if first and first:sub(1, 1) ~= "#" and not PORCELAIN_KEYS[first] then
+        out[#out + 1] = first
+      end
     end
   end
   return out
@@ -550,8 +588,9 @@ end
 
 -- The evidence is what survives the run: any child still alive is suspect. A
 -- child is orphaned when its parent is gone (ppid 0 or 1, or a ppid outside the
--- live set). A bare pid carries no parentage, so a leftover bare pid is treated
--- as orphaned rather than silently ignored.
+-- live set). With no live set supplied, every ppid is outside it, so a leftover
+-- child is reported rather than silently accepted. A bare pid carries no
+-- parentage, so a leftover bare pid is treated as orphaned rather than ignored.
 function M.no_orphan_children(evidence)
   evidence = evidence or {}
 
@@ -575,7 +614,7 @@ function M.no_orphan_children(evidence)
       orphaned = true
     else
       ppid = tonumber(ppid)
-      orphaned = (ppid == nil or ppid == 0 or ppid == 1 or (next(live) ~= nil and not live[tostring(ppid)]))
+      orphaned = (ppid == nil or ppid == 0 or ppid == 1 or not live[tostring(ppid)])
     end
     if orphaned then
       local label = extract_task_id(cmd) or extract_task_id(tostring(pid)) or "(global)"
