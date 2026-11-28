@@ -12,6 +12,7 @@ return function()
   local state = load_module("state")
   local git = load_module("git")
   local fence = load_module("fence")
+  local checks = load_module("checks")
 
   -- test_dir() empties and recreates the per-test workspace, so two runs (or
   -- two tests) never share a journal, a temporary repository or a worktree.
@@ -188,6 +189,21 @@ return function()
   write_checks(id_checks, false)
   eq(deploy.checks_green(root, id_checks, {}), false, "a red report is not green")
 
+  -- A red report written by checks.write_report is still a red report for the
+  -- guard: the writer adds fields, it does not change the verdict the reader
+  -- gates on.
+  local id_written_red = "T-20261114-dp40"
+  local written_red = checks.write_report(root, id_written_red, {
+    ok = false,
+    rolled_back = false,
+    ran = 1,
+    results = { { command = "false", code = 1, ok = false, stdout = "", stderr = "boom" } },
+    failed = { { command = "false", code = 1, ok = false, stdout = "", stderr = "boom" } },
+  }, { now = "2026-11-14T00:00:00Z" })
+  eq(type(written_red), "string", "the red report was written by checks.write_report")
+  eq(deploy.checks_green(root, id_written_red, {}), false,
+    "a red report written by checks.write_report is not green")
+
   local no_report, nrerr = deploy.checks_green(root, "T-20261114-dp99", {})
   eq(no_report, nil, "a missing report is refused")
   has(nrerr, "no checks report", "the missing report error says so")
@@ -268,6 +284,20 @@ return function()
   local redok, rederr = deploy.guard(state.load(root).tasks[id_red], root, opts_for(id_red))
   eq(redok, nil, "guard refuses red checks")
   has(rederr, "checks are not green", "the refusal says the checks are not green")
+
+  local id_written_red_guard = "T-20261114-dp41"
+  make_task(id_written_red_guard)
+  checks.write_report(root, id_written_red_guard, {
+    ok = false,
+    rolled_back = false,
+    ran = 1,
+    results = { { command = "false", code = 1, ok = false, stdout = "", stderr = "boom" } },
+    failed = { { command = "false", code = 1, ok = false, stdout = "", stderr = "boom" } },
+  }, { now = "2026-11-14T00:00:00Z" })
+  local wrok, wrederr = deploy.guard(state.load(root).tasks[id_written_red_guard], root,
+    opts_for(id_written_red_guard))
+  eq(wrok, nil, "guard refuses a written red report")
+  has(wrederr, "checks are not green", "the written red refusal says the checks are not green")
 
   local id_noreport = "T-20261114-dp05"
   make_task(id_noreport)

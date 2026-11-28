@@ -320,9 +320,69 @@ function M.verify(opts)
   }
 end
 
+-- The report must be citable: callers put its path in a failure message, so the
+-- path has to be one they can open from anywhere, not one relative to whoever
+-- happens to have written it.
+local function absolute(path)
+  if type(path) ~= "string" or path == "" then
+    return path
+  end
+  if path:sub(1, 1) == "/" then
+    return path
+  end
+  local ok_cwd, cwd = pcall(function()
+    return maki.uv.cwd()
+  end)
+  if not ok_cwd or not is_non_empty(cwd) then
+    -- The report promises an absolute path, so refuse to write rather than
+    -- cite a path that cannot be opened from an arbitrary cwd.
+    return nil, "cannot resolve an absolute path for " .. path
+  end
+  return fs.joinpath(cwd, path)
+end
+
+-- A cause is a single line: a failure message is read on one line, so any
+-- newline or run of spaces inside the carried error is folded away.
+local function one_line(text)
+  if type(text) ~= "string" then
+    return nil
+  end
+  local folded = trim(text:gsub("%s+", " "))
+  if folded == "" then
+    return nil
+  end
+  return folded
+end
+
+-- The entries a red report lists: the caller's failed list when it has one,
+-- otherwise every result that did not come out ok.
+local function failing_entries(result)
+  local out = {}
+  local failed = type(result.failed) == "table" and result.failed or nil
+  if failed and #failed > 0 then
+    for i = 1, #failed do
+      out[#out + 1] = failed[i]
+    end
+    return out
+  end
+  local results = type(result.results) == "table" and result.results or {}
+  for i = 1, #results do
+    local entry = results[i]
+    if type(entry) == "table" and entry.ok ~= true then
+      out[#out + 1] = entry
+    end
+  end
+  return out
+end
+
 -- The report is the durable half of the verdict: a red check that nobody can
 -- read afterwards is just a log line. It lands next to the state root, under
 -- checks/<task>.json, so a human or a later turn can find it by task id.
+--
+-- Both verdicts go through here, so the failure message that says "read the
+-- checks report" always points at a file that exists. A red report keeps the
+-- same fields as a green one plus `failed`, `cause` and `path`; a result that
+-- carries no `ok` is red, and its `error` becomes the cause.
 function M.write_report(root, task_id, result, opts)
   opts = type(opts) == "table" and opts or {}
   result = type(result) == "table" and result or {}
@@ -330,7 +390,11 @@ function M.write_report(root, task_id, result, opts)
     return nil, "write_report needs a root"
   end
 
-  local dir = fs.joinpath(root, "checks")
+  local abs_root, abs_err = absolute(root)
+  if not abs_root then
+    return nil, abs_err
+  end
+  local dir = fs.joinpath(abs_root, "checks")
   local made, mkerr = fs.mkdir(dir, { parents = true })
   if not made then
     return nil, "cannot create checks directory: " .. tostring(mkerr)
@@ -346,6 +410,25 @@ function M.write_report(root, task_id, result, opts)
     ran = result.ran,
     results = result.results,
   }
+
+  if result.ok ~= true then
+    local failed = failing_entries(result)
+    local cause = one_line(result.error)
+    if not cause then
+      for i = 1, #failed do
+        local entry = failed[i]
+        if type(entry) == "table" and is_non_empty(entry.command) then
+          cause = one_line(entry.command)
+          break
+        end
+      end
+    end
+
+    payload.ok = false
+    payload.failed = failed
+    payload.cause = cause or "checks failed"
+    payload.path = path
+  end
 
   local ok_enc, encoded = pcall(maki.json.encode, payload)
   if not ok_enc or type(encoded) ~= "string" then

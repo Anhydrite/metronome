@@ -993,20 +993,82 @@ local function run_impl(opts)
       timeout_ms = opts.timeout_ms,
     })
     if not cres then
+      -- The checks could not be run at all: there is no report to write and no
+      -- path to cite. The error is the verify failure plus its cause (the temp
+      -- worktree cleanup, when that also failed), which is what the operator
+      -- has to act on.
       fail_task(state, root, id, cverr)
       return { ok = false, error = cverr, rebase = rebase, merge = merged, checks = cres, branch_cleanup = branch_cleanup }
     end
     checks_result = cres
     if cres.ok == false then
-      fail_task(state, root, id, "post-merge checks failed")
-      return {
-        ok = false,
-        error = "post-merge checks failed",
-        rebase = rebase,
-        merge = merged,
-        checks = cres,
-        branch_cleanup = branch_cleanup,
-      }
+      -- A red base is the failure the operator is sent to fix: the message says
+      -- "read the checks report", so the report has to be on disk *before*
+      -- `fail_task` moves the task and before the result is returned. It goes
+      -- through the injected checks module — the single writer for both
+      -- verdicts — which returns the absolute path it wrote, or nil and the
+      -- reason it could not write.
+      local report_path, report_err
+      if type(opts.checks) == "table" and type(opts.checks.write_report) == "function" then
+        local called, path, werr = pcall(opts.checks.write_report, root, id, cres, {})
+        if called and is_non_empty(path) then
+          report_path = path
+        elseif called then
+          report_err = tostring(werr or "unknown error")
+        else
+          report_err = tostring(path)
+        end
+      else
+        report_err = "the checks module has no write_report"
+      end
+
+      -- The failure keeps the "post-merge checks failed" wording `recover`
+      -- classifies as `checks_failed`. When the report landed, the message and
+      -- the diagnosis cite its real path; when the write itself failed, no path
+      -- is cited and the write error takes its place, so the operator is never
+      -- sent to a file that does not exist.
+      local failure
+      if is_non_empty(report_path) then
+        local message = "post-merge checks failed: read the checks report at " .. report_path
+        failure = {
+          error = message,
+          checks_report = report_path,
+          diagnosis = {
+            cause = "checks_failed",
+            -- A short head keeps the path as early as `describe` allows.
+            message = "post-merge checks failed; report: " .. report_path,
+            checks_report = report_path,
+            remedy = "read the checks report at " .. report_path
+              .. " and fix the failing checks; the last checkpoint is still available.",
+            transient = false,
+            retryable = false,
+            remediable = true,
+          },
+        }
+      else
+        local message = "post-merge checks failed; the checks report could not be written: "
+          .. tostring(report_err)
+        failure = {
+          error = message,
+          diagnosis = {
+            cause = "checks_failed",
+            message = message,
+            remedy = "the checks report could not be written (" .. tostring(report_err)
+              .. "); read the journal and the run transcript instead, then fix the failing checks.",
+            transient = false,
+            retryable = false,
+            remediable = true,
+          },
+        }
+      end
+
+      fail_task(state, root, id, failure.error)
+      failure.ok = false
+      failure.rebase = rebase
+      failure.merge = merged
+      failure.checks = cres
+      failure.branch_cleanup = branch_cleanup
+      return failure
     end
   end
 
