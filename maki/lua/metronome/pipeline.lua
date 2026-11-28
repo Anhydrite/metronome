@@ -47,17 +47,17 @@ M.WAIT_SLOT = "waiting for a free slot"
 -- normal dispatch: invisible to `max_parallel`, which would still count one
 -- task per id.
 --
--- Scope of the guarantee: the compare-and-set below narrows the window but is
--- not atomic with the append. `state.transition` re-reads the journal on its
--- own and only validates the legality of the move, never the status it
--- expected, so two drains that both read `ready` between one drain's read and
--- its append can still both walk the task (`--rebase -> --rebase` style no-ops
--- are legal). Closing that residual window needs an `expect` status on
--- `state.transition` (the compare-and-set belongs inside the append path);
--- that is a follow-up outside this task's files. Until then the scheduler
--- relies on the single-drain discipline the runtime keeps: the tick is a
--- best-effort guard against an overlapping drain that acts on a stale
--- projection, not a distributed lock.
+-- Scope of the guarantee: the compare-and-set in `walk_with_cas` catches a peer
+-- that already moved the task before this tick re-reads it, and the per-root
+-- claim in `M.tick` serialises live ticks that overlap on one root inside this
+-- Lua state, so a re-drain or an async overlap that starts mid-dispatch starts
+-- nothing (`DRAIN_BUSY`) instead of walking the tasks a second time. What the
+-- journal cannot offer here is a *cross-process* atomic compare-and-set: maki's
+-- sandbox has no flock and `fs.write` is not an exclusive create, so moving the
+-- status expectation into `state.transition` would only shrink, never close,
+-- the window between its own read and its append. That belongs to `state.lua`
+-- and is a follow-up outside this task's files; within the scheduler the root
+-- claim is the bound that keeps `max_parallel` honest.
 M.LOST_DISPATCH = "dispatch lost to another drain"
 
 -- The named reason for "this tick moved the task partway, then another actor
@@ -73,6 +73,22 @@ M.DISPATCH_OVERTAKEN = "dispatch overtaken mid-walk by another drain"
 -- table). Reporting it as a lost dispatch would tell the operator another drain
 -- won while the truth is the state could not be read, so it gets its own name.
 M.UNREADABLE_STATUS = "cannot read task status"
+
+-- The named reason for "another tick is already dispatching on this root".
+--
+-- `state.transition` validates only the legality of a move, and a same-status
+-- move (`running -> running`) is legal, so two ticks that overlap between their
+-- compare-and-set read and their append can both walk the same task. The
+-- journal itself offers no cross-process atomic compare-and-set (maki's sandbox
+-- has no flock and `fs.write` is not an exclusive create), so the scheduler
+-- serialises overlapping ticks inside one Lua state instead: the first live
+-- `tick` claims the root, and any other live `tick` on that root — a re-drain, a
+-- nested dispatch, an async overlap — starts nothing and reports this reason
+-- rather than dispatching a worktree the first tick already owns. This is the
+-- bound that matters in practice: the runtime drives one drain per process, and
+-- the journal append path cannot make a cross-process claim atomic without a
+-- change to `state.lua`.
+M.DRAIN_BUSY = "another drain is already dispatching on this root"
 
 local ACTIVE = {
   running = true,
@@ -130,6 +146,14 @@ local RESUME_PATH = {
 -- Used only when neither `opts.max_attempts` nor the recover module's defaults
 -- are available, so the scheduler never loses its bound.
 local DEFAULT_MAX_ATTEMPTS = 3
+
+-- The state roots a live `tick` currently owns in this Lua state. Keyed by
+-- root so two different projects never block each other, and claimed for the
+-- whole apply path (load, stall marking, dispatch) so a second tick that starts
+-- while the first is mid-dispatch cannot select and start the same tasks.
+-- Released in a `pcall` finally, so a raising dispatch callback never wedges the
+-- scheduler on a stale claim.
+local active_drains = {}
 
 -- Helpers -------------------------------------------------------------------
 
@@ -724,8 +748,12 @@ function M.resume(state, root, opts)
       )
       if not moved then
         if detail.kind == "unreadable" then
+          -- Not a sequencing defect: the journal could not be read, so this
+          -- pilot simply cannot prove it still owns the task. Like the `moved`
+          -- case below, it is reported once in `skipped` and nowhere else —
+          -- mirroring the two would surface the same unreadable projection in
+          -- both `errors` and `skipped` for a move that was never attempted.
           entry.reason = string.format("status unreadable before %s at %s", detail.to, stamp)
-          errors[#errors + 1] = { id = entry.id, skipped = true, reason = entry.reason }
         elseif detail.kind == "moved" then
           entry.reason = string.format("status already moved to %s at %s", detail.status, stamp)
         elseif detail.kind == "prepare" then
@@ -759,16 +787,14 @@ end
 
 -- Load the state, mark stalls, then start what may start. With `apply = false`
 -- it only reports the decision, which is what the tests and a dry run use.
-function M.tick(opts)
-  opts = type(opts) == "table" and opts or {}
+--
+-- The body assumes an already validated `opts`; the public `M.tick` below
+-- validates and serialises concurrent live ticks on one root. A task whose walk
+-- loses its compare-and-set, or whose intersection with a peer tick loses the
+-- root claim, is reported in `skipped` and never dispatched.
+local function tick_inner(opts)
   local state = opts.state
   local root = opts.root
-  if type(state) ~= "table" or type(state.load) ~= "function" then
-    return { ok = false, error = "state module is required" }
-  end
-  if not is_non_empty(root) then
-    return { ok = false, error = "state root is required" }
-  end
 
   local loaded, err = state.load(root)
   if not loaded then
@@ -911,9 +937,21 @@ function M.tick(opts)
           entry.lost = detail.step == 1
         else
           -- A task that cannot move is reported, never fatal: the tick succeeded
-          -- and the next one can try again.
-          entry.reason = detail.reason
+          -- and the next one can try again. But when earlier steps of *this*
+          -- walk already landed, the journal has been mutated by this tick and
+          -- the task is parked mid-path: say so, exactly like the `moved` branch
+          -- above, instead of letting the raw transition error read as a plain
+          -- refusal that left the task untouched.
+          local reason = detail.reason
             or string.format("cannot move %s to %s", task.id, tostring(detail.to))
+          if (detail.step or 1) > 1 then
+            reason = string.format(
+              "%s (%s after %d step%s moved by this tick, no dispatch)",
+              M.DISPATCH_OVERTAKEN, reason, detail.step - 1,
+              detail.step - 1 == 1 and "" or "s"
+            )
+          end
+          entry.reason = reason
         end
         if entry.lost then
           lost[#lost + 1] = entry
@@ -933,6 +971,58 @@ function M.tick(opts)
     retrying = retries,
     running = running,
   }
+end
+
+-- Public tick: validate, then serialise live ticks on one state root ---------
+--
+-- The compare-and-set inside `tick_inner` reads the journal right before every
+-- step, but `state.transition` validates only the legality of the move: a
+-- same-status move is legal, so two ticks that both read `ready` between one
+-- read and its append can still both walk the task. The journal offers no
+-- cross-process atomic compare-and-set (no flock, `fs.write` is not an exclusive
+-- create), so overlapping ticks inside this Lua state are serialised here
+-- instead. The first live tick claims the root for its whole apply path; a
+-- second live tick on the same root starts nothing and reports `DRAIN_BUSY`,
+-- which is exactly the "never one dispatch too many" bound the slot cap relies
+-- on when a re-drain or an async overlap races the current drain.
+--
+-- A dry tick (`apply = false`) mutates nothing and is not serialised: a status
+-- view may run while a drain is in flight.
+function M.tick(opts)
+  opts = type(opts) == "table" and opts or {}
+  local state = opts.state
+  local root = opts.root
+  if type(state) ~= "table" or type(state.load) ~= "function" then
+    return { ok = false, error = "state module is required" }
+  end
+  if not is_non_empty(root) then
+    return { ok = false, error = "state root is required" }
+  end
+
+  local live = opts.apply ~= false
+  if live then
+    if active_drains[root] then
+      return {
+        ok = true,
+        started = {},
+        skipped = { { busy = true, reason = M.DRAIN_BUSY } },
+        lost = {},
+        stalled = {},
+        retrying = {},
+        running = {},
+      }
+    end
+    active_drains[root] = true
+  end
+
+  local ok, result = pcall(tick_inner, opts)
+  if live then
+    active_drains[root] = nil
+  end
+  if not ok then
+    error(result, 0)
+  end
+  return result
 end
 
 -- The production entry point: a tick that applies its decisions.

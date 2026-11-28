@@ -11,21 +11,16 @@
 -- naive count would charge it a slot twice — once as active, once as a
 -- candidate — and starve the very slot it is waiting for.
 --
--- The concurrent case is simulated deterministically: the second drain holds the
--- projection it read before the first one ran (a stale snapshot), then acts on
--- the shared journal. The pipeline is the single dispatch authority, so it must
--- notice the projection moved and lose the dispatch with a named reason.
---
--- Limit of the model: this is a *sequential* interleaving (drain A completes,
--- drain B acts on a stale read), which is what the runtime's single-drain
--- discipline produces. The compare-and-set narrows, but does not close, a truly
--- simultaneous window: `state.transition` re-reads the journal and validates
--- only the legality of the move, never the status the caller expected, so two
--- drains that both read `ready` between one drain's read and its append can
--- still both walk the task. Closing that needs an `expect` status on
--- `state.transition` (the compare-and-set belongs inside the append path) — a
--- follow-up outside this task's files. These cases pin what the scheduler can
--- promise today, not a distributed lock.
+-- The concurrent cases are pinned two ways. First, a second drain that holds
+-- the projection it read before the first one ran (a stale snapshot) must lose
+-- its compare-and-set with a named reason. Second, a genuinely overlapping live
+-- tick, started from inside the first tick's dispatch callback while the first
+-- still owns the root, must start nothing and report `DRAIN_BUSY`: the
+-- scheduler claims the state root for the whole apply path, so no two live
+-- ticks on one root can both dispatch. That root claim is what closes the
+-- `running -> running` legal-no-op window that the compare-and-set alone cannot
+-- (the append path is the one place a status expectation could be enforced, and
+-- it lives in `state.lua`, outside this task's files).
 
 return function()
   local pipeline = load_module("pipeline")
@@ -384,6 +379,54 @@ return function()
   eq(#dispatched_a + #dispatched_b, CAP, "the two drains dispatch exactly max_parallel tasks in total")
   eq(#actives(state.load(conc_root).tasks), CAP, "the journal holds exactly max_parallel in flight")
 
+  -- A genuinely overlapping live tick cannot dispatch -----------------------
+
+  local overlap_root = tmp_root("pipeline-cap-overlap")
+  for i = 1, 17 do
+    create(overlap_root, task(string.format("T-20261128-o%02d", i), "ready"))
+  end
+  local outer_dispatched = 0
+  local nested_result = nil
+  local nested_fired = false
+  local outer = pipeline.run({
+    state = state,
+    root = overlap_root,
+    max_parallel = CAP,
+    stall = false,
+    dispatch = function(t)
+      outer_dispatched = outer_dispatched + 1
+      if not nested_fired then
+        nested_fired = true
+        -- The second drain starts while this one is mid-dispatch and still
+        -- owns the root: it must select and start nothing.
+        nested_result = pipeline.run({
+          state = state,
+          root = overlap_root,
+          max_parallel = CAP,
+          stall = false,
+          dispatch = function(other)
+            fail("an overlapping tick dispatched " .. tostring(other.id))
+          end,
+        })
+      end
+    end,
+  })
+  eq(outer.ok, true, "the outer drain completes")
+  eq(#outer.started, CAP, "the outer drain takes every slot")
+  eq(outer_dispatched, CAP, "the outer drain dispatches exactly max_parallel tasks")
+  eq(type(nested_result) == "table", true, "the overlapping drain returns a result")
+  eq(#nested_result.started, 0, "an overlapping drain starts nothing")
+  local busy = false
+  for _, entry in ipairs(nested_result.skipped or {}) do
+    if type(entry.reason) == "string"
+      and entry.reason:find(pipeline.DRAIN_BUSY, 1, true) ~= nil then
+      busy = true
+    end
+  end
+  eq(busy, true, "the overlapping drain reports why it skipped, by name")
+  eq(#actives(state.load(overlap_root).tasks), CAP,
+    "the overlap never dispatches more than max_parallel")
+
   -- `started` means "this drain dispatched it": the runtime breaks its drain
   -- loop on an empty `started` and the e2e drivers drive `started[1]`. A lost
   -- dispatch must never appear there as well as in `skipped`.
@@ -552,4 +595,100 @@ return function()
   eq(#next_batch, 1, "the freed slot admits exactly one queued task")
   eq(#actives(state.load(conc_root).tasks), CAP, "the pipeline is back at the cap")
   eq(#after_free.skipped, 0, "nothing is reported skipped once the queue is empty")
+
+  -- An unreadable projection is reported once, in `skipped` only -------------
+  --
+  -- `resume` used to append an unreadable projection to both `errors` and
+  -- `skipped`, while a `moved` projection stayed skipped-only. The same fault
+  -- must not be double-reported: the move was never attempted, so there is no
+  -- error the caller could act on beyond "retry the resume".
+
+  local resume_root = tmp_root("pipeline-cap-resume-unreadable")
+  create(resume_root, task("T-20261128-r01", "reviewing"))
+  local resume_reads = 0
+  local resume_state = {
+    load = function(r)
+      resume_reads = resume_reads + 1
+      if resume_reads == 1 then
+        return state.load(r)
+      end
+      return nil, "journal is unreadable"
+    end,
+    transition = function(r, id, to, extra)
+      return state.transition(r, id, to, extra)
+    end,
+  }
+  local resumed = pipeline.resume(resume_state, resume_root, { apply = true })
+  eq(type(resumed) == "table", true, "resume over an unreadable projection returns a result")
+  local resume_skip = find_skip(resumed.skipped, "T-20261128-r01")
+  eq(resume_skip ~= nil, true, "an unreadable resume is reported as skipped")
+  eq(
+    type(resume_skip) == "table" and resume_skip.reason:find("unreadable", 1, true) ~= nil,
+    true,
+    "the unreadable resume names the cause"
+  )
+  local resume_errors = 0
+  for _, entry in ipairs(resumed.errors or {}) do
+    if entry.id == "T-20261128-r01" then
+      resume_errors = resume_errors + 1
+    end
+  end
+  eq(resume_errors, 0, "an unreadable resume is not double-reported in `errors`")
+
+  -- A walk refused midway discloses the partial move -------------------------
+  --
+  -- reviewing -> changes_requested -> running: when the first step lands and a
+  -- later step is *refused* (an illegal transition, not an overtake), the tick
+  -- has already mutated the journal. The skip reason must disclose that partial
+  -- move instead of reading as a refusal that left the task untouched.
+
+  local refused_root = tmp_root("pipeline-cap-refused-midwalk")
+  create(refused_root, task("T-20261128-f01", "reviewing", {
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T13:00:00Z",
+  }))
+  local refused_calls = 0
+  local refused_state = {
+    load = function(r)
+      return state.load(r)
+    end,
+    transition = function(r, id, to, extra)
+      refused_calls = refused_calls + 1
+      if refused_calls >= 2 then
+        return nil, "forced refusal on step 2"
+      end
+      return state.transition(r, id, to, extra)
+    end,
+  }
+  local refused_dispatched = 0
+  local refused = pipeline.tick({
+    state = refused_state,
+    root = refused_root,
+    max_parallel = CAP,
+    stall = false,
+    apply = true,
+    dispatch = function()
+      refused_dispatched = refused_dispatched + 1
+    end,
+  })
+  eq(refused.ok, true, "a tick refused mid-walk completes")
+  eq(refused_dispatched, 0, "a task refused mid-walk is not dispatched")
+  eq(#refused.started, 0, "a task refused mid-walk is not reported as started")
+  eq(state.load(refused_root).tasks["T-20261128-f01"].status, "changes_requested",
+    "the first step of the refused walk did land")
+  local refused_entry = find_skip(refused.skipped, "T-20261128-f01")
+  eq(refused_entry ~= nil, true, "a task refused mid-walk is reported as skipped")
+  eq(
+    type(refused_entry) == "table"
+      and refused_entry.reason:find(pipeline.DISPATCH_OVERTAKEN, 1, true) ~= nil,
+    true,
+    "a refused mid-walk discloses the partial move this tick landed"
+  )
+  eq(
+    type(refused_entry) == "table"
+      and refused_entry.reason:find("forced refusal on step 2", 1, true) ~= nil,
+    true,
+    "a refused mid-walk keeps the underlying transition error"
+  )
+  eq(#refused.lost, 0, "a refused mid-walk is not reported as a clean lost dispatch")
 end
