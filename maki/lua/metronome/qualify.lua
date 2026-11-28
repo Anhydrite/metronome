@@ -266,6 +266,12 @@ end
 
 -- Prompt ---------------------------------------------------------------------
 
+-- The widening rule, emitted verbatim in two places: the output contract (every
+-- prompt) and the re-qualification section (after the answers). A binding
+-- answer that names a repository path widens the perimeter; a qualifier that
+-- forgot it would leave a modified file undeclared and block the diff.
+M.WIDENING_RULE = "Every repository file path named by a binding answer to a question must be declared in files: an answer prevails over the guessed perimeter, and a path an answer adds is never removed."
+
 function M.build_prompt(intent, context, opts)
   opts = opts or {}
   local max_questions = opts.max_questions or M.MAX_QUESTIONS_DEFAULT
@@ -306,6 +312,32 @@ function M.build_prompt(intent, context, opts)
     end
   end
 
+  -- Re-qualification. A task goes back to `qualifying` after its questions are
+  -- answered (questions.lua M.answer), and the sheet may still lag behind the
+  -- journal, so the prompt renders the answers itself instead of trusting the
+  -- sheet to carry them.
+  local answers = opts.answers
+  if type(answers) == "table" and #answers > 0 then
+    line("")
+    line("## Réponses déjà données (contraignantes)")
+    line("")
+    line("A human answered these questions after the first qualification, and the")
+    line("task is back in qualification. The answers are binding and are rendered")
+    line("verbatim: when an answer contradicts the guessed perimeter, the answer wins.")
+    line("")
+    for _, entry in ipairs(answers) do
+      if type(entry) == "table" then
+        line("- " .. tostring(entry.id or "?") .. ": " .. tostring(entry.text or ""))
+        line("  - Réponse: " .. tostring(entry.answer or ""))
+      end
+    end
+    line("")
+    line(M.WIDENING_RULE)
+    line("The pipeline also widens files deterministically when an answer is "
+      .. "recorded: stay consistent with that widening and never remove a path "
+      .. "an answer added.")
+  end
+
   line("")
   line("## Output contract")
   line("")
@@ -317,6 +349,7 @@ function M.build_prompt(intent, context, opts)
   line("A file whose acceptance requires it to stay unchanged goes in "
     .. "unchanged_files, never in files: files is exactly what the branch "
     .. "must modify. A file appears in at most one of the two lists.")
+  line(M.WIDENING_RULE)
   line("Declare depends_on for every cross-file contract: if a task's checks or "
     .. "acceptance name a file, route or payload another task produces, it must "
     .. "depend on that task. An undeclared edge runs both tasks together and "
@@ -819,7 +852,12 @@ function M.run(opts)
     end
   end
 
-  local prompt = M.build_prompt(intention, context, { max_questions = max_questions })
+  local prompt = M.build_prompt(intention, context, {
+    max_questions = max_questions,
+    -- Forwarded as-is: on a re-qualification the caller hands the binding
+    -- answers, and the prompt renders them verbatim.
+    answers = opts.answers,
+  })
   local total_cost = 0
   local attempt = 0
   local repairs = 0
