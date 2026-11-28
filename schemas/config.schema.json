@@ -143,7 +143,13 @@
           "maximum": 3,
           "default": 1
         },
-        "stall_minutes": { "type": "integer", "minimum": 1, "default": 20 }
+        "stall_minutes": { "type": "integer", "minimum": 1, "default": 20 },
+        "drain_guard_minutes": {
+          "type": "integer",
+          "description": "How long a drain pass may run without progress before the watchdog reclaims it and re-launches the drain.",
+          "minimum": 1,
+          "default": 5
+        }
       }
     },
     "limits": {
