@@ -82,14 +82,18 @@ return function()
 
   local repo_git = gitdir_of(repo)
   local active_git = gitdir_of(wt_active)
+  local stale_git = gitdir_of(wt_stale)
   eq(type(repo_git) == "string" and repo_git ~= "", true, "repo git dir resolved")
   eq(type(active_git) == "string" and active_git ~= "", true, "worktree git dir resolved")
+  eq(type(stale_git) == "string" and stale_git ~= "", true, "unowned worktree git dir resolved")
 
   -- Interrupted history rewrites: two markers in the main checkout, one in a
-  -- task worktree, so the association with the owning worktree is exercised.
+  -- task worktree, one in the unowned worktree, so the association with the
+  -- owning worktree is exercised both ways.
   maki.fs.write(maki.fs.joinpath(repo_git, "REBASE_HEAD"), "0000000000000000000000000000000000000000\n")
   maki.fs.write(maki.fs.joinpath(repo_git, "MERGE_HEAD"), "1111111111111111111111111111111111111111\n")
   maki.fs.write(maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD"), "2222222222222222222222222222222222222222\n")
+  maki.fs.write(maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD"), "3333333333333333333333333333333333333333\n")
 
   -- Orphan lock: nothing holds it, so it is removable.
   local orphan_lock = maki.fs.joinpath(repo_git, "index.lock")
@@ -131,6 +135,16 @@ return function()
   eq(cherry and cherry.worktree, wt_active, "CHERRY_PICK_HEAD attached to its worktree")
   eq(cherry and cherry.task_id, "T-20261128-0101", "CHERRY_PICK_HEAD names its task")
   eq(cherry and cherry.status, "running", "CHERRY_PICK_HEAD carries the task status")
+  -- A marker in the git dir of an active or resumable task may belong to a
+  -- rebase/cherry-pick that a retry resumes: it is reported, never removed.
+  eq(cherry and cherry.protected, true, "running task marker is protected")
+  eq(cherry and cherry.removable, false, "running task marker is not removable")
+
+  local stale_cherry = find(residue, "cherry_pick_head", maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD"))
+  eq(stale_cherry ~= nil, true, "unowned worktree marker detected")
+  eq(stale_cherry and stale_cherry.task_id, "T-20261128-0103", "unowned marker names the task of its path")
+  eq(stale_cherry and stale_cherry.protected, false, "unowned worktree marker is not protected")
+  eq(stale_cherry and stale_cherry.removable, true, "unowned worktree marker is removable")
 
   local orphan = find(residue, "index_lock")
   eq(orphan ~= nil, true, "orphan index.lock detected")
@@ -157,6 +171,16 @@ return function()
   eq(main_entry ~= nil, true, "main checkout listed")
   eq(main_entry and main_entry.main, true, "main checkout is flagged")
   eq(main_entry and main_entry.protected, true, "main checkout is never removed")
+
+  -- Detection from inside a linked worktree must still report the residue of
+  -- the main checkout: its `.git` lives outside <common>/worktrees and must be
+  -- enumerated explicitly.
+  local from_wt = select(1, git.residue(wt_active, { tasks = tasks }))
+  eq(find(from_wt, "rebase_head", maki.fs.joinpath(repo_git, "REBASE_HEAD")) ~= nil, true,
+    "main checkout marker visible from a linked worktree")
+  eq(find(from_wt, "index_lock", orphan_lock) ~= nil, true,
+    "main checkout lock visible from a linked worktree")
+  eq((find(from_wt, "worktree", repo) or {}).main, true, "main checkout still flagged from a worktree")
 
   -- Detection without task knowledge: still structured, never raises, and the
   -- task id is recovered from the path.
@@ -193,6 +217,30 @@ return function()
   -- Wait for the holder to be reaped so the /proc scan sees no owner.
   sh({ "sleep", "0.3" })
 
+  -- Between detection and cleanup another git may acquire the very same lock.
+  -- The snapshot below says "not held" (it was taken before any holder), so
+  -- cleanup must re-probe the holder instead of trusting that stale flag.
+  local holder2 = maki.fn.jobstart({ "sh", "-c", 'exec 9>"$1"; sleep 30', "holder", live_lock },
+    { scope = "plugin" })
+  eq(type(holder2), "number", "second lock holder started")
+  local held_again
+  for _ = 1, 50 do
+    held_again = find(git.residue(repo, { tasks = tasks }), "index_lock", live_lock)
+    if held_again and held_again.live then
+      break
+    end
+    pcall(maki.uv.sleep, 20)
+  end
+  eq(held_again ~= nil and held_again.live, true, "the second holder is seen")
+  eq(orphan and orphan.live, false, "the snapshot still claims the lock is free")
+  local guarded = git.clear_residue(repo, { orphan })
+  eq(exists(orphan_lock), true, "a lock that became live after detection is not broken")
+  eq(guarded and #guarded.kept, 1, "cleanup reports the reappeared live lock")
+  eq(guarded and type(guarded.kept[1].pid) == "string" and guarded.kept[1].pid ~= "", true,
+    "the reason names the live holder found at removal time")
+  pcall(maki.fn.jobstop, holder2)
+  sh({ "sleep", "0.3" })
+
   -- Cleanup -----------------------------------------------------------------
 
   local report, cerr = git.clear_residue(repo, residue, { tasks = tasks })
@@ -201,8 +249,19 @@ return function()
 
   eq(exists(maki.fs.joinpath(repo_git, "REBASE_HEAD")), false, "REBASE_HEAD removed")
   eq(exists(maki.fs.joinpath(repo_git, "MERGE_HEAD")), false, "MERGE_HEAD removed")
-  eq(exists(maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD")), false, "CHERRY_PICK_HEAD removed")
   eq(exists(orphan_lock), false, "orphan index.lock removed")
+  -- A marker in the git dir of a running (hence resumable) task is not residue
+  -- cleanup may destroy: the rebase/cherry-pick it marks is what a retry
+  -- continues.
+  eq(exists(maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD")), true,
+    "running task CHERRY_PICK_HEAD kept")
+  eq(exists(maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD")), false,
+    "unowned worktree CHERRY_PICK_HEAD removed")
+  local kept_marker
+  for _, kept in ipairs(report.kept) do
+    if kept.type == "cherry_pick_head" then kept_marker = kept end
+  end
+  eq(kept_marker ~= nil, true, "cleanup reports the kept marker")
 
   local listed = lines(select(2, sh({ "git", "worktree", "list", "--porcelain" }, repo)))
   -- list --porcelain prints the paths on `worktree <path>` lines.
@@ -226,12 +285,16 @@ return function()
   eq(#report.removed >= 5, true, "cleanup reports what it removed")
   eq(#report.errors, 0, "cleanup reported no error entry: " .. tostring(report.errors[1]))
 
-  -- Idempotence: nothing is left to clean, and a second pass agrees.
+  -- Idempotence: nothing removable is left to clean, and a second pass agrees.
   local after, aerr = git.residue(repo, { tasks = tasks })
   eq(aerr, nil, "residue after cleanup has no error")
   eq(find(after, "rebase_head"), nil, "no REBASE_HEAD left")
   eq(find(after, "merge_head"), nil, "no MERGE_HEAD left")
-  eq(find(after, "cherry_pick_head"), nil, "no CHERRY_PICK_HEAD left")
+  eq(find(after, "cherry_pick_head", maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD")), nil,
+    "no unowned CHERRY_PICK_HEAD left")
+  local survivor = find(after, "cherry_pick_head", maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD"))
+  eq(survivor ~= nil and survivor.removable == false, true,
+    "the running task's marker is still reported as protected")
   eq(find(after, "index_lock"), nil, "no index.lock left")
   eq(find(after, "worktree", wt_stale), nil, "no stale worktree left")
 

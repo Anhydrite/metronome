@@ -791,6 +791,19 @@ local function residue_git_dirs(repo)
     dirs[#dirs + 1] = { dir = dir, worktree = worktree, main = main == true }
   end
 
+  -- When the caller points at a linked worktree, `main_dir` is that worktree's
+  -- admin dir (<common>/worktrees/<name>) and the actual main checkout's git dir
+  -- is `common` itself -- which the worktrees loop below never enumerates.
+  -- `worktree list` prints the main checkout first even when run from a linked
+  -- one, so its checkout path comes from there. Without this, residue left in
+  -- the main checkout would be silently hidden from a caller working in a
+  -- worktree, despite the "every checkout the repository knows" contract.
+  if common ~= main_dir then
+    local list_res = run({ "git", "-C", repo, "worktree", "list", "--porcelain" })
+    local main_worktree = list_res and list_res.ok and list_res.stdout:match("worktree%s+([^\n]+)")
+    add(common, main_worktree or common, true)
+  end
+
   add(main_dir, toplevel, main_dir == common)
   local wt_root = maki.fs.joinpath(common, "worktrees")
   local entries = maki.fs.dir(wt_root)
@@ -878,21 +891,26 @@ function M.residue(repo, opts)
       local head = residue_read_line(maki.fs.joinpath(gd.dir, "HEAD"))
       local branch = head and residue_short_branch(head:match("^ref:%s*(.+)$") or nil) or nil
       local id, status, protected = residue_owner(lookup, gd.worktree, branch)
-      -- The main checkout is the repository itself: it is never residue.
-      protected = protected or gd.main == true
 
       for _, marker in ipairs(RESIDUE_MARKERS) do
         local path = maki.fs.joinpath(gd.dir, marker.file)
         if residue_exists(path) then
+          -- A marker is not the task's work, but an interrupted rebase or
+          -- cherry-pick that a retry resumes cannot be told apart from a stale
+          -- one, so a marker in the git dir of an active or resumable task is
+          -- reported as protected and cleanup leaves it alone. The main
+          -- checkout is never owned by a task, so its markers stay removable:
+          -- they are exactly the residue that blocks the next rebase.
           push({
             type = marker.kind,
             path = path,
             git_dir = gd.dir,
             worktree = gd.worktree,
+            branch = branch,
             task_id = id,
             status = status,
             protected = protected,
-            removable = true,
+            removable = not protected,
           })
         end
       end
@@ -907,7 +925,10 @@ function M.residue(repo, opts)
           worktree = gd.worktree,
           task_id = id,
           status = status,
-          protected = protected,
+          -- A lock is never kept because of its owner: an orphan lock blocks
+          -- the index until it is removed, live holder or not. The main
+          -- checkout is the repository itself: it is never residue.
+          protected = protected or gd.main == true,
           live = pid ~= nil,
           checked = checked,
           pid = pid,
@@ -917,6 +938,9 @@ function M.residue(repo, opts)
       end
 
       local expected = residue_expected(opts.expected, gd.worktree)
+      -- The main checkout is the repository itself: its registration is never
+      -- removed.
+      local keep_worktree = protected or gd.main == true or expected
       push({
         type = "worktree",
         path = gd.worktree,
@@ -926,9 +950,9 @@ function M.residue(repo, opts)
         main = gd.main == true,
         task_id = id,
         status = status,
-        protected = protected or expected,
+        protected = keep_worktree,
         missing = not residue_exists(gd.worktree),
-        removable = not (protected or expected),
+        removable = not keep_worktree,
       })
     end
   end)
@@ -941,12 +965,15 @@ end
 
 -- Clean what residue() found, and only that.
 --
--- Markers are dropped, an orphan lock is removed, and a registered worktree that
--- no active or resumable task owns is unregistered with `git worktree remove
--- --force` (its branch and any checkpoint survive -- a retry re-attaches to
--- them). `git worktree prune` then drops registrations whose directory is gone.
--- A lock a live process holds, and the worktree of a failed/stalled/abandoned or
--- still-running task, are reported as kept, never touched.
+-- Markers in the git dir of a finished or unknown owner are dropped, an orphan
+-- lock is removed, and a registered worktree that no active or resumable task
+-- owns is unregistered with `git worktree remove --force` (its branch and any
+-- checkpoint survive -- a retry re-attaches to them). `git worktree prune` then
+-- drops registrations whose directory is gone. A lock a live process holds is
+-- reported and kept: the holder is re-probed at removal time, because a git may
+-- have taken the lock since detection. A marker or worktree belonging to a
+-- failed/stalled/abandoned or still-running task is likewise reported, never
+-- touched -- the interrupted rebase it marks is what a retry continues.
 --
 -- Idempotent: a second pass over the cleaned residue removes nothing and reports
 -- no error.
@@ -969,14 +996,41 @@ function M.clear_residue(repo, residue, opts)
       if type(path) ~= "string" or path == "" then
         report.errors[#report.errors + 1] = "residue entry without a path"
       elseif RESIDUE_KINDS[kind] then
-        -- A marker or lock a live process still owns is left alone.
-        local keep = kind == "index_lock" and (entry.live == true or entry.checked == false)
+        local keep = nil
+        if kind == "index_lock" then
+          -- Re-probe the holder at removal time. A git process may have
+          -- acquired the lock between detection and cleanup -- the whole point
+          -- of the guard -- and breaking a live lock corrupts the index. The
+          -- snapshot's `live`/`checked` flags are therefore informational only.
+          local pid, checked = residue_lock_holder(path)
+          if not checked then
+            keep = { reason = "holder could not be checked" }
+          elseif pid then
+            keep = { reason = "held by a live process", pid = pid }
+          end
+        else
+          -- A marker in the git dir of an active or resumable task may belong
+          -- to a rebase or cherry-pick a retry would resume: honour the
+          -- protection residue() computed, refreshed against the current task
+          -- list, plus a caller's explicit `removable = false`.
+          local protected = entry.removable == false or entry.protected == true
+          local task = residue_associate(lookup, entry.worktree, entry.branch)
+          if task then
+            protected = RESIDUE_DONE[tostring(task.status)] ~= true
+          end
+          if protected then
+            keep = {
+              reason = entry.removable == false and "marked non-removable"
+                or "task " .. tostring(entry.task_id or "unknown") .. " is active or resumable",
+            }
+          end
+        end
         if keep then
           report.kept[#report.kept + 1] = {
             type = kind,
             path = path,
-            reason = entry.live and "held by a live process" or "holder could not be checked",
-            pid = entry.pid,
+            reason = keep.reason,
+            pid = keep.pid,
           }
         elseif residue_exists(path) then
           maki.fs.rm(path)
