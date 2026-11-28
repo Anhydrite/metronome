@@ -70,14 +70,25 @@ return function()
 
     local failure = recover.record(err, nil, { now = 1000 })
     local decision = recover.policy(failure, { now = 1000 })
+    -- The documented entry point must hand an external caller the very same
+    -- verdict: no second, conservative policy hides behind `decide`.
+    local by_decide = recover.decide(failure, { now = 1000 })
+    eq(by_decide.action, decision.action,
+      "decide and policy agree on the action for " .. cause)
+    eq(by_decide.delay_secs, decision.delay_secs,
+      "decide and policy agree on the backoff for " .. cause)
     if cause == "nothing_to_commit" then
       eq(decision.action, "none", "a benign cause is no action at all")
     elseif terminal[cause] then
       eq(decision.action, "human", cause .. " is terminal: it escalates at once")
     else
       eq(decision.action, "auto_retry", cause .. " is retried automatically")
+      eq(by_decide.action, "auto_retry",
+        cause .. " is retried by decide too, without any extra flag")
       eq(tonumber(decision.delay_secs) > 0, true,
         cause .. " waits a positive backoff before its retry")
+      eq(tonumber(by_decide.delay_secs) > 0, true,
+        cause .. " gets a positive backoff from decide too")
     end
   end
 

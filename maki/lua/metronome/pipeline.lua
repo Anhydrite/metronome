@@ -188,7 +188,8 @@ local function retryable(task, opts)
     return true
   end
   if rec and type(rec.decide) == "function" then
-    local decision = rec.decide(failure, { max_attempts = limit, unified = true })
+    -- No variant flag: `decide` *is* the unified policy (single authority).
+    local decision = rec.decide(failure, { max_attempts = limit })
     if type(decision) ~= "table" or decision.action ~= "auto_retry" then
       return false
     end
