@@ -316,6 +316,8 @@ return function()
   has(prompt, "blocking|major|minor|nit", "the contract names the severities")
   has(prompt, "not the branch", "the contract says review the commit, not the branch")
   has(prompt, "Protected paths are always blocking", "the contract protects the rules")
+  has(prompt, "open another implementation round", "the contract names what opens a round")
+  has(prompt, "never open a round", "the contract says minor/nit never open a round")
 
   local fenced = review.prompt(
     { id = "T-20261114-rv00", title = "Review me" },
@@ -458,7 +460,7 @@ return function()
   eq(ran, false, "the runner is never called for a protected path")
   eq(prot_result.ok, false, "a protected path blocks")
   eq(prot_result.protected, true, "a protected path is flagged")
-  eq(prot_result.escalated, false, "a protected path does not escalate on round 1")
+  eq(prot_result.escalated, nil, "a protected path does not escalate on round 1")
   eq(#prot_result.findings, 1, "a protected path yields one finding")
   eq(prot_result.findings[1].rule, "protected_path", "the protected finding names its rule")
   eq(prot_result.findings[1].severity, "blocking", "the protected finding is blocking")
@@ -629,19 +631,26 @@ return function()
   local esc_note = table.concat(after_esc.notes or {}, "\n")
   has(esc_note, "escalated", "the escalation leaves a note")
   has(esc_note, "3 rounds", "the note names the round count")
+  -- The note now carries the last round's evidence: the finding, its location
+  -- and the reviewed sha, so a human does not have to dig through the journal.
+  has(esc_note, "blocking", "the escalation note names the severity")
+  has(esc_note, "still broken", "the escalation note names the finding message")
+  has(esc_note, sha_esc, "the escalation note names the reviewed sha")
 
   -- The failed transition itself must carry a reason: a mute `failed` is what
   -- made T-20261122-0043 unreadable, because recover could only synthesize an
   -- empty "no error details" from it. The reason names the task, the phase,
-  -- the escalation and the round count, and it is what `failure_reason`
-  -- persists — the runtime adopts it verbatim instead of writing a second
-  -- transition.
-  local esc_expected_note = "review escalated after 3 rounds: human review required"
+  -- the escalation, the round count and the same findings, and it is what
+  -- `failure_reason` persists — the runtime adopts it verbatim instead of
+  -- writing a second transition.
+  local esc_expected_note = "review escalated after 3 rounds"
   local esc_reason = after_esc.failure_reason
   eq(type(esc_reason), "string", "the escalation persists a failure reason")
   has(esc_reason or "", id_esc, "the escalation reason names the task")
   has(esc_reason or "", "phase review", "the escalation reason names the phase")
   has(esc_reason or "", "review escalated after 3 rounds", "the escalation reason names the escalation")
+  has(esc_reason or "", "still broken", "the escalation reason names the finding")
+  has(esc_reason or "", sha_esc, "the escalation reason names the reviewed sha")
   has(esc_reason or "", "(see note)", "the escalation reason points at the journaled note")
 
   -- The journal, not only the projection: one `status failed` event for this
@@ -653,7 +662,8 @@ return function()
     local event = state.parse_line(line)
     if event and event.task_id == id_esc then
       index = index + 1
-      if event.kind == "note" and event.text == esc_expected_note then
+      if event.kind == "note" and type(event.text) == "string"
+        and event.text:sub(1, #esc_expected_note) == esc_expected_note then
         note_at = note_at or index
       elseif event.kind == "status" and event.status == "failed" then
         failed_at = index
@@ -665,7 +675,7 @@ return function()
   eq(journal_reason, esc_reason, "the journal reason is the persisted failure_reason")
   eq(type(note_at), "number", "the escalation note is in the journal")
   eq(note_at < failed_at, true, "the note is written before the failed transition")
-  has(esc_note, esc_expected_note, "the note keeps its exact text")
+  has(esc_note, esc_expected_note, "the note keeps the recover-classified prefix")
 
   -- review: a stored round at the budget is never reviewed --------------------
   --
@@ -854,6 +864,163 @@ return function()
   has(table.concat(after_protstale.notes or {}, "\n"),
     "stale review verdict discarded: status=running",
     "the stale protected verdict is journaled as a note")
+
+  -- review: convergence by delta ----------------------------------------------
+  --
+  -- T0 (a)-(e): the review converges when no gating defect is left, and a gating
+  -- finding repeated from the previous round is an escalation, not a new round.
+  do
+  local posted2 = {}
+  local capture2 = {}
+  for key, value in pairs(git) do
+    capture2[key] = value
+  end
+  capture2.pr_comment = function(ref, body, opts)
+    posted2[#posted2 + 1] = { ref = ref, body = body, opts = opts }
+    return { commented = true }
+  end
+
+  -- A round that already asked for changes and was re-implemented: the review
+  -- is stored, and the task is back in `reviewing` for the next round.
+  local function prior_round(task_id, sha, findings, round, max_rounds)
+    local review_fields = { round = round, max_rounds = max_rounds, commit_sha = sha }
+    if #findings > 0 then
+      review_fields.findings = findings
+    end
+    state.set_fields(root, task_id, { review = review_fields })
+    state.transition(root, task_id, "changes_requested", { phase = "review" })
+    state.transition(root, task_id, "running", { phase = "implement" })
+    state.transition(root, task_id, "verifying", { phase = "verify" })
+    state.transition(root, task_id, "reviewing", { phase = "review" })
+  end
+
+  -- (a) round 1 with a `major` finding asks for changes.
+  local wt_a, id_a = seed_worktree({ ["src/a.lua"] = "return 1\n" })
+  make_task(id_a)
+  local a_result = review.review(review_opts(id_a, wt_a, function()
+    return { ok = true, text = '{"findings":[{"severity":"major","message":"missing test","path":"src/a.lua","line":3}]}' }
+  end))
+  eq(a_result.ok, false, "(a) a major finding blocks")
+  eq(a_result.changes_requested, true, "(a) a major finding asks for changes")
+  eq(a_result.escalated, nil, "(a) round 1 is not an escalation")
+  eq(a_result.round, 1, "(a) the blocked review is round 1")
+  eq(state.load(root).tasks[id_a].status, "changes_requested", "(a) the task asks for an implementation tour")
+
+  -- (b) round 2 with only `minor`/`nit` approves, and the findings are mirrored
+  -- on the PR without opening a round.
+  local wt_b, id_b, sha_b = seed_worktree({ ["src/b.lua"] = "return 2\n" })
+  make_task(id_b, { pr = { number = 42, url = "https://github.com/example/repo/pull/42", state = "open" } })
+  prior_round(id_b, sha_b, {
+    { severity = "major", message = "missing test", path = "src/b.lua", line = 3 },
+  }, 1, 3)
+  local b_result = review.review(review_opts(id_b, wt_b, function()
+    return { ok = true, text = '{"findings":[{"severity":"minor","message":"could polish"},{"severity":"nit","message":"taste"}]}' }
+  end, { git = capture2 }))
+  eq(b_result.ok, true, "(b) minor/nit only approve: " .. tostring(b_result.error))
+  eq(b_result.approved, true, "(b) minor/nit only approve")
+  eq(b_result.changes_requested, nil, "(b) minor/nit do not ask for changes")
+  eq(b_result.round, 2, "(b) the approval is round 2")
+  eq(#b_result.findings, 2, "(b) both mirror findings are reported")
+  eq(#posted2, 1, "(b) one review comment is posted on approval")
+  has(posted2[1].body, "could polish", "(b) the mirrored comment carries the minor")
+  has(posted2[1].body, "taste", "(b) the mirrored comment carries the nit")
+  eq(state.load(root).tasks[id_b].status, "reviewing", "(b) an approving review leaves the status alone")
+
+  -- (c) round 2 with no new finding (empty delta) approves.
+  local wt_c, id_c, sha_c = seed_worktree({ ["src/c.lua"] = "return 3\n" })
+  make_task(id_c)
+  prior_round(id_c, sha_c, { { severity = "minor", message = "could polish", path = "src/c.lua" } }, 1, 3)
+  local c_result = review.review(review_opts(id_c, wt_c, function()
+    return { ok = true, text = CLEAN }
+  end))
+  eq(c_result.ok, true, "(c) a clean delta approves: " .. tostring(c_result.error))
+  eq(c_result.approved, true, "(c) a clean delta approves")
+  eq(c_result.round, 2, "(c) the approval is round 2")
+
+  -- (d) the same `blocking` finding repeated after a correction is a typed
+  -- `review_stuck` escalation naming the finding, its path and the sha, not a
+  -- budget failure.
+  local wt_d, id_d, sha_d = seed_worktree({ ["src/a.lua"] = "return 4\n" })
+  make_task(id_d)
+  prior_round(id_d, sha_d, {
+    { severity = "blocking", message = "no test covers the change", path = "src/a.lua", line = 2, rule = "tests" },
+  }, 1, 3)
+  local d_result = review.review(review_opts(id_d, wt_d, function()
+    return { ok = true, text = BLOCKING }
+  end))
+  eq(d_result.ok, false, "(d) a repeated blocking finding does not approve")
+  eq(d_result.escalated, true, "(d) a repeated blocking finding escalates")
+  eq(d_result.escalation, "review_stuck", "(d) the escalation is typed review_stuck")
+  eq(d_result.escalation_cause, "review_stuck", "(d) the escalation cause is review_stuck")
+  eq(d_result.changes_requested, nil, "(d) a repeated finding does not open another tour")
+  eq(d_result.round, 2, "(d) the stuck escalation names the round")
+  eq(d_result.sha, sha_d, "(d) the stuck escalation names the sha")
+  local after_d = state.load(root).tasks[id_d]
+  eq(after_d.status, "failed", "(d) the stuck review fails the task with a typed cause")
+  local d_note = table.concat(after_d.notes or {}, "\n")
+  has(d_note, "review escalated after 2 rounds", "(d) the note keeps the classified prefix")
+  has(d_note, "review stuck", "(d) the note names the stuck cause")
+  has(d_note, "no test covers the change", "(d) the note names the finding")
+  has(d_note, "src/a.lua:2", "(d) the note names the finding path")
+  has(d_note, sha_d, "(d) the note names the reviewed sha")
+  local d_reason = after_d.failure_reason or ""
+  has(d_reason, "review escalated after 2 rounds", "(d) the reason keeps the classified prefix")
+  has(d_reason, "review stuck", "(d) the reason names the stuck cause")
+  has(d_reason, "no test covers the change", "(d) the reason names the finding")
+  has(d_reason, "src/a.lua:2", "(d) the reason names the finding path")
+  has(d_reason, sha_d, "(d) the reason names the reviewed sha")
+
+  -- (e) a last allowed round carrying only minor/nit never fails the task.
+  local wt_e, id_e, sha_e = seed_worktree({ ["src/e.lua"] = "return 5\n" })
+  make_task(id_e)
+  prior_round(id_e, sha_e, { { severity = "minor", message = "earlier remark", path = "src/e.lua" } }, 2, 3)
+  local e_result = review.review(review_opts(id_e, wt_e, function()
+    return { ok = true, text = '{"findings":[{"severity":"minor","message":"still minor"},{"severity":"nit","message":"still a nit"}]}' }
+  end))
+  eq(e_result.ok, true, "(e) minor/nit at the budget approve: " .. tostring(e_result.error))
+  eq(e_result.approved, true, "(e) minor/nit at the budget approve")
+  eq(e_result.round, 3, "(e) the approval is the last round")
+  local after_e = state.load(root).tasks[id_e]
+  eq(after_e.status, "reviewing", "(e) a last-round minor/nit does not fail the task")
+  eq(after_e.failure_reason, nil, "(e) a last-round minor/nit leaves no failure reason")
+  eq(table.concat(after_e.notes or {}, "\n"):find("escalated", 1, true), nil,
+    "(e) no escalation note is written for a last-round approval")
+
+  -- A new gating finding at the budget is the safety valve: the escalation
+  -- carries the last round's findings (severity, path:line, message) and sha.
+  local wt_f, id_f, sha_f = seed_worktree({ ["src/f.lua"] = "return 6\n" })
+  make_task(id_f)
+  prior_round(id_f, sha_f, { { severity = "major", message = "first defect", path = "src/f.lua" } }, 2, 3)
+  local f_result = review.review(review_opts(id_f, wt_f, function()
+    return { ok = true, text = '{"findings":[{"severity":"major","message":"a new defect","path":"src/f.lua","line":4}]}' }
+  end))
+  eq(f_result.ok, false, "a new gating finding at the budget does not approve")
+  eq(f_result.escalated, true, "a new gating finding at the budget escalates")
+  eq(f_result.round, 3, "the budget escalation is the last round")
+  local f_note = table.concat(state.load(root).tasks[id_f].notes or {}, "\n")
+  has(f_note, "review escalated after 3 rounds", "the budget note keeps the prefix")
+  has(f_note, "a new defect", "the budget note names the finding")
+  has(f_note, "src/f.lua:4", "the budget note names path and line")
+  has(f_note, "major", "the budget note names the severity")
+  has(f_note, sha_f, "the budget note names the reviewed sha")
+
+  -- The gating threshold is code-owned: an unknown override falls back to
+  -- blocking+major, never to "everything blocks".
+  local wt_g, id_g = seed_worktree({ ["src/g.lua"] = "return 7\n" })
+  make_task(id_g)
+  local g_result = review.review(review_opts(id_g, wt_g, function()
+    return { ok = true, text = '{"findings":[{"severity":"major","message":"still gating","path":"src/g.lua"}]}' }
+  end, { gating_severities = { "not-a-severity" } }))
+  eq(g_result.changes_requested, true, "an unknown gating override falls back to blocking+major")
+
+  -- A known override narrows the threshold: a `minor` then opens a round.
+  local wt_h, id_h = seed_worktree({ ["src/h.lua"] = "return 8\n" })
+  make_task(id_h)
+  local h_result = review.review(review_opts(id_h, wt_h, function()
+    return { ok = true, text = '{"findings":[{"severity":"minor","message":"promoted","path":"src/h.lua"}]}' }
+  end, { gating_severities = { "minor" } }))
+  eq(h_result.changes_requested, true, "a known gating override narrows the threshold")
+  end
 
   -- store --------------------------------------------------------------------
 
