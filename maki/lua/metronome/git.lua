@@ -730,22 +730,29 @@ end
 
 -- The facts a residue entry carries about its owner: the id, the status and
 -- whether the work must be preserved.
+--
+-- Protection is the safe default. It is dropped only when the caller loaded a
+-- task record that positively says the task is finished (merged/deployed), or
+-- when not even a task id can be recovered -- a checkout named after nothing is
+-- residue nobody can resume. A checkout named after a task whose record the
+-- caller did not load is *kept*: that task may be failed, stalled or abandoned,
+-- and deleting its worktree would destroy resumable work. Callers that know a
+-- particular task-identified checkout is dead say so in `opts.remove`.
 local function residue_owner(lookup, worktree, branch)
   local task = residue_associate(lookup, worktree, branch)
   local id = task and task.id
     or residue_task_id(type(worktree) == "string" and (worktree:gsub("/+$", ""):match("([^/]+)$")))
     or residue_task_id(branch)
   local status = task and task.status or nil
-  -- No task record means no active or resumable task owns the worktree, which
-  -- is exactly the "registered but owned by nobody" residue cleanup targets.
-  local protected = false
   if task then
-    protected = RESIDUE_DONE[tostring(status)] ~= true
+    return id, status, RESIDUE_DONE[tostring(status)] ~= true
   end
-  return id, status, protected
+  return id, status, id ~= nil
 end
 
-local function residue_expected(paths, path)
+-- Membership test shared by the keep list (`opts.expected`) and the removal list
+-- (`opts.remove`): both are plain arrays of worktree paths.
+local function residue_has_path(paths, path)
   if type(paths) ~= "table" or type(path) ~= "string" then
     return false
   end
@@ -867,8 +874,11 @@ end
 -- is reported as an error while still returning every entry found so far.
 --
 -- `opts.tasks` (an array or a map keyed by id) supplies the status of each task;
--- `opts.expected` lists worktree paths that must never be removed. Task ids are
--- recovered from the path or branch even without that list.
+-- `opts.expected` lists worktree paths that must never be removed; `opts.remove`
+-- lists worktree paths the caller has positively identified as removable, which
+-- is the only way to clean a task-identified checkout whose task record is not
+-- available. Task ids are recovered from the path or branch even without the
+-- task list, and such an unowned-but-named checkout stays protected.
 function M.residue(repo, opts)
   local out = {}
   if type(repo) ~= "string" or repo == "" then
@@ -891,6 +901,11 @@ function M.residue(repo, opts)
       local head = residue_read_line(maki.fs.joinpath(gd.dir, "HEAD"))
       local branch = head and residue_short_branch(head:match("^ref:%s*(.+)$") or nil) or nil
       local id, status, protected = residue_owner(lookup, gd.worktree, branch)
+      -- A caller that positively identified the checkout as removable lifts the
+      -- conservative protection of a task-named worktree whose record is absent.
+      if residue_has_path(opts.remove, gd.worktree) then
+        protected = false
+      end
 
       for _, marker in ipairs(RESIDUE_MARKERS) do
         local path = maki.fs.joinpath(gd.dir, marker.file)
@@ -937,9 +952,9 @@ function M.residue(repo, opts)
         })
       end
 
-      local expected = residue_expected(opts.expected, gd.worktree)
+      local expected = residue_has_path(opts.expected, gd.worktree)
       -- The main checkout is the repository itself: its registration is never
-      -- removed.
+      -- removed, and a keep list always wins over a removal list.
       local keep_worktree = protected or gd.main == true or expected
       push({
         type = "worktree",
@@ -965,11 +980,14 @@ end
 
 -- Clean what residue() found, and only that.
 --
--- Markers in the git dir of a finished or unknown owner are dropped, an orphan
--- lock is removed, and a registered worktree that no active or resumable task
--- owns is unregistered with `git worktree remove --force` (its branch and any
--- checkpoint survive -- a retry re-attaches to them). `git worktree prune` then
--- drops registrations whose directory is gone. A lock a live process holds is
+-- Markers in the git dir of a finished or truly unowned owner are dropped, an
+-- orphan lock is removed, and a registered worktree that no active or resumable
+-- task owns is unregistered with `git worktree remove --force` (its branch and
+-- any checkpoint survive -- a retry re-attaches to them). Ownership must be
+-- proven finished, not merely unproven: a task-named checkout whose record the
+-- caller did not load stays protected unless `opts.remove` lists it, so a
+-- failed/stalled/abandoned task's worktree is never destroyed. `git worktree
+-- prune` then drops registrations whose directory is gone. A lock a live process holds is
 -- reported and kept: the holder is re-probed at removal time, because a git may
 -- have taken the lock since detection. A marker or worktree belonging to a
 -- failed/stalled/abandoned or still-running task is likewise reported, never
@@ -1018,6 +1036,11 @@ function M.clear_residue(repo, residue, opts)
           if task then
             protected = RESIDUE_DONE[tostring(task.status)] ~= true
           end
+          -- An explicit removal list is positive knowledge that the checkout is
+          -- dead, so its markers go with it; the main checkout never lists.
+          if residue_has_path(opts.remove, entry.worktree) then
+            protected = false
+          end
           if protected then
             keep = {
               reason = entry.removable == false and "marked non-removable"
@@ -1042,14 +1065,22 @@ function M.clear_residue(repo, residue, opts)
         end
       elseif kind == "worktree" then
         local task = residue_associate(lookup, entry.worktree or path, entry.branch)
-        local protected = entry.main == true or entry.protected == true
+        local main = entry.main == true
+        local protected = main or entry.protected == true or entry.removable == false
         -- A fresh task list wins over a stale entry: a merged task's worktree
         -- becomes removable, and a task that went back to running becomes
         -- protected even if the residue was collected earlier.
         if task then
           protected = RESIDUE_DONE[tostring(task.status)] ~= true
         end
-        if residue_expected(opts.expected, path) then
+        -- Only positive knowledge authorizes removal of a task-identified
+        -- checkout: a caller's removal list. Without it an unloaded task record
+        -- leaves `entry.protected` true, so a resumable task's worktree is kept.
+        if residue_has_path(opts.remove, path) then
+          protected = false
+        end
+        -- The main checkout and an explicit keep list always win.
+        if main or residue_has_path(opts.expected, path) then
           protected = true
         end
         if protected then

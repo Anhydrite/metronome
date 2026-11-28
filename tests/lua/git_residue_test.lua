@@ -20,6 +20,9 @@ return function()
   local wt_active = maki.fs.joinpath(worktrees, "T-20261128-0101")
   local wt_failed = maki.fs.joinpath(worktrees, "T-20261128-0102")
   local wt_stale = maki.fs.joinpath(worktrees, "T-20261128-0103")
+  -- A checkout named after no task at all: nobody can resume it, so cleanup may
+  -- drop it without any further proof of death.
+  local wt_orphan = maki.fs.joinpath(worktrees, "scratch-wt")
 
   local function sh(args, cwd)
     local job = maki.fn.jobstart(args, { cwd = cwd, scope = "plugin" })
@@ -76,16 +79,21 @@ return function()
   eq(code, 0, "failed worktree created: " .. out:sub(1, 80))
   code, out = sh({ "git", "worktree", "add", "-b", "metronome/stale-T-20261128-0103", wt_stale, "main" }, repo)
   eq(code, 0, "stale worktree created: " .. out:sub(1, 80))
-  -- Uncommitted work in the stale checkout proves the removal is a deliberate
+  code, out = sh({ "git", "worktree", "add", "-b", "scratch/leftover", wt_orphan, "main" }, repo)
+  eq(code, 0, "orphan worktree created: " .. out:sub(1, 80))
+  -- Uncommitted work in the cleaned checkouts proves the removal is a deliberate
   -- force, not a silent skip of a dirty directory.
   maki.fs.write(maki.fs.joinpath(wt_stale, "scratch.txt"), "uncommitted\n")
+  maki.fs.write(maki.fs.joinpath(wt_orphan, "scratch.txt"), "uncommitted\n")
 
   local repo_git = gitdir_of(repo)
   local active_git = gitdir_of(wt_active)
   local stale_git = gitdir_of(wt_stale)
+  local orphan_git = gitdir_of(wt_orphan)
   eq(type(repo_git) == "string" and repo_git ~= "", true, "repo git dir resolved")
   eq(type(active_git) == "string" and active_git ~= "", true, "worktree git dir resolved")
   eq(type(stale_git) == "string" and stale_git ~= "", true, "unowned worktree git dir resolved")
+  eq(type(orphan_git) == "string" and orphan_git ~= "", true, "orphan worktree git dir resolved")
 
   -- Interrupted history rewrites: two markers in the main checkout, one in a
   -- task worktree, one in the unowned worktree, so the association with the
@@ -94,6 +102,7 @@ return function()
   maki.fs.write(maki.fs.joinpath(repo_git, "MERGE_HEAD"), "1111111111111111111111111111111111111111\n")
   maki.fs.write(maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD"), "2222222222222222222222222222222222222222\n")
   maki.fs.write(maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD"), "3333333333333333333333333333333333333333\n")
+  maki.fs.write(maki.fs.joinpath(orphan_git, "REBASE_HEAD"), "4444444444444444444444444444444444444444\n")
 
   -- Orphan lock: nothing holds it, so it is removable.
   local orphan_lock = maki.fs.joinpath(repo_git, "index.lock")
@@ -114,9 +123,14 @@ return function()
     },
   }
 
+  -- `remove` is the caller's positive proof that a task-named checkout is dead:
+  -- the stale worktree is named after T-20261128-0103 but that task's record is
+  -- deliberately absent, so only an explicit removal list may unprotect it.
+  local remove = { wt_stale }
+
   -- Detection ---------------------------------------------------------------
 
-  local residue, rerr = git.residue(repo, { tasks = tasks })
+  local residue, rerr = git.residue(repo, { tasks = tasks, remove = remove })
   eq(rerr, nil, "residue has no error: " .. tostring(rerr))
   eq(type(residue), "table", "residue is a list")
 
@@ -143,8 +157,16 @@ return function()
   local stale_cherry = find(residue, "cherry_pick_head", maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD"))
   eq(stale_cherry ~= nil, true, "unowned worktree marker detected")
   eq(stale_cherry and stale_cherry.task_id, "T-20261128-0103", "unowned marker names the task of its path")
-  eq(stale_cherry and stale_cherry.protected, false, "unowned worktree marker is not protected")
-  eq(stale_cherry and stale_cherry.removable, true, "unowned worktree marker is removable")
+  eq(stale_cherry and stale_cherry.protected, false, "removal-listed worktree marker is not protected")
+  eq(stale_cherry and stale_cherry.removable, true, "removal-listed worktree marker is removable")
+
+  -- A marker in a checkout named after no task is residue nobody can resume:
+  -- it needs no removal list.
+  local orphan_marker = find(residue, "rebase_head", maki.fs.joinpath(orphan_git, "REBASE_HEAD"))
+  eq(orphan_marker ~= nil, true, "orphan worktree marker detected")
+  eq(orphan_marker and orphan_marker.task_id, nil, "orphan marker names no task")
+  eq(orphan_marker and orphan_marker.protected, false, "orphan marker is not protected")
+  eq(orphan_marker and orphan_marker.removable, true, "orphan marker is removable")
 
   local orphan = find(residue, "index_lock")
   eq(orphan ~= nil, true, "orphan index.lock detected")
@@ -162,10 +184,17 @@ return function()
   eq(failed_entry and failed_entry.status, "failed", "failed worktree carries its status")
 
   local stale_entry = find(residue, "worktree", wt_stale)
-  eq(stale_entry ~= nil, true, "unowned worktree listed")
-  eq(stale_entry and stale_entry.protected, false, "unowned worktree is not protected")
-  eq(stale_entry and stale_entry.removable, true, "unowned worktree is removable")
+  eq(stale_entry ~= nil, true, "stale worktree listed")
+  eq(stale_entry and stale_entry.protected, false, "removal-listed worktree is not protected")
+  eq(stale_entry and stale_entry.removable, true, "removal-listed worktree is removable")
   eq(stale_entry and stale_entry.task_id, "T-20261128-0103", "task id derived from the worktree path")
+  eq(stale_entry and stale_entry.status, nil, "the stale task record is genuinely absent")
+
+  local orphan_entry = find(residue, "worktree", wt_orphan)
+  eq(orphan_entry ~= nil, true, "orphan worktree listed")
+  eq(orphan_entry and orphan_entry.task_id, nil, "orphan worktree names no task")
+  eq(orphan_entry and orphan_entry.protected, false, "a checkout named after no task is not protected")
+  eq(orphan_entry and orphan_entry.removable, true, "a checkout named after no task is removable")
 
   local main_entry = find(residue, "worktree", repo)
   eq(main_entry ~= nil, true, "main checkout listed")
@@ -183,13 +212,26 @@ return function()
   eq((find(from_wt, "worktree", repo) or {}).main, true, "main checkout still flagged from a worktree")
 
   -- Detection without task knowledge: still structured, never raises, and the
-  -- task id is recovered from the path.
+  -- task id is recovered from the path. An absent task record is *not* proof
+  -- the task is dead: a task-named checkout stays protected.
   local bare, berr = git.residue(repo)
   eq(berr, nil, "residue without tasks has no error")
   local bare_stale = find(bare, "worktree", wt_stale)
-  eq(bare_stale ~= nil, true, "unowned worktree found without task knowledge")
+  eq(bare_stale ~= nil, true, "task-named worktree found without task knowledge")
   eq(bare_stale and bare_stale.task_id, "T-20261128-0103", "task id recovered without task knowledge")
-  eq(bare_stale and bare_stale.protected, false, "no task means no protection")
+  eq(bare_stale and bare_stale.protected, true,
+    "a task-named worktree is protected when its task record is not loaded")
+  eq(bare_stale and bare_stale.removable, false,
+    "a task-named worktree is not removable without positive proof it is dead")
+  eq((find(bare, "worktree", wt_orphan) or {}).protected, false,
+    "a checkout named after no task is still unprotected without task knowledge")
+
+  -- ... and cleanup honours the safe default: nothing but the orphan checkout
+  -- may be touched, even with no task list at all.
+  local bare_report = git.clear_residue(repo, { bare_stale }, {})
+  eq(exists(wt_stale), true, "task-named worktree survives cleanup without task knowledge")
+  eq(bare_report and #bare_report.kept, 1, "cleanup reports the kept task-named worktree")
+  eq(bare_report and #bare_report.removed, 0, "cleanup removes no task-named worktree")
 
   -- A lock a live process holds is reported, never broken.
   local live_lock = maki.fs.joinpath(repo_git, "index.lock")
@@ -243,7 +285,7 @@ return function()
 
   -- Cleanup -----------------------------------------------------------------
 
-  local report, cerr = git.clear_residue(repo, residue, { tasks = tasks })
+  local report, cerr = git.clear_residue(repo, residue, { tasks = tasks, remove = remove })
   eq(cerr, nil, "cleanup has no error: " .. tostring(cerr))
   eq(type(report), "table", "cleanup returns a report")
 
@@ -256,7 +298,9 @@ return function()
   eq(exists(maki.fs.joinpath(active_git, "CHERRY_PICK_HEAD")), true,
     "running task CHERRY_PICK_HEAD kept")
   eq(exists(maki.fs.joinpath(stale_git, "CHERRY_PICK_HEAD")), false,
-    "unowned worktree CHERRY_PICK_HEAD removed")
+    "removal-listed worktree CHERRY_PICK_HEAD removed")
+  eq(exists(maki.fs.joinpath(orphan_git, "REBASE_HEAD")), false,
+    "orphan worktree REBASE_HEAD removed")
   local kept_marker
   for _, kept in ipairs(report.kept) do
     if kept.type == "cherry_pick_head" then kept_marker = kept end
@@ -270,8 +314,10 @@ return function()
     local path = line:match("^worktree%s+(.+)$")
     if path then present[path] = true end
   end
-  eq(present[wt_stale], nil, "unowned worktree unregistered")
-  eq(exists(wt_stale), false, "unowned worktree directory removed")
+  eq(present[wt_stale], nil, "removal-listed worktree unregistered")
+  eq(exists(wt_stale), false, "removal-listed worktree directory removed")
+  eq(present[wt_orphan], nil, "orphan worktree unregistered")
+  eq(exists(wt_orphan), false, "orphan worktree directory removed")
   eq(present[wt_active], true, "running task worktree kept")
   eq(present[wt_failed], true, "failed (resumable) task worktree kept")
   eq(exists(wt_active), true, "running task worktree still on disk")
