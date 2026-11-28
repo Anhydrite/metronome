@@ -1948,12 +1948,78 @@ function M.push(worktree, branch, opts)
   return true
 end
 
+-- Split git's NUL-separated `--name-status -z` stream into tokens. Paths may
+-- contain spaces, tabs or quotes, so a NUL is the only safe separator; a line
+-- parser would misread a rename whose paths happen to look like a status line.
+local function split_nul(text)
+  local tokens = {}
+  local start = 1
+  while true do
+    local at = text:find("\0", start, true)
+    if not at then
+      if start <= #text then
+        tokens[#tokens + 1] = text:sub(start)
+      end
+      return tokens
+    end
+    tokens[#tokens + 1] = text:sub(start, at - 1)
+    start = at + 1
+  end
+end
+
+-- The status letter(s) of one `--name-status` record, e.g. "M", "D", "R100".
+local function status_kind(status)
+  return tostring(status):sub(1, 1)
+end
+
+-- Parse `--name-status -z` output into records.
+--
+-- A rename/copy record carries the source then the destination; every other
+-- record carries a single path. The record keeps the raw status ("R100") so a
+-- caller can quote exactly what git observed.
+local function parse_name_status(text)
+  local tokens = split_nul(text)
+  local records = {}
+  local i = 1
+  while i <= #tokens do
+    local status = tokens[i]
+    if status == "" then
+      i = i + 1
+    else
+      local kind = status_kind(status)
+      if kind == "R" or kind == "C" then
+        records[#records + 1] = {
+          status = status,
+          from = tokens[i + 1],
+          to = tokens[i + 2],
+          path = tokens[i + 2],
+        }
+        i = i + 3
+      else
+        records[#records + 1] = {
+          status = status,
+          path = tokens[i + 1],
+        }
+        i = i + 2
+      end
+    end
+  end
+  return records
+end
+
 -- Files a branch would change against its base, so the scheduler can refuse
 -- overlapping work before it starts.
 --
 -- `opts.three_dot = true` asks for `<base>...HEAD`: the merge base compared to
 -- the branch head. That is the range convergence needs, because it ignores
 -- commits made on the base after the branch was cut.
+--
+-- Rename detection (`-M`) is on so a move is reported as one record rather
+-- than a deletion plus an addition. The first return value stays the flat,
+-- sorted list of paths the scheduler has always consumed -- a rename con-
+-- tributes both its source and its destination, so the overlap check sees the
+-- whole move. The third return value is the raw record list, where a rename
+-- keeps `from`/`to`; callers that only need names ignore it.
 function M.changed_files(worktree, base_ref, opts)
   opts = type(opts) == "table" and opts or {}
   local range = base_ref or "HEAD"
@@ -1961,21 +2027,30 @@ function M.changed_files(worktree, base_ref, opts)
     range = range .. "...HEAD"
   end
   local result, err = run({
-    "git", "-C", worktree, "diff", "--name-only", range,
+    "git", "-C", worktree, "diff", "--name-status", "-M", "-z", range,
   })
   if not result then
     return nil, err
   end
   if not result.ok then
-    return fail("diff --name-only", result)
+    return fail("diff --name-status", result)
   end
-  local files = {}
-  for line in result.stdout:gmatch("[^\n]+") do
-    if line ~= "" then
-      files[#files + 1] = line
+  local records = parse_name_status(result.stdout or "")
+  local seen, files = {}, {}
+  for _, record in ipairs(records) do
+    local paths = { record.path }
+    if record.from then
+      paths = { record.from, record.to }
+    end
+    for _, path in ipairs(paths) do
+      if type(path) == "string" and path ~= "" and not seen[path] then
+        seen[path] = true
+        files[#files + 1] = path
+      end
     end
   end
-  return files
+  table.sort(files)
+  return files, nil, records
 end
 
 -- The files a ref contains, read from git rather than from the working tree.
