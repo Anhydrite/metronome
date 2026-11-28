@@ -64,6 +64,11 @@ return function()
     { "pytest .", "a bare dot argument after a program" },
     { "eslint .", "a linter over the current directory" },
     { "grep -r foo .", "a recursive grep ending with a dot" },
+    -- Two bare words are program + argument, never a sentence: a grammatical
+    -- argument after a two-word program call must not read as prose.
+    { "make all", "a make target that is also a stop-word" },
+    { "echo on", "an echo argument that is also a stop-word" },
+    { "git branch all", "a branch named like a stop-word" },
     -- A program that is not installed here is not a shape problem.
     { "terraform apply -auto-approve", "a plausible program word" },
   }

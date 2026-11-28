@@ -648,8 +648,15 @@ local function looks_like_prose(words, program_index)
         stops = stops + 1
       end
     end
+    -- A two-word run is program + argument (`make all`, `echo on`,
+    -- `git branch all`), never a sentence: many programs take a bare word
+    -- that happens to be grammatical. Only a longer run can be a sentence, so
+    -- the immediately-following grammatical word counts from three words on.
     local after_program = words_run[2]
-    if (after_program and PROSE_STOPWORDS[after_program:lower()]) or stops >= 2 then
+    if #words_run >= 3 and after_program and PROSE_STOPWORDS[after_program:lower()] then
+      return true
+    end
+    if stops >= 2 then
       return true
     end
   end
