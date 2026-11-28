@@ -14,6 +14,7 @@ return function()
   local git = load_module("git")
   local state = load_module("state")
   local checks = load_module("checks")
+  local deploy = load_module("deploy")
 
   -- test_dir() empties and recreates the per-test workspace, so two runs (or
   -- two tests) never share a journal, a temporary repository or a worktree.
@@ -179,6 +180,21 @@ return function()
       parts[#parts + 1] = '"baseRefName":"' .. base_ref .. '"'
     end
     return "{" .. table.concat(parts, ",") .. "}"
+  end
+
+  -- The report's field set: a red report and a green one are read by the same
+  -- consumers, so the red verdict may only add fields, never drop one.
+  local function report_keys(report)
+    local keys = {}
+    for k in pairs(type(report) == "table" and report or {}) do
+      keys[#keys + 1] = tostring(k)
+    end
+    table.sort(keys)
+    return keys
+  end
+
+  local function has_key(keys, key)
+    return ("," .. table.concat(keys, ",") .. ","):find("," .. key .. ",", 1, true) ~= nil
   end
 
   -- Helpers -------------------------------------------------------------------
@@ -675,12 +691,168 @@ return function()
     pr = 42,
   })
   eq(res5 and res5.ok, false, "red post-merge checks are not ok")
-  eq(res5 and res5.error, "post-merge checks failed", "red checks say so plainly")
   eq(res5 and res5.checks and res5.checks.ok, false, "the checks result is red")
+
+  -- The failure sends the operator to `checks/<task>.json`, so that file has to
+  -- exist, at exactly the path the result cites. A red report written before
+  -- `fail_task` is the point: a cited path that does not exist is a dead end.
+  local cited5 = maki.fs.joinpath(root, "checks", id5 .. ".json")
+  eq(res5 and res5.checks_report, cited5, "the red result carries the report path")
+  eq(maki.fs.read(cited5) ~= nil, true, "the red report exists at the cited path")
+  has(res5 and res5.error, "post-merge checks failed", "red checks say what happened")
+  has(res5 and res5.error, "post-merge checks failed: read the checks report at " .. cited5,
+    "red checks cite the report's real path")
+  eq(res5 and res5.diagnosis and res5.diagnosis.cause, "checks_failed",
+    "the red failure is typed checks_failed")
+  eq(res5 and res5.diagnosis and res5.diagnosis.checks_report, cited5,
+    "the diagnosis carries the same path")
+  has(res5 and res5.diagnosis and res5.diagnosis.remedy, cited5, "the remedy cites the same path")
+
+  local decoded5_ok, decoded5 = pcall(maki.json.decode, maki.fs.read(cited5) or "")
+  eq(decoded5_ok, true, "the red report is valid JSON")
+  eq(decoded5 and decoded5.ok, false, "the red report records ok=false")
+  eq(decoded5 and decoded5.task_id, id5, "the red report names the task")
+  eq(decoded5 and decoded5.path, cited5, "the red report cites its own path")
+  eq(decoded5 and type(decoded5.at), "string", "the red report is timestamped")
+  eq(decoded5 and type(decoded5.ran), "number", "the red report counts the checks that ran")
+  eq(decoded5 and type(decoded5.results), "table", "the red report carries the results")
+  eq(decoded5 and type(decoded5.failed), "table", "the red report lists the failed entries")
+  eq(decoded5 and type(decoded5.failed and decoded5.failed[1]), "table",
+    "the red report carries the failing entry")
+  eq(decoded5 and decoded5.failed and decoded5.failed[1] and decoded5.failed[1].code, 1,
+    "the red report keeps the non-zero exit code")
+  eq(decoded5 and type(decoded5.cause), "string", "the red report names a cause")
+
+  -- The green report written by the same writer for the same shape is the
+  -- reference: the red one keeps every field of it and adds failed/cause/path.
+  local green_probe = checks.write_report(root, "T-merge-green-probe",
+    { ok = true, ran = 1, results = {} }, {})
+  eq(type(green_probe), "string", "a green probe report is written")
+  local green_ok, decoded_green = pcall(maki.json.decode, maki.fs.read(green_probe or "") or "")
+  eq(green_ok, true, "the green probe report is valid JSON")
+  local green_keys = report_keys(decoded_green)
+  local red_keys = report_keys(decoded5)
+  for _, key in ipairs(green_keys) do
+    eq(has_key(red_keys, key), true, "the red report keeps the green field " .. key)
+  end
+  for _, key in ipairs({ "failed", "cause", "path" }) do
+    eq(has_key(red_keys, key), true, "the red report adds its field " .. key)
+  end
+  eq(has_key(red_keys, "sha"), false, "the red report keeps the green field set unchanged")
+
+  -- A red verdict that carried a rollback keeps `rolled_back` and `checkpoint`
+  -- in the report too: the writer's field set is the same whichever verdict a
+  -- post-merge run produces.
+  local rolled_probe = checks.write_report(root, "T-merge-rolled-probe",
+    { ok = false, rolled_back = true, checkpoint = "abc123", ran = 1, results = {} }, {})
+  eq(type(rolled_probe), "string", "a rolled-back red probe report is written")
+  local rolled_ok, decoded_rolled = pcall(maki.json.decode, maki.fs.read(rolled_probe or "") or "")
+  eq(rolled_ok, true, "the rolled-back probe report is valid JSON")
+  eq(decoded_rolled and decoded_rolled.rolled_back, true, "the red report keeps the rollback flag")
+  eq(decoded_rolled and decoded_rolled.checkpoint, "abc123", "the red report keeps the checkpoint")
+  eq(decoded_rolled and decoded_rolled.ok, false, "the red report records ok=false")
 
   local after5 = state.load(root).tasks[id5]
   eq(after5 and after5.status, "failed", "task is failed after red post-merge checks")
   eq(state.deploy_pending(root).base, "keepme", "red checks do not record a pending base")
+
+  -- The journal note names the same file, and a red report on disk still makes
+  -- the deploy guard refuse the task.
+  local note5 = false
+  for _, note in ipairs(after5 and after5.notes or {}) do
+    if type(note) == "string" and note:find(cited5, 1, true) then
+      note5 = true
+    end
+  end
+  eq(note5, true, "the merge failure note cites the report path")
+
+  local guard5, guard5_err = deploy.guard({
+    id = id5,
+    status = "merged",
+    pr = { number = 42, url = "https://github.com/example/shop/pull/42", state = "merged" },
+  }, root, { verify_pr = false })
+  eq(guard5, nil, "a red report on disk makes deploy refuse the task")
+  has(guard5_err, "checks are not green", "deploy names the red checks")
+
+  -- run: post-merge checks could not be run -----------------------------------
+
+  -- `verify_after_merge` returning nil plus an error means no verdict exists:
+  -- there is nothing to write and no path to cite. The error stays the verify
+  -- cause, with no checks_report, so nobody is sent to a missing file.
+  local wt10, id10 = seed_branch()
+  local task10 = seed_task(id10, wt10)
+  maki.fs.rm(failfile)
+
+  local res10 = merge.run({
+    task = task10,
+    repo = repo,
+    worktree = wt10,
+    root = root,
+    git = git,
+    state = state,
+    gh = gh,
+    checks = {
+      run = function()
+        return nil, "the checks could not be started"
+      end,
+    },
+    commands = { "true" },
+    pr = 42,
+  })
+  eq(res10 and res10.ok, false, "a verify that could not run is not ok")
+  eq(res10 and res10.error, "the checks could not be started",
+    "the verify cause is reported as-is")
+  eq(res10 and res10.checks_report, nil, "no report path is cited when the checks could not run")
+  eq((tostring(res10 and res10.error)):find("read the checks report", 1, true), nil,
+    "the error cites no checks report")
+  eq(maki.fs.read(maki.fs.joinpath(root, "checks", id10 .. ".json")), nil,
+    "no report is written when the checks could not run")
+  local after10 = state.load(root).tasks[id10]
+  eq(after10 and after10.status, "failed", "the task is failed when the checks cannot run")
+
+  -- run: the checks report cannot be written ----------------------------------
+
+  -- A red base whose report cannot be written is still a merge failure: the
+  -- write error is carried, and no path is cited for a file that is not there.
+  local wt11, id11 = seed_branch()
+  local task11 = seed_task(id11, wt11)
+  local red11 = {
+    ok = false,
+    ran = 1,
+    results = { { command = "false", code = 3, ok = false, stdout = "", stderr = "red" } },
+    failed = { { command = "false", code = 3, ok = false, stdout = "", stderr = "red" } },
+  }
+  local res11 = merge.run({
+    task = task11,
+    repo = repo,
+    worktree = wt11,
+    root = root,
+    git = git,
+    state = state,
+    gh = gh,
+    checks = {
+      run = function()
+        return red11
+      end,
+      write_report = function()
+        return nil, "the checks directory is read-only"
+      end,
+    },
+    commands = { "false" },
+    pr = 42,
+  })
+  eq(res11 and res11.ok, false, "a red base is a failure even when the report cannot be written")
+  has(res11 and res11.error, "post-merge checks failed",
+    "the failure keeps the post-merge wording")
+  has(res11 and res11.error, "the checks directory is read-only",
+    "the failure includes the write error")
+  eq((tostring(res11 and res11.error)):find("read the checks report", 1, true), nil,
+    "no path is cited when the write failed")
+  eq(res11 and res11.checks_report, nil, "no checks_report when the write failed")
+  eq(maki.fs.read(maki.fs.joinpath(root, "checks", id11 .. ".json")), nil,
+    "no report is left on disk when the write failed")
+  local after11 = state.load(root).tasks[id11]
+  eq(after11 and after11.status, "failed", "the task is failed even when the report cannot be written")
 
   -- run: auto_rebase=false ----------------------------------------------------
 
