@@ -1668,36 +1668,85 @@ function M.new(deps)
       end
 
       local checks = task.checks or cfg.checks.default
+      local timeout_ms = (cfg.checks.timeout_secs or 600) * 1000
       local verified, verify_err = deps.checks.verify({
         checks = checks,
         worktree = worktree,
-        timeout_ms = (cfg.checks.timeout_secs or 600) * 1000,
+        timeout_ms = timeout_ms,
         rollback = false,
         -- Scope the checks' XDG_STATE_HOME to this task: parallel tasks must
         -- not share the state their checks write to.
         root = paths.root,
         task_id = task_id,
       })
-      if not verified or not verified.ok then
-        -- checks.verify writes the report itself and builds an error that names
-        -- the written path, the failing command and its output: relay it
-        -- verbatim, so the journal and the retry carry the diagnosis instead of
-        -- a generic "checks failed".
-        local reason = nil
-        if type(verified) == "table" and is_non_empty(verified.error) then
-          reason = verified.error
-        elseif is_non_empty(verify_err) then
-          reason = verify_err
-        else
-          reason = "checks failed"
+      -- A red gate is re-run once in a separate, freshly scoped environment
+      -- before a model turn is spent on it: leftovers of the red run (a stale
+      -- journal, a cache, a file another task wrote at the same time) can make
+      -- a green tree look red, and a retry that re-launches the implementer on
+      -- such a false red burns a turn and a review round for nothing. The
+      -- re-run is bounded to exactly one, never a loop, and it is read-only:
+      -- the same worktree, the same checks, a different state home.
+      local function rerun_checks_once()
+        if type(deps.checks.verify) ~= "function" or type(verified) ~= "table" then
+          return nil
         end
-        return nil, {
-          ok = false,
-          phase = "verify",
-          error = reason,
-          impl = impl,
-          report_path = type(verified) == "table" and verified.report_path or nil,
+        local isolated = {
+          checks = checks,
+          worktree = worktree,
+          timeout_ms = timeout_ms,
+          rollback = false,
+          root = fs.joinpath(paths.runs, "checks-rerun"),
+          task_id = task_id,
         }
+        local ok, again = pcall(deps.checks.verify, isolated)
+        if not ok or type(again) ~= "table" then
+          return nil
+        end
+        return again
+      end
+      if not verified or not verified.ok then
+        local rerun = rerun_checks_once()
+        local rerun_green = type(rerun) == "table" and rerun.ok == true
+        if type(rerun) == "table" and type(deps.state.append) == "function" then
+          pcall(deps.state.append, paths.root, {
+            kind = "note",
+            task_id = task_id,
+            text = rerun_green
+              and "checks re-run once in a separate environment: green, the red was a false one (flaky or concurrency), continuing"
+              or "checks re-run once in a separate environment: still red, the implementer is relaunched with the report",
+          })
+        end
+        if rerun_green then
+          -- The declarative half of the verdict is the report the deploy guard
+          -- reads: a red file with a green re-run would block the deploy of a
+          -- task that is in fact green, so the isolation's result replaces it.
+          verified = rerun
+          if type(deps.checks.write_report) == "function" then
+            pcall(deps.checks.write_report, paths.root, task_id, rerun, {})
+          end
+          log(paths, "task " .. tostring(task_id)
+            .. ": checks were red once, green on an isolated re-run: continuing")
+        else
+          -- checks.verify writes the report itself and builds an error that
+          -- names the written path, the failing command and its output: relay
+          -- it verbatim, so the journal and the retry carry the diagnosis
+          -- instead of a generic "checks failed".
+          local reason = nil
+          if type(verified) == "table" and is_non_empty(verified.error) then
+            reason = verified.error
+          elseif is_non_empty(verify_err) then
+            reason = verify_err
+          else
+            reason = "checks failed"
+          end
+          return nil, {
+            ok = false,
+            phase = "verify",
+            error = reason,
+            impl = impl,
+            report_path = type(verified) == "table" and verified.report_path or nil,
+          }
+        end
       end
       -- A checks module from an older caller may not write the report itself:
       -- keep the green write so the deploy guard always finds the file. The real
@@ -1738,6 +1787,18 @@ function M.new(deps)
     if type(task.review) == "table" and type(task.review.findings) == "table"
       and #task.review.findings > 0 then
       initial_feedback = task.review.findings
+    end
+    -- A retry after a red check is the same idea: the implementer must fix the
+    -- code, not re-run the same red gate blind. The persisted message names the
+    -- failing command, its output and the report actually written, so it is a
+    -- complete work list. Never a loop of bare re-runs: one implementer turn per
+    -- bounded attempt, and only after the isolated re-run confirmed the red.
+    if initial_feedback == nil and type(task.failure) == "table"
+      and task.failure.cause == "checks_failed" then
+      initial_feedback = { {
+        severity = "blocking",
+        message = tostring(task.failure.message or "the checks are red"),
+      } }
     end
 
     -- A merge conflict is repaired here, not by relaunching the merge: a
@@ -2286,11 +2347,17 @@ function M.new(deps)
 
   -- The retry bounds for this project: the optional `[recover]` section first,
   -- recover's defaults otherwise. `auto_retry = false` keeps the escalation to
-  -- a human even for a transient cause, for a project that does not want the
+  -- a human even for an automatic cause, for a project that does not want the
   -- scheduler spending a budget on a durably broken environment.
+  --
+  -- `unified = true` selects the one recovery policy the scheduler runs: every
+  -- cause but the terminal ones is retried with a backoff while its budget is
+  -- not spent (a red check, a conflict and an unknown included — their retry
+  -- re-runs the step that repairs them), and only a spent budget escalates,
+  -- with the cause, the remedy and the attempts/max count.
   recover_opts = function(cfg)
     local section = type(cfg) == "table" and type(cfg.recover) == "table" and cfg.recover or nil
-    local out = {}
+    local out = { unified = true }
     if section then
       out.max_attempts = tonumber(section.max_attempts)
       out.backoff_base_secs = tonumber(section.backoff_base_secs)
@@ -2325,13 +2392,15 @@ function M.new(deps)
     decision = type(decision) == "table" and decision or {}
     local recover = recover_module()
     if recover and type(recover.describe) == "function" then
-      local ok, line = pcall(recover.describe, failure)
+      local ok, line = pcall(recover.describe, failure, { unified = true })
       if ok and type(line) == "string" and line ~= "" then
         -- `describe` recomputes the decision with the module's defaults; the
         -- runtime's decision may differ (project bounds, `auto_retry = false`),
         -- so name what will really happen when the two disagree.
         if type(decision.action) == "string" then
-          local eff_ok, eff = pcall(recover.decide, failure)
+          local eff_ok, eff = pcall(function()
+            return recover.policy(failure)
+          end)
           if eff_ok and type(eff) == "table" and eff.action ~= decision.action then
             local effective = decision.action == "auto_retry"
               and "automatic retry" or decision.action
@@ -2382,12 +2451,18 @@ function M.new(deps)
     failure.remediable = diagnosis.remediable ~= false
     local recover = recover_module()
     local at = tonumber(failure.at) or os.time()
-    if failure.transient then
+    -- A cause the unified policy retries gets its backoff deadline: a transient
+    -- one, and a repairable one (a red check, a conflict, an unknown) whose
+    -- retry re-runs the step that repairs it. A terminal cause schedules
+    -- nothing — only a human can unblock it.
+    local automatic = failure.transient
+      or (recover and type(recover.automatic) == "function"
+        and recover.automatic(failure.cause))
+    if automatic then
       local backoff = recover and type(recover.backoff_secs) == "function"
         and recover.backoff_secs(failure.attempts, opts) or 0
       failure.next_retry_at = at + backoff
     else
-      -- A permanent cause schedules nothing: only a human can unblock it.
       failure.next_retry_at = at
     end
     return failure
@@ -3543,7 +3618,9 @@ function M.new(deps)
     -- that will actually be persisted.
     failure = typed_failure(failure, diagnosis, ropts)
     local decision
-    if recover and type(recover.decide) == "function" then
+    if recover and type(recover.policy) == "function" then
+      decision = recover.policy(failure, ropts)
+    elseif recover and type(recover.decide) == "function" then
       decision = recover.decide(failure, ropts)
     end
     if type(decision) ~= "table" then
@@ -3647,6 +3724,12 @@ function M.new(deps)
   -- Enqueue one bounded re-dispatch of a task that failed transiently. The
   -- backoff comes from the policy; the retry itself is a plain scheduler job,
   -- so `run_pending` spawns it like any other dispatch and never blocks on it.
+  --
+  -- Every automatic retry is journaled before it is scheduled, in one machine
+  -- readable note naming the task, the typed cause, the attempt number and the
+  -- delay: the runtime.log line alone would not survive a reload, and an
+  -- external verifier has to be able to prove a failed task was really retried
+  -- instead of inferring it from a silent gap.
   schedule_retry = function(opts, paths, cfg, runner, session, task_id, failure, decision)
     local delay = tonumber(decision.delay_secs) or 0
     local phase = (type(failure) == "table" and failure.phase)
@@ -3656,6 +3739,16 @@ function M.new(deps)
     local attempt = tonumber(type(failure) == "table" and failure.attempts) or 1
     retry_attempts[task_id] = attempt
     local cause = tostring(type(failure) == "table" and failure.cause or "transient")
+    if type(deps.state.append) == "function" then
+      pcall(deps.state.append, paths.root, {
+        kind = "note",
+        task_id = task_id,
+        text = string.format(
+          "automatic retry: cause=%s attempt=%d/%d delay=%ds phase=%s",
+          cause, attempt, tonumber(type(decision) == "table" and decision.max_attempts) or 0,
+          math.floor(delay), tostring(phase)),
+      })
+    end
     local function job()
       -- One dispatch per failure: if a human retry, a `/reload` resume or an
       -- earlier scheduled job already moved the task back to `running`, this
@@ -4406,7 +4499,12 @@ function M.new(deps)
     end
     local recover = recover_module()
     local decision
-    if recover and type(recover.decide) == "function" then
+    if recover and type(recover.policy) == "function" then
+      local ok, decided = pcall(recover.policy, failure, opts)
+      if ok and type(decided) == "table" then
+        decision = decided
+      end
+    elseif recover and type(recover.decide) == "function" then
       local ok, decided = pcall(recover.decide, failure, opts)
       if ok and type(decided) == "table" then
         decision = decided
@@ -4414,7 +4512,7 @@ function M.new(deps)
     end
     local action = decision and decision.action
       or (failure.transient and "auto_retry" or "human")
-    -- `auto_retry = false` is the project saying a transient cause still needs
+    -- `auto_retry = false` is the project saying an automatic cause still needs
     -- a human; report that, not a retry the scheduler will not perform.
     if action == "auto_retry" and opts.auto_retry == false then
       action = "human"

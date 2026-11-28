@@ -162,8 +162,11 @@ local function failure_due(failure, now)
   return now >= next_at
 end
 
--- Is the task allowed to retry at all (ignoring the backoff clock)? A transient
--- cause under the attempt bound. Uses recover.decide when the module is
+-- Is the task allowed to retry at all (ignoring the backoff clock)? The
+-- unified policy decides: every cause but the terminal ones (`auth`, a review
+-- escalation) is retried while the attempt budget is not spent, including the
+-- repairable ones (a red check, a conflict, an unknown) whose retry re-runs
+-- the step that repairs them. Uses `recover.policy` when the module is
 -- available so the policy has a single authority, and falls back to the
 -- persisted failure fields otherwise.
 local function retryable(task, opts)
@@ -176,15 +179,28 @@ local function retryable(task, opts)
   end
   local limit = max_attempts(opts)
   local rec = recover_module(opts)
+  if rec and type(rec.policy) == "function" then
+    local decision = rec.policy(failure, { max_attempts = limit })
+    if type(decision) ~= "table" or decision.action ~= "auto_retry" then
+      return false
+    end
+    return true
+  end
   if rec and type(rec.decide) == "function" then
-    local decision = rec.decide(failure, { max_attempts = limit })
+    local decision = rec.decide(failure, { max_attempts = limit, unified = true })
     if type(decision) ~= "table" or decision.action ~= "auto_retry" then
       return false
     end
     return true
   end
   if failure.transient ~= true then
-    return false
+    -- Without the policy module the scheduler still retries the repairable
+    -- causes: their record is non-transient by classification, and their retry
+    -- re-runs the step that repairs them. Kept in step with `recover.REPAIRABLE`.
+    local cause = tostring(failure.cause or "unknown")
+    if cause ~= "conflict" and cause ~= "checks_failed" and cause ~= "unknown" then
+      return false
+    end
   end
   local attempts = tonumber(failure.attempts) or 0
   return attempts < limit
@@ -671,9 +687,20 @@ end
 
 -- One scheduling tick -------------------------------------------------------
 
--- Load the state, mark stalls, then start what may start. With `apply = false`
--- it only reports the decision, which is what the tests and a dry run use.
-function M.tick(opts)
+-- Journal one note, never raising: a tick that crashed must leave a trace an
+-- external verifier can find, and a journal that cannot take the note must not
+-- turn the crash into a second one.
+local function journal_crash(state, root, text)
+  if type(state) ~= "table" or type(state.append) ~= "function" then
+    return false
+  end
+  local ok = pcall(state.append, root, { kind = "note", text = text })
+  return ok and true or false
+end
+
+-- The body of one tick. Split from `M.tick` so the scheduler entry point can
+-- wrap it: a step that raises must never escape into the loop.
+local function tick_once(opts)
   opts = type(opts) == "table" and opts or {}
   local state = opts.state
   local root = opts.root
@@ -794,6 +821,43 @@ function M.tick(opts)
     stalled = stalled,
     retrying = retries,
     running = running,
+  }
+end
+
+-- The scheduler's tick. Load the state, mark stalls, then start what may start.
+-- With `apply = false` it only reports the decision, which is what the tests and
+-- a dry run use.
+--
+-- A tick is the loop's heartbeat: nothing a step raises may escape it. A raise
+-- is caught, journaled as a note (so an external verifier sees the scheduler
+-- hit an incident instead of guessing from a silent stop) and returned as a
+-- failed result — the loop reads `ok = false`, logs it and runs the next tick.
+-- The tasks are untouched: an exception is a defect of the step, never a
+-- verdict on the work in flight, so no task is failed for it.
+function M.tick(opts)
+  opts = type(opts) == "table" and opts or {}
+  local ok, result = pcall(tick_once, opts)
+  if ok and type(result) == "table" then
+    return result
+  end
+  local message
+  if ok then
+    message = "the tick returned no result"
+  else
+    message = tostring(result)
+  end
+  local text = "scheduler tick crashed: " .. message
+  local journaled = journal_crash(opts.state, opts.root, text)
+  return {
+    ok = false,
+    error = text,
+    caught = true,
+    journaled = journaled,
+    started = {},
+    skipped = {},
+    stalled = {},
+    retrying = {},
+    running = {},
   }
 end
 

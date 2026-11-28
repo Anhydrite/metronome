@@ -1,0 +1,580 @@
+-- Tests for the unified failure-recovery policy (T-20261128-0005).
+--
+-- The promise this file pins:
+--   * every cause of the closed set gets a typed diagnosis and a remedy, and
+--     the scheduler's policy (`recover.policy`) retries it automatically with a
+--     positive backoff while the attempt budget is not spent — including a red
+--     check and a conflict, which used to escalate on the first failure and
+--     leave an autonomous run waiting on a human;
+--   * only a spent budget (or a terminal cause: auth, nothing to commit, a
+--     review escalation) escalates, with the cause, the remedy and the
+--     attempts/max count in the message;
+--   * each automatic retry appends a journal note naming the task id, the typed
+--     cause, the attempt number and the delay, so an external verifier can
+--     prove a retry really happened;
+--   * a `pipeline.tick` whose step raises is caught, journaled and returned as a
+--     result — the scheduler loop keeps going;
+--   * a spent task stays relaunchable from its checkpoint, and two retries
+--     admitted at once never exceed max_parallel (the slot_wait path);
+--   * a red checks run is repeated once in a separate environment before a
+--     model turn is spent on it (the answer to q1).
+
+return function()
+  local recover = load_module("recover")
+  local pipeline = load_module("pipeline")
+  local state = load_module("state")
+
+  local function tmp_root(label)
+    return test_dir(label)
+  end
+
+  -- 1. Every cause of the closed set: typed, remedied, decided --------------
+
+  -- One realistic message per cause, so the typing is exercised for real and
+  -- not by hand-writing `cause = ...` into a record.
+  local samples = {
+    { "nothing_to_commit", "nothing to commit, working tree clean" },
+    { "git_identity", "fatal: Please tell me who you are." },
+    { "network", "fatal: unable to access 'https://github.com/x/y': Could not resolve host: github.com" },
+    { "binary_missing", "sh: 1: gh: command not found" },
+    { "timeout", "turn timed out after 900s" },
+    { "killed", "exit 137" },
+    { "session_dead", "session closed while the turn was running" },
+    { "quota", "HTTP 429 Too Many Requests" },
+    { "conflict", "CONFLICT (content): Merge conflict in maki/init.lua" },
+    { "checks_failed", "checks failed: bash tests/run-lua.sh exited 1" },
+    { "auth", "HTTP 401 Unauthorized" },
+    { "review_escalated", "review escalated after 3 round(s)" },
+    { "unknown", "the model said something strange" },
+  }
+
+  -- The closed set is covered by the samples: a cause added to the module
+  -- without a case here fails the test instead of being silently untested.
+  local sampled = {}
+  for _, sample in ipairs(samples) do
+    sampled[sample[1]] = true
+  end
+  for _, cause in ipairs(recover.CAUSES) do
+    eq(sampled[cause] == true, true, "the cause " .. cause .. " has a sample message")
+  end
+
+  -- Terminal causes never retry; everything else does, with a positive backoff.
+  local terminal = { auth = true, nothing_to_commit = true, review_escalated = true }
+  for _, sample in ipairs(samples) do
+    local cause, err = sample[1], sample[2]
+    local diagnosis = recover.classify(err)
+    eq(diagnosis.cause, cause, "classify types " .. cause)
+    eq(type(diagnosis.remedy) == "string" and diagnosis.remedy ~= "", true,
+      "the diagnosis of " .. cause .. " carries a remedy")
+
+    local failure = recover.record(err, nil, { now = 1000 })
+    local decision = recover.policy(failure, { now = 1000 })
+    if cause == "nothing_to_commit" then
+      eq(decision.action, "none", "a benign cause is no action at all")
+    elseif terminal[cause] then
+      eq(decision.action, "human", cause .. " is terminal: it escalates at once")
+    else
+      eq(decision.action, "auto_retry", cause .. " is retried automatically")
+      eq(tonumber(decision.delay_secs) > 0, true,
+        cause .. " waits a positive backoff before its retry")
+    end
+  end
+
+  -- The two causes that used to be dead ends are explicitly retried.
+  for _, cause in ipairs({ "checks_failed", "conflict" }) do
+    local err = cause == "checks_failed"
+      and "checks failed: bash tests/run-lua.sh exited 1"
+      or "CONFLICT (content): Merge conflict in maki/init.lua"
+    local decision = recover.policy(recover.record(err, nil, { now = 0 }), { now = 0 })
+    eq(decision.action, "auto_retry", cause .. " is retried under the unified policy")
+    eq(decision.delay_secs, 30, cause .. " waits the policy's first backoff")
+  end
+
+  -- A structured conflict — the shape a merge/rebase failure really has — is
+  -- retried too, so a repairable conflict never reaches a human first.
+  local structured = recover.record({
+    conflict = true,
+    conflict_files = { "maki/lua/metronome/runtime.lua" },
+    base = "origin/master",
+  }, nil, { now = 0 })
+  eq(structured.cause, "conflict", "a structured conflict keeps its cause")
+  eq(recover.policy(structured, { now = 0 }).action, "auto_retry",
+    "a structured conflict is retried automatically")
+
+  -- 2. The budget: retries first, then one complete escalation --------------
+
+  local prior = nil
+  local actions = {}
+  for attempt = 1, 4 do
+    local failure = recover.record("checks failed: bash tests/run-lua.sh exited 1", prior,
+      { now = 1000 * attempt, max_attempts = 3 })
+    prior = failure
+    local decision = recover.policy(failure, { now = 1000 * attempt, max_attempts = 3 })
+    actions[#actions + 1] = { attempt = attempt, action = decision.action, reason = decision.reason }
+    if decision.action == "auto_retry" then
+      eq(decision.delay_secs > 0, true, "attempt " .. attempt .. " waits a positive backoff")
+    end
+  end
+  eq(actions[1].action, "auto_retry", "attempt 1/3 of a red check is retried")
+  eq(actions[2].action, "auto_retry", "attempt 2/3 of a red check is retried")
+  eq(actions[3].action, "human", "attempt 3/3 of a red check escalates")
+  eq(actions[4].action, "human", "beyond the budget it stays escalated")
+
+  local escalation = actions[3].reason
+  has(escalation, "checks_failed", "the escalation names the cause")
+  has(escalation, "read the checks report", "the escalation names the remedy")
+  has(escalation, "3/3", "the escalation names the attempts/max count")
+  eq(escalation:find("\n", 1, true), nil, "the escalation stays on one line")
+
+  -- The conservative decision entry point is unchanged for its own callers, and
+  -- opts into the same policy when asked: one authority, two entry points.
+  local red = recover.record("checks failed: bash tests/run-lua.sh exited 1", nil, { now = 0 })
+  eq(recover.decide(red, { now = 0 }).action, "human",
+    "the conservative decision still escalates an old-style record")
+  eq(recover.decide(red, { now = 0, unified = true }).action, "auto_retry",
+    "decide(unified = true) runs the unified policy")
+  eq(recover.policy(red, { now = 0 }).action,
+    recover.decide(red, { now = 0, unified = true }).action,
+    "policy and decide(unified) agree")
+  eq(recover.describe(red):find("retry in", 1, true) ~= nil, true,
+    "describe reports the retry the policy will really perform")
+
+  -- A caller's deliberate "permanent" verdict still wins for a transient cause.
+  local permanent = recover.record("Could not resolve host: github.com", nil, { now = 0 })
+  permanent.transient = false
+  eq(recover.policy(permanent, { now = 0 }).action, "human",
+    "a cause diagnosed as permanent is not retried in a loop")
+
+  -- 3. pipeline.tick never lets an exception escape ------------------------
+
+  local notes = {}
+  local crashing = {
+    load = function()
+      error("state exploded")
+    end,
+    append = function(_root, event)
+      notes[#notes + 1] = event
+      return {}
+    end,
+  }
+  local tick_ok, tick_result = pcall(pipeline.tick, {
+    state = crashing,
+    root = "/nonexistent-root",
+    apply = true,
+  })
+  eq(tick_ok, true, "a raising step does not escape pipeline.tick")
+  eq(type(tick_result), "table", "the crashing tick returns a result")
+  eq(tick_result and tick_result.ok, false, "the crashing tick reports the failure")
+  eq(tick_result and tick_result.caught, true, "the tick says the exception was caught")
+  has(tostring(tick_result and tick_result.error), "state exploded",
+    "the result names what raised")
+  eq(#notes, 1, "the crash is journaled as one note")
+  has(tostring(notes[1] and notes[1].text), "scheduler tick crashed",
+    "the journal note names the scheduler crash")
+  eq(notes[1] and notes[1].kind, "note", "the crash is a note event")
+
+  -- A dispatch that raises is contained as well: the tick still succeeds.
+  local dispatch_root = tmp_root("recover-policy-dispatch")
+  state.create(dispatch_root, {
+    id = "T-20261128-0005a",
+    title = "raises on dispatch",
+    status = "ready",
+    files = { "src/a.lua" },
+  })
+  local raised = pipeline.tick({
+    state = state,
+    root = dispatch_root,
+    stall = false,
+    max_parallel = 1,
+    apply = true,
+    dispatch = function()
+      error("dispatch exploded")
+    end,
+  })
+  eq(raised and raised.ok, true, "a raising dispatch is contained by the tick")
+  eq(#(raised and raised.started or {}), 1, "the task was still admitted")
+
+  -- 4. Two retries admitted at once never exceed max_parallel --------------
+
+  local slot_root = tmp_root("recover-policy-slots")
+  local due = {
+    cause = "conflict",
+    message = "CONFLICT (content): Merge conflict in maki/init.lua",
+    remedy = "resolve the merge/rebase conflict in the worktree, then retry.",
+    transient = false,
+    attempts = 1,
+    at = 1000,
+    next_retry_at = 1030,
+    phase = "implement",
+  }
+  state.create(slot_root, {
+    id = "T-20261128-0005b",
+    title = "retry one",
+    status = "failed",
+    files = { "src/b.lua" },
+    branch = "metronome/b",
+    worktree = "/tmp/wt-b",
+    failure = due,
+  })
+  state.create(slot_root, {
+    id = "T-20261128-0005c",
+    title = "retry two",
+    status = "failed",
+    files = { "src/c.lua" },
+    branch = "metronome/c",
+    worktree = "/tmp/wt-c",
+    failure = due,
+  })
+  local dispatched = {}
+  local slot_tick = pipeline.tick({
+    state = state,
+    root = slot_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function(task, phase)
+      dispatched[#dispatched + 1] = { id = task.id, phase = phase }
+    end,
+  })
+  eq(slot_tick and slot_tick.ok, true, "the slot tick succeeds")
+  eq(#dispatched, 1, "only one automatic retry takes the single slot")
+  local skipped_reason = slot_tick and slot_tick.skipped and slot_tick.skipped[1]
+    and slot_tick.skipped[1].reason or ""
+  has(tostring(skipped_reason), pipeline.WAIT_SLOT,
+    "the second retry is reported as waiting for a free slot")
+
+  -- 5. A spent task stays relaunchable from its checkpoint ----------------
+
+  local spent = {
+    cause = "checks_failed",
+    message = "checks failed: bash tests/run-lua.sh exited 1",
+    remedy = "read the checks report and fix the code.",
+    transient = false,
+    attempts = 3,
+    at = 1000,
+    next_retry_at = 1000,
+    phase = "verify",
+  }
+  state.create(slot_root, {
+    id = "T-20261128-0005d",
+    title = "spent",
+    status = "failed",
+    files = { "src/d.lua" },
+    branch = "metronome/d",
+    worktree = "/tmp/wt-d",
+    checkpoints = { "c1", "c2" },
+    failure = spent,
+  })
+  local spent_dispatched = {}
+  pipeline.tick({
+    state = state,
+    root = slot_root,
+    stall = false,
+    max_parallel = 2,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function(task)
+      spent_dispatched[#spent_dispatched + 1] = task.id
+    end,
+  })
+  local spent_task = state.load(slot_root).tasks["T-20261128-0005d"]
+  eq(spent_task.status, "failed", "a spent task is not started by the scheduler")
+  eq(spent_task.branch, "metronome/d", "a spent task keeps its branch")
+  eq(spent_task.worktree, "/tmp/wt-d", "a spent task keeps its worktree")
+  eq(#(spent_task.checkpoints or {}), 2, "a spent task keeps its checkpoints")
+  eq(spent_task.failure and spent_task.failure.phase, "verify",
+    "a spent task keeps the phase it must resume in")
+  eq(state.checkpoint_of(spent_task), "c2", "the checkpoint is still readable")
+
+  -- The same task is relaunchable: a fresh budget (what metronome_retry and
+  -- /metronome resume grant by zeroing the counter) makes it a candidate again.
+  local relaunch = {}
+  for key, value in pairs(spent) do
+    relaunch[key] = value
+  end
+  relaunch.attempts = 0
+  state.set_fields(slot_root, "T-20261128-0005d", { failure = relaunch })
+  local relaunched = pipeline.tick({
+    state = state,
+    root = slot_root,
+    stall = false,
+    max_parallel = 3,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function(task)
+      spent_dispatched[#spent_dispatched + 1] = task.id
+    end,
+  })
+  eq(relaunched and relaunched.ok, true, "the relaunch tick succeeds")
+  eq(spent_dispatched[#spent_dispatched], "T-20261128-0005d",
+    "a task with a fresh budget is started from its checkpoint")
+
+  -- 6. The runtime: an automatic retry is journaled and a false red is
+  --    re-checked once in a separate environment --------------------------
+
+  local runtime = load_module("runtime")
+
+  -- A stub state that behaves like the journal for one task: the status moves,
+  -- the failure fields land on the record, and every `note` event is captured
+  -- so the retry trace can be asserted.
+  local function mem_state(record, captured)
+    return {
+      load = function()
+        return { tasks = { [record.id] = record } }
+      end,
+      transition = function(_, id, status, extra)
+        extra = extra or {}
+        if type(extra.failure) == "table" then
+          record.failure = extra.failure
+        end
+        if extra.reason then
+          record.failure_reason = extra.reason
+        end
+        if extra.phase then
+          record.phase = extra.phase
+        end
+        record.status = status
+        if status == "running" and type(record.failure) == "table" then
+          record.failure.attempts = 0
+          record.failure.next_retry_at = nil
+        end
+        return { id = id, status = status }
+      end,
+      set_fields = function(_, _id, fields)
+        for key, value in pairs(fields or {}) do
+          record[key] = value
+        end
+        return record
+      end,
+      append = function(_root, event)
+        captured[#captured + 1] = event
+        return {}
+      end,
+    }
+  end
+
+  local function runtime_deps(cfg_extra, record, captured, overrides)
+    local root = test_dir("recover-policy-runtime-" .. record.id)
+    local paths = {
+      repo = "/tmp/repo",
+      root = root,
+      tasks = maki.fs.joinpath(root, "tasks"),
+      worktrees = maki.fs.joinpath(root, "worktrees"),
+      runs = maki.fs.joinpath(root, "runs"),
+      prompts = maki.fs.joinpath(root, "prompts"),
+      config = maki.fs.joinpath(root, "config.toml"),
+    }
+    -- `submit` refuses an unbound project: the config file is its marker.
+    maki.fs.write(paths.config, "[project]\nrepo = \"/tmp/repo\"\n")
+    local deps = {
+      config = {
+        load = function()
+          return {
+            project = { repo = "/tmp/repo", base_ref = "main", max_parallel = 1 },
+            checks = { default = { "true" }, timeout_secs = 10 },
+            merge = { method = "squash", auto_merge = true },
+            deploy = { auto_deploy = true, plan_file = "deploy.md" },
+            recover = cfg_extra,
+          }
+        end,
+      },
+      roles = {
+        session_opts = function()
+          return { system = "", model_spec = "m", thinking = "low", tools = {} }
+        end,
+      },
+      recover = recover,
+      state = mem_state(record, captured),
+      implement = overrides.implement or {
+        run = function()
+          return { ok = false, error = "checks failed: bash tests/run-lua.sh exited 1" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = overrides.checks or {
+        verify = function() return { ok = true } end,
+        write_report = function() end,
+      },
+      converge = { run = function() return { ok = true } end },
+      review = { review = function() return { ok = true, approved = true } end },
+      git = {
+        pr_open = function() return { number = 1, url = "u", state = "open" } end,
+        push = function() return { ok = true } end,
+      },
+      merge = { run = function() return { ok = true } end },
+      deploy = { run = function() return { ok = true, deployed = true } end },
+      pipeline = {
+        tick = function(opts)
+          if record.status == "ready" then
+            opts.dispatch({ id = record.id })
+          end
+          return { ok = true, started = {} }
+        end,
+      },
+      paths = function() return paths end,
+      spawn = function(fn) fn() end,
+      defer = function(fn, ms)
+        if type(overrides.deferred) == "table" then
+          overrides.deferred[#overrides.deferred + 1] = { fn = fn, ms = ms }
+        end
+        return {}
+      end,
+      wait_turn_end = false,
+      runner = {},
+      qualify = {
+        run = function()
+          return { ok = true, tasks = { { title = "t", files = { "f" }, checks = { "true" } } } }
+        end,
+        next_id = function() return record.id end,
+        apply = function() return { ok = true, tasks = { { id = record.id, title = "t" } } } end,
+      },
+      questions = {
+        round = function() return { questions = {} } end,
+        answer = function() return {} end,
+      },
+      analyze = { gate = function() return { ok = true } end },
+      calibrate = {}, fence = {}, mode = {},
+    }
+    return runtime.new(deps)
+  end
+
+  local saved_notify, saved_prompt = maki.session.notify, maki.session.prompt
+  maki.session.notify = function() return true end
+  maki.session.prompt = function() return true end
+
+  -- 6a. A red check is an automatic retry, and the journal proves it.
+  local red_record = {
+    id = "T-20261128-0005e", status = "ready", title = "red checks",
+    checks = { "true" }, branch = "metronome/e", worktree = "/tmp/wt-e",
+  }
+  local red_notes = {}
+  local rt_red = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    red_record, red_notes, {})
+  rt_red.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_red.run_pending()
+  eq(red_record.status, "failed", "the red check fails the turn")
+  eq(red_record.failure and red_record.failure.cause, "checks_failed",
+    "a red check is a typed checks_failed failure")
+  local red_result = type(rt_red.last_background) == "table"
+    and type(rt_red.last_background.results) == "table"
+    and rt_red.last_background.results[1] or nil
+  eq(red_result and red_result.decision and red_result.decision.action, "auto_retry",
+    "a red check is retried automatically, not escalated")
+  eq(red_result and red_result.retrying, true, "the task says it is being retried")
+  local retry_note
+  for _, event in ipairs(red_notes) do
+    if tostring(event.text or ""):find("automatic retry:", 1, true) then
+      retry_note = event
+    end
+  end
+  eq(type(retry_note), "table", "the automatic retry appends a journal note")
+  eq(retry_note and retry_note.kind, "note", "the retry trace is a note event")
+  eq(retry_note and retry_note.task_id, "T-20261128-0005e",
+    "the retry note names the task id")
+  has(tostring(retry_note and retry_note.text), "cause=checks_failed",
+    "the retry note names the typed cause")
+  has(tostring(retry_note and retry_note.text), "attempt=1/3",
+    "the retry note names the attempt number")
+  has(tostring(retry_note and retry_note.text), "delay=30s",
+    "the retry note names the delay")
+  eq(red_record.branch, "metronome/e", "the retried task keeps its branch")
+
+  -- 6b. q1: a red check is re-run once in a separate environment first, so a
+  --     false red (flaky check, concurrent run) never spends a model turn.
+  local flaky_verifies = {}
+  local flaky_record = {
+    id = "T-20261128-0005f", status = "ready", title = "flaky checks",
+    checks = { "true" }, branch = "metronome/f", worktree = "/tmp/wt-f",
+  }
+  local flaky_notes = {}
+  local rt_flaky = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    flaky_record, flaky_notes, {
+      implement = {
+        run = function()
+          return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = {
+        verify = function(opts)
+          flaky_verifies[#flaky_verifies + 1] = opts
+          if #flaky_verifies == 1 then
+            return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
+          end
+          return { ok = true }
+        end,
+        write_report = function() end,
+      },
+    })
+  rt_flaky.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_flaky.run_pending()
+  eq(#flaky_verifies, 2, "a red check is re-run exactly once")
+  local rerun = flaky_verifies[2] or {}
+  eq(rerun.rollback, false, "the re-run leaves the tree for inspection")
+  eq(tostring(rerun.root) ~= tostring((flaky_verifies[1] or {}).root), true,
+    "the re-run runs in a separate environment")
+  eq(flaky_record.status ~= "failed", true,
+    "a false red does not fail the task")
+  local false_red_note
+  for _, event in ipairs(flaky_notes) do
+    if tostring(event.text or ""):find("false one", 1, true) then
+      false_red_note = event
+    end
+  end
+  eq(type(false_red_note), "table", "the false red is journaled")
+  eq(false_red_note and false_red_note.task_id, "T-20261128-0005f",
+    "the false-red note names the task")
+
+  -- 6c. A red that stays red: the implementer is relaunched with the checks
+  --     report as feedback (q1), never a bare re-run of the same red gate.
+  local stuck_verifies = 0
+  local stuck_feedback = nil
+  local stuck_record = {
+    id = "T-20261128-0005e1", status = "ready", title = "stuck checks",
+    checks = { "true" }, branch = "metronome/g", worktree = "/tmp/wt-g",
+  }
+  local stuck_notes = {}
+  local stuck_deferred = {}
+  local rt_stuck = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
+    stuck_record, stuck_notes, {
+      deferred = stuck_deferred,
+      implement = {
+        run = function(opts)
+          if opts.feedback and #opts.feedback > 0 then
+            stuck_feedback = opts.feedback[1].message
+          end
+          return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = {
+        verify = function()
+          stuck_verifies = stuck_verifies + 1
+          return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
+        end,
+        write_report = function() end,
+      },
+    })
+  rt_stuck.submit({ intention = "x", fast = false }, { session = "S1" })
+  rt_stuck.run_pending()
+  eq(stuck_record.status, "failed", "a red that stays red fails the turn")
+  eq(stuck_verifies, 2, "the gate is re-run exactly once before the retry")
+  eq(#stuck_deferred, 1, "the red check schedules one automatic retry")
+  eq(stuck_deferred[1] and stuck_deferred[1].ms, 30000,
+    "the automatic retry waits the policy's backoff")
+  stuck_deferred[1].fn()
+  rt_stuck.run_pending()
+  eq(type(stuck_feedback), "string", "the retried implementer gets the checks report")
+  has(tostring(stuck_feedback), "tests/run-lua.sh",
+    "the feedback names the failing check command")
+
+  maki.session.notify = saved_notify
+  maki.session.prompt = saved_prompt
+end
