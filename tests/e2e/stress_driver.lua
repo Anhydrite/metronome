@@ -1,0 +1,756 @@
+-- End-to-end stress driver for scripts/e2e-stress.sh (T-20261128-000f).
+--
+-- Runs inside maki's Lua host against a throwaway repository created by the
+-- shell. It uses the deterministic fixture (tests/e2e/stress_fixture.lua) and
+-- the pure invariants (tests/e2e/stress_assert.lua) so the harness is only a
+-- driver: every judgement lives in the assertion module.
+--
+-- Model turns are scripted: `EPS` writes the files the fixture declares and
+-- returns a synthetic result. No model is called, so the CI mode costs nothing
+-- (q1). The driver still exercises the real modules -- state, qualify,
+-- pipeline, implement, checks, review, merge, deploy, git -- against a real
+-- git repository, a bare remote and a fake `gh`.
+--
+-- Two phases share this file:
+--   E2E_STRESS_PHASE=base   materialise the fixture's green base tree in REPO
+--                           (the shell commits and pushes it before the run);
+--   E2E_STRESS_PHASE=run    submit N intentions, drive them to merged/deployed
+--                           and judge the run with stress_assert.
+--
+-- Fault injection: E2E_STRESS_FAULT="<task_id>:<cause>" fails that task on
+-- purpose, proving the non-zero path names the task and the cause. It is off
+-- by default and never weakens an assertion.
+
+local function env(name)
+  return maki.uv.os_getenv(name)
+end
+
+local E2E_DIR = env("E2E_DIR")
+local REPO = env("E2E_REPO")
+local STATE_ROOT = env("E2E_STATE")
+local TASKS_DIR = env("E2E_TASKS")
+local WORKTREES = env("E2E_WORKTREES")
+local RUNS = env("E2E_RUNS")
+local CONFIG_PATH = env("E2E_CONFIG")
+local RESULT = env("E2E_RESULT")
+local ROOT = env("E2E_STRESS_ROOT") or maki.uv.cwd()
+
+local PHASE = env("E2E_STRESS_PHASE") or "run"
+local EXPECTED = tonumber(env("E2E_STRESS_TASKS") or "") or 16
+local TIMEOUT = tonumber(env("E2E_STRESS_TIMEOUT") or "") or 300
+local FAULT = env("E2E_STRESS_FAULT") or ""
+local SEED = env("E2E_STRESS_SEED") or "stress"
+
+local out = {}
+local failed = false
+
+local function push(line)
+  out[#out + 1] = line
+end
+
+local function ok(name)
+  push("ok[" .. name .. "]")
+end
+
+local function fail_line(id, cause)
+  failed = true
+  push(string.format("FAIL: TASK %s: %s", tostring(id), tostring(cause)))
+end
+
+local function finish()
+  push(failed and "FAIL" or "PASS")
+  if RESULT then
+    maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  end
+end
+
+local function read(path)
+  return maki.fs.read(path)
+end
+
+local function write(path, text)
+  local dir = path:match("^(.*)/[^/]+$")
+  if dir then
+    maki.fs.mkdir(dir, { parents = true })
+  end
+  return maki.fs.write(path, text)
+end
+
+local function join(...)
+  return maki.fs.joinpath(...)
+end
+
+-- Load a pure Lua module from the repository, outside `require` (which cannot
+-- yield on maki.fs). The loaded chunk only sees maki and the global library.
+local function load_file(path)
+  local src = read(path)
+  if not src then
+    return nil, "cannot read " .. tostring(path)
+  end
+  local chunk, err = loadstring(src, "@" .. path)
+  if not chunk then
+    return nil, "cannot compile " .. tostring(path) .. ": " .. tostring(err)
+  end
+  setfenv(chunk, setmetatable({ maki = maki }, { __index = _G }))
+  local called, mod = pcall(chunk)
+  if not called then
+    return nil, tostring(mod)
+  end
+  return mod
+end
+
+local fixture, fixture_err = load_file(join(ROOT, "tests", "e2e", "stress_fixture.lua"))
+local invariants, invariants_err = load_file(join(ROOT, "tests", "e2e", "stress_assert.lua"))
+
+-- Base phase -----------------------------------------------------------------
+--
+-- The shell owns `git init`, the commit, the bare remote and the green check.
+-- This phase only materialises the fixture tree so there is one source of
+-- truth for the base project.
+
+if PHASE == "base" then
+  if not fixture then
+    fail_line("(global)", "cannot load stress fixture: " .. tostring(fixture_err))
+    finish()
+    return
+  end
+  local tree = fixture.base_tree({ seed = SEED })
+  for _, file in ipairs(tree.files) do
+    local wrote, werr = write(join(REPO, file.path), file.content)
+    if not wrote then
+      fail_line("(global)", "cannot write base file " .. file.path .. ": " .. tostring(werr))
+      finish()
+      return
+    end
+  end
+  ok("base tree written")
+  push("BASE")
+  if RESULT then
+    maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  end
+  return
+end
+
+-- Run phase ------------------------------------------------------------------
+
+if not fixture or not invariants then
+  fail_line("(global)", "cannot load harness modules: "
+    .. tostring(fixture_err or invariants_err or "unknown"))
+  finish()
+  return
+end
+
+local state = load_module("state")
+local git = load_module("git")
+local config = load_module("config")
+local qualify = load_module("qualify")
+local pipeline = load_module("pipeline")
+local implement = load_module("implement")
+local checks = load_module("checks")
+local review = load_module("review")
+local merge = load_module("merge")
+local deploy = load_module("deploy")
+local fence = load_module("fence")
+
+local SESSION = {
+  system = "stress-e2e-system",
+  model_spec = "e2e/model",
+  thinking = "low",
+  tools = { "read", "write", "run" },
+}
+
+local problems = {}
+local checks_reports = {}
+local intents = {}
+local intents_by_id = {}
+local task_ids = {}
+
+local function problem(id, cause)
+  problems[#problems + 1] = { id = id, cause = cause }
+end
+
+local function run_cmd(args, cwd, timeout_ms)
+  local job_opts = { cwd = cwd, tail = 400 }
+  local started, job, err = pcall(maki.fn.jobstart, args, job_opts)
+  if not started then
+    err, job = job, nil
+  end
+  if not job and tostring(err):find("no active task", 1, true) then
+    job_opts.scope = "plugin"
+    local retried, retry_job, retry_err = pcall(maki.fn.jobstart, args, job_opts)
+    if retried then
+      job, err = retry_job, retry_err
+    else
+      job, err = nil, retry_job
+    end
+  end
+  if not job then
+    return nil, tostring(err)
+  end
+  local result, werr = maki.fn.jobwait(job, timeout_ms or 60000)
+  if not result then
+    return nil, tostring(werr)
+  end
+  return {
+    code = result.exit_code,
+    stdout = result.stdout or "",
+    stderr = result.stderr or "",
+  }
+end
+
+local function content_for(intent, path)
+  if path:match("^shared/") then
+    -- Every task of a cluster writes its own bytes into the same eight files:
+    -- that is the deliberate merge conflict the harness must repair.
+    return string.format("# %s\n\nwritten by %s\n", path, intent.id)
+  end
+  return string.format("# %s\n\nowned by %s\n", path, intent.id)
+end
+
+local function apply_files(worktree, intent)
+  for _, path in ipairs(intent.files) do
+    write(join(worktree, path), content_for(intent, path))
+  end
+end
+
+local function task_of(id)
+  local loaded = state.load(STATE_ROOT)
+  return loaded and loaded.tasks and loaded.tasks[id] or nil
+end
+
+local function status_of(id)
+  local task = task_of(id)
+  return task and task.status or "missing"
+end
+
+local function fail_task(id, cause)
+  cause = tostring(cause or "unknown")
+  problem(id, cause)
+  local task = task_of(id)
+  if task and task.status ~= "failed" and state.can_transition(task.status, "failed") then
+    state.transition(STATE_ROOT, id, "failed", {
+      phase = task.phase or "implement",
+      reason = cause,
+      failure = { message = cause, cause = "stress_e2e", phase = task.phase or "implement", attempts = 1 },
+    })
+  end
+end
+
+local function deadline_passed(deadline)
+  return os.time() > deadline
+end
+
+-- Task selection -------------------------------------------------------------
+
+-- With fewer than 16 tasks the first four must still share a cluster, otherwise
+-- the bounded CI run (`--tasks 4`) would never exercise a real merge conflict.
+local function select_indices(n)
+  local selected, used = {}, {}
+  local function add(index)
+    if index >= 1 and index <= 16 and not used[index] and #selected < n then
+      used[index] = true
+      selected[#selected + 1] = index
+    end
+  end
+  for _, index in ipairs({ 1, 5, 9, 13 }) do
+    add(index)
+  end
+  for index = 1, 16 do
+    add(index)
+  end
+  return selected
+end
+
+-- Config ---------------------------------------------------------------------
+
+local config_ok = true
+
+local function config_check(cond, name, detail)
+  if cond then
+    ok(name)
+  else
+    config_ok = false
+    problem("(global)", name .. (detail and (": " .. tostring(detail)) or ""))
+  end
+end
+
+local cfg, cfg_errors = config.load(CONFIG_PATH)
+config_check(cfg ~= nil, "config loads",
+  cfg_errors and table.concat(cfg_errors, "; ") or nil)
+if cfg then
+  config_check(cfg.project and cfg.project.max_parallel == 16,
+    "config max_parallel is 16", cfg.project and cfg.project.max_parallel)
+  config_check(cfg.project and cfg.project.max_parallel_qualifiers >= 4,
+    "config max_parallel_qualifiers is at least 4",
+    cfg.project and cfg.project.max_parallel_qualifiers)
+  config_check(cfg.merge and cfg.merge.auto_merge == true, "config auto_merge is on")
+  config_check(cfg.deploy and cfg.deploy.auto_deploy == true, "config auto_deploy is on")
+  config_check(cfg.deploy and cfg.deploy.confirm == false, "config deploy confirm is off")
+end
+
+if not config_ok or not cfg then
+  push("FAIL")
+  maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  return
+end
+
+-- Submit ---------------------------------------------------------------------
+
+local indices = select_indices(EXPECTED)
+for _, index in ipairs(indices) do
+  local intent = fixture.intention(index, { seed = SEED })
+  intents[#intents + 1] = intent
+  intents_by_id[intent.id] = intent
+  task_ids[#task_ids + 1] = intent.id
+end
+
+local batch = {}
+for _, intent in ipairs(intents) do
+  batch[#batch + 1] = {
+    id = intent.id,
+    title = intent.title,
+    intent = intent.intent,
+    files = intent.files,
+    checks = intent.checks,
+    acceptance = intent.acceptance,
+    depends_on = {},
+  }
+end
+
+local applied, apply_err = qualify.apply(state, STATE_ROOT, { ok = true, tasks = batch }, {
+  tasks_dir = TASKS_DIR,
+})
+if not applied then
+  fail_line("(missing)", "cannot submit the intentions: " .. tostring(apply_err))
+  push("FAIL")
+  maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  return
+end
+ok("submit " .. #task_ids .. " intentions")
+
+-- Scheduler ------------------------------------------------------------------
+
+local tick = pipeline.tick({
+  state = state,
+  root = STATE_ROOT,
+  max_parallel = 16,
+  stall = false,
+  apply = true,
+  dispatch = function() end,
+})
+if not tick.ok then
+  fail_line("(global)", "scheduler tick failed: " .. tostring(tick.error))
+elseif #tick.started ~= #task_ids then
+  fail_line("(global)", string.format("scheduler started %d of %d tasks",
+    #tick.started, #task_ids))
+else
+  ok("scheduler started " .. #tick.started .. " tasks under max_parallel 16")
+end
+
+-- Fault injection (off by default) -------------------------------------------
+
+local fault_id, fault_cause = nil, nil
+if FAULT ~= "" then
+  fault_id, fault_cause = FAULT:match("^([^:]+):(.*)$")
+  if not fault_id or fault_id == "" then
+    fault_id, fault_cause = FAULT, "injected fault"
+  end
+end
+
+local fault_applied = false
+if fault_id then
+  for _, id in ipairs(task_ids) do
+    if id == fault_id then
+      fail_task(id, "injected fault: " .. tostring(fault_cause))
+      fault_applied = true
+      break
+    end
+  end
+  if not fault_applied then
+    problem("(global)", "fault injection names no submitted task: " .. tostring(fault_id))
+  end
+end
+
+local deadline = os.time() + TIMEOUT
+
+-- Implement, verify, review, PR ----------------------------------------------
+
+for _, id in ipairs(task_ids) do
+  if deadline_passed(deadline) then
+    problem(id, "timeout before implementation")
+  elseif status_of(id) == "running" then
+    local intent = intents_by_id[id]
+    local impl = implement.run({
+      task = task_of(id),
+      repo = REPO,
+      state = state,
+      root = STATE_ROOT,
+      git = git,
+      worktree_root = WORKTREES,
+      tasks_dir = TASKS_DIR,
+      remote = "origin",
+      base_ref = "main",
+      runner = function(request)
+        local worktree = join(WORKTREES, request.task_id)
+        apply_files(worktree, intent)
+        return { ok = true, text = "wrote " .. #intent.files .. " files" }
+      end,
+      session_opts = SESSION,
+      state_root = RUNS,
+      ctx = "stress",
+      max_attempts = 1,
+      deadline_secs = 60,
+    })
+    if not impl.ok then
+      fail_task(id, "implement: " .. tostring(impl.error))
+    else
+      local verified = checks.verify({
+        checks = intent.checks,
+        worktree = impl.ctx.worktree,
+        root = STATE_ROOT,
+        task_id = id,
+        state = state,
+        git = git,
+        rollback = true,
+        timeout_ms = 60000,
+      })
+      if not (verified and verified.ok) then
+        fail_task(id, "checks: " .. tostring(verified and verified.error or "no result"))
+      else
+        checks.write_report(STATE_ROOT, id, verified, {})
+        state.transition(STATE_ROOT, id, "verifying", { phase = "verify" })
+        state.transition(STATE_ROOT, id, "reviewing", { phase = "review" })
+        local reviewed = review.review({
+          task = id,
+          worktree = impl.ctx.worktree,
+          base = "origin/main",
+          git = git,
+          state = state,
+          root = STATE_ROOT,
+          runner = function()
+            return { ok = true, text = '{"findings":[]}' }
+          end,
+          tasks_dir = TASKS_DIR,
+          repo = REPO,
+          state_root = RUNS,
+          ctx = "stress",
+          session_opts = SESSION,
+          fence = fence,
+        })
+        if not (reviewed and reviewed.ok and reviewed.approved) then
+          fail_task(id, "review: " .. tostring(reviewed and reviewed.error or "not approved"))
+        else
+          local pr = git.pr_open(state, STATE_ROOT, id, {
+            repo = REPO,
+            worktree = impl.ctx.worktree,
+            base = "main",
+            head = impl.ctx.branch,
+            title = intent.title,
+            body = "Deterministic stress task.",
+            gh = "gh",
+          })
+          if not pr then
+            fail_task(id, "pr: pull request could not be opened")
+          else
+            ok("task " .. id .. " reviewed and PR opened")
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Merge, repair, verify ------------------------------------------------------
+
+local max_conflict_retries = tonumber(cfg.merge and cfg.merge.max_conflict_retries) or 2
+local conflict_repairs = 0
+
+for _, id in ipairs(task_ids) do
+  if deadline_passed(deadline) then
+    problem(id, "timeout before merge")
+  else
+    local status = status_of(id)
+    if status == "pr_open" or status == "merging" then
+      local task = task_of(id)
+      local intent = intents_by_id[id]
+      local worktree = task and task.worktree
+      local branch = task and task.branch
+      local merged = merge.run({
+        task = id,
+        worktree = worktree,
+        repo = REPO,
+        git = git,
+        state = state,
+        root = STATE_ROOT,
+        remote = "origin",
+        base = "main",
+        checks = checks,
+        gh = "gh",
+        method = "squash",
+        verify = true,
+        commands = intent.checks,
+      })
+      local repairs = 0
+      while not merged.ok and merged.conflict and repairs < max_conflict_retries do
+        repairs = repairs + 1
+        conflict_repairs = conflict_repairs + 1
+        if type(state.set_fields) == "function" then
+          state.set_fields(STATE_ROOT, id, { conflict_retries = repairs })
+        end
+        local note = merged.repair_note
+          or ("rebase conflict on origin/main will be redone on the fresh base")
+        state.append(STATE_ROOT, {
+          kind = "note",
+          task_id = id,
+          text = "merge conflict (repairable): " .. note,
+        })
+        -- Repair: move the branch back to the fresh base, redo the work there,
+        -- commit and force-push the task branch, then merge again. No human is
+        -- asked: the same scripted runner that implemented the task does it.
+        local fetched = git.fetch(REPO, "origin")
+        local base_sha = fetched and git.rev_parse(worktree, "origin/main")
+        local reset = base_sha and git.reset_hard(worktree, base_sha)
+        if not reset then
+          fail_task(id, "conflict repair: cannot reset onto origin/main")
+          break
+        end
+        apply_files(worktree, intent)
+        local sha, cerr = git.commit(worktree, "fix: redo " .. id .. " on the fresh base")
+        if not sha then
+          fail_task(id, "conflict repair: commit failed: " .. tostring(cerr))
+          break
+        end
+        local pushed, perr = git.push(worktree, branch, { remote = "origin", force = true })
+        if not pushed then
+          fail_task(id, "conflict repair: push failed: " .. tostring(perr))
+          break
+        end
+        ok("task " .. id .. " conflict repaired on the fresh base (" .. repairs .. ")")
+        merged = merge.run({
+          task = id,
+          worktree = worktree,
+          repo = REPO,
+          git = git,
+          state = state,
+          root = STATE_ROOT,
+          remote = "origin",
+          base = "main",
+          checks = checks,
+          gh = "gh",
+          method = "squash",
+          verify = true,
+          commands = intent.checks,
+        })
+      end
+      if not merged.ok then
+        fail_task(id, "merge: " .. tostring(merged.error))
+      elseif merged.checks and merged.checks.ok == true then
+        checks.write_report(STATE_ROOT, id, merged.checks, {})
+        checks_reports[#checks_reports + 1] = {
+          task_id = id,
+          after_merge = true,
+          ok = true,
+          base = "origin/main",
+        }
+        ok("task " .. id .. " merged and the base is green")
+      else
+        fail_task(id, "post-merge checks are not green")
+      end
+    end
+  end
+end
+
+if conflict_repairs > 0 then
+  ok("merge conflicts repaired automatically: " .. conflict_repairs)
+end
+
+-- Deploy (unattended: [deploy] confirm = false) ------------------------------
+
+for _, id in ipairs(task_ids) do
+  if deadline_passed(deadline) then
+    problem(id, "timeout before deploy")
+  elseif status_of(id) == "merged" then
+    local deployed = deploy.run({
+      task = id,
+      root = STATE_ROOT,
+      state = state,
+      repo = REPO,
+      plan_path = join(REPO, "deploy.md"),
+      runner = function()
+        return { ok = true, text = "deployed" }
+      end,
+      confirm = false,
+      confirmed = true,
+      session_opts = SESSION,
+      state_root = RUNS,
+      ctx = "stress",
+      checks = checks,
+      git = git,
+      gh = "gh",
+      worktree = REPO,
+    })
+    if not deployed.ok then
+      fail_task(id, "deploy: " .. tostring(deployed.error))
+    else
+      ok("task " .. id .. " deployed without confirmation")
+    end
+  end
+end
+
+-- Evidence collection --------------------------------------------------------
+
+local function journal_events()
+  local text = read(join(STATE_ROOT, "state.jsonl")) or ""
+  local events = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    local event = state.parse_line(line)
+    if event then
+      if event.kind == "task_created" then
+        events[#events + 1] = { kind = "task", task_id = event.task_id, task = event.task }
+      else
+        events[#events + 1] = event
+      end
+    end
+  end
+  return events
+end
+
+local function peak_concurrency(events)
+  local active, count, peak = {}, 0, 0
+  local ACTIVE = {
+    running = true,
+    verifying = true,
+    reviewing = true,
+    merging = true,
+    deploying = true,
+  }
+  for _, event in ipairs(events) do
+    if type(event) == "table" and event.kind == "status" and type(event.task_id) == "string" then
+      local id = event.task_id
+      local was = active[id] == true
+      local now = ACTIVE[event.status] == true
+      if now and not was then
+        active[id] = true
+        count = count + 1
+        if count > peak then
+          peak = count
+        end
+      elseif was and not now then
+        active[id] = nil
+        count = count - 1
+      end
+    end
+  end
+  return peak
+end
+
+local function git_residue_entries()
+  local args = { "find", join(REPO, ".git"), "(", "-name", "REBASE_HEAD", "-o",
+    "-name", "MERGE_HEAD", "-o", "-name", "CHERRY_PICK_HEAD", "-o",
+    "-name", "rebase-merge", "-o", "-name", "rebase-apply", "-o",
+    "-name", "index.lock", ")", "-print" }
+  local result = run_cmd(args, REPO, 30000)
+  local entries = {}
+  if result and result.code == 0 then
+    for line in result.stdout:gmatch("[^\r\n]+") do
+      if line ~= "" then
+        entries[#entries + 1] = line
+      end
+    end
+  elseif result then
+    -- The find itself failing is not git residue, but it must never hide one:
+    -- report it as an unreadable git dir so the run is not silently green.
+    entries[#entries + 1] = "unreadable git dir: " .. tostring(result.stderr)
+  end
+  return entries
+end
+
+local function leftover_children()
+  local result = run_cmd({ "ps", "-eo", "pid=,ppid=,args=" }, REPO, 30000)
+  local children = {}
+  if not result or result.code ~= 0 then
+    return children
+  end
+  local self_pid = ""
+  if type(maki.uv.os_getpid) == "function" then
+    self_pid = tostring(maki.uv.os_getpid())
+  end
+  for line in result.stdout:gmatch("[^\r\n]+") do
+    local pid, ppid, cmd = line:match("^%s*(%d+)%s+(%d+)%s+(.+)$")
+    if pid and cmd and pid ~= self_pid then
+      if cmd:find(WORKTREES or "\0", 1, true) or cmd:find(STATE_ROOT or "\0", 1, true) then
+        children[#children + 1] = { pid = pid, ppid = ppid, cmd = cmd }
+      end
+    end
+  end
+  return children
+end
+
+local events = journal_events()
+local worktree_list = run_cmd({ "git", "-C", REPO, "worktree", "list", "--porcelain" }, REPO, 30000)
+local git_status = run_cmd({ "git", "-C", REPO, "status", "--porcelain" }, REPO, 30000)
+local gh_log = read(env("E2E_GH_PR_LOG") or "") or ""
+
+for _, id in ipairs(task_ids) do
+  push(string.format("TASK %s %s", id, status_of(id)))
+end
+
+local terminal = 0
+for _, id in ipairs(task_ids) do
+  local status = status_of(id)
+  if status == "merged" or status == "deployed" or status == "failed"
+    or status == "abandoned" or status == "stalled" then
+    terminal = terminal + 1
+  end
+end
+if terminal < #task_ids then
+  problem("(missing)", string.format("%d of %d tasks are terminal", terminal, #task_ids))
+end
+
+local peak = peak_concurrency(events)
+if peak < #task_ids then
+  problem("(global)", string.format("peak concurrency %d is below the %d submitted tasks",
+    peak, #task_ids))
+else
+  ok("peak concurrency " .. peak .. " never exceeded max_parallel 16")
+end
+
+local worktrees = invariants.parse_worktree_list(worktree_list and worktree_list.stdout or "")
+for _, path in ipairs(worktrees) do
+  if path ~= REPO then
+    problem((path:match("T%-%d%d%d%d%d%d%d%d%-%w+") or "(global)"),
+      "worktree still registered after merge: " .. path)
+  end
+end
+
+local evidence = {
+  expected = #task_ids,
+  task_ids = task_ids,
+  events = events,
+  prs = gh_log,
+  checks_reports = checks_reports,
+  max_parallel = 16,
+  repo = REPO,
+  worktree_roots = { WORKTREES },
+  worktrees = worktrees,
+  git_meta = git_residue_entries(),
+  git_status = git_status and git_status.stdout or "",
+  children = leftover_children(),
+  observed_parallel = peak,
+  merge = { max_conflict_retries = max_conflict_retries },
+}
+
+local invariants_ok, failures = invariants.validate(evidence)
+if not invariants_ok then
+  for _, failure in ipairs(failures or {}) do
+    -- `diagnostic` is already `TASK <id>: <cause>`; keep the contract exact.
+    failed = true
+    push("FAIL: " .. tostring(failure.diagnostic))
+  end
+end
+
+for _, item in ipairs(problems) do
+  fail_line(item.id, item.cause)
+end
+
+finish()
