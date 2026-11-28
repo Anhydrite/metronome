@@ -229,8 +229,8 @@ return function()
     local values = {}
     if edit_section then
       values[edit_section] = "task-" .. id
+      maki.fs.write(maki.fs.joinpath(wt, "shared.md"), shared_text(values))
     end
-    maki.fs.write(maki.fs.joinpath(wt, "shared.md"), shared_text(values))
     for _, rel in ipairs(extra_files or {}) do
       maki.fs.write(maki.fs.joinpath(wt, rel), "-- " .. id .. "\n")
     end
@@ -541,6 +541,56 @@ return function()
     "no failure was ever journaled by the concurrent merges")
   eq(journal:find("cannot be repaired automatically", 1, true), nil,
     "no conflict was escalated to a human")
+
+  -- A red merged base is attributed to the task that broke it, with its cause -
+
+  -- Branch six merges cleanly, but one of its declared checks fails on the
+  -- merged base. The red base must be attributed to THIS task (not to a later
+  -- merge) and must name the failing command, its status and what it printed --
+  -- never a mute "checks failed" a reader has to reconstruct.
+  local wt6, id6, branch6 = seed_branch(nil, { "poison.txt" })
+  seed_task(id6, wt6, 6)
+  local red_command = "sh -c 'echo poisoned-base >&2; exit 7'"
+
+  local red = run_merge(id6, wt6, 6, {
+    commands = { "./green.sh", red_command },
+  })
+  eq(type(red), "table", "the red-base merge returns a result")
+  eq(red and red.ok, false, "a red merged base is not a success")
+  eq(red and red.error, "post-merge checks failed",
+    "the stable summary is kept for the failure policy")
+  eq(red and red.checks and red.checks.ok, false, "the checks result is red")
+
+  local cause = red and red.check_failure
+  eq(type(cause), "table", "the red base carries its cause")
+  eq(cause and cause.command, red_command, "the cause names the failing command")
+  eq(cause and cause.code, 7, "the cause names the exit status")
+  eq(cause and cause.base, "origin/main", "the cause names the merged base")
+  eq(cause and cause.base_sha, base_sha(), "the cause names the merged base SHA")
+  has(cause and cause.message or "", "exit 7", "the message names the exit status")
+  has(cause and cause.message or "", "poisoned-base",
+    "the message names what the check printed")
+
+  local broken = state.load(root).tasks[id6]
+  eq(broken and broken.status, "failed",
+    "the task whose merge reddened the base is the one failed")
+  local broken_note = nil
+  for _, note in ipairs(broken and broken.notes or {}) do
+    if type(note) == "string" and note:find("merge failed", 1, true) then
+      broken_note = note
+    end
+  end
+  eq(type(broken_note), "string", "the failure is journaled against the task")
+  has(broken_note or "", "exit 7", "the journaled cause names the exit status")
+  has(broken_note or "", "poisoned-base", "the journaled cause names the output")
+
+  -- A red base belongs to the task that produced it: the tasks merged before it
+  -- stay merged, and no other task inherits the failure.
+  for i = 1, 4 do
+    eq(state.load(root).tasks[branches[i].id].status, "merged",
+      "a sibling's red base does not unmerge task " .. i)
+  end
+  eq(count_lines(merged_log), 6, "the sixth pull request was really merged")
 
   -- The temp dir stays: tests/run-lua.sh owns the cleanup of its workspace.
 end

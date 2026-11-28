@@ -672,6 +672,74 @@ end
 
 -- Run ------------------------------------------------------------------------
 
+-- A red merged base must be attributed to the task whose merge reddened it,
+-- with the cause: which declared check failed, its status and the first line it
+-- printed. `error` stays the stable summary the failure policy knows
+-- ("post-merge checks failed"); the cause travels beside it and in the journal.
+local MAX_CAUSE_CHARS = 240
+
+-- The first non-empty line of a check's output, trimmed and bounded. stderr is
+-- preferred: a check that fails with a message almost always writes it there.
+local function first_output_line(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  for _, text in ipairs({ entry.stderr, entry.stdout }) do
+    if is_non_empty(text) then
+      for line in tostring(text):gmatch("[^\n]+") do
+        if is_non_empty(line) then
+          local trimmed = trim(line)
+          if #trimmed > MAX_CAUSE_CHARS then
+            trimmed = trimmed:sub(1, MAX_CAUSE_CHARS) .. "..."
+          end
+          return trimmed
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- Name the failing check(s) on the merged base. The first failure is the one
+-- that explains the verdict; the count tells whether more than one was red.
+local function merge_check_failure(result, upstream, base_sha)
+  result = type(result) == "table" and result or {}
+  local failed = type(result.failed) == "table" and result.failed or {}
+  local entry = failed[1]
+  local command = type(entry) == "table" and is_non_empty(entry.command)
+    and entry.command or "unknown check"
+  local status
+  if type(entry) == "table" and entry.timed_out then
+    status = "timed out"
+  elseif type(entry) == "table" and entry.code ~= nil then
+    status = "exit " .. tostring(entry.code)
+  else
+    status = "failed"
+  end
+  local detail = first_output_line(entry)
+
+  local on = is_non_empty(upstream) and upstream or "the merged base"
+  if is_non_empty(base_sha) then
+    on = string.format("%s (%s)", on, base_sha)
+  end
+  local message = string.format("post-merge checks failed on %s: `%s` %s",
+    on, command, status)
+  if detail then
+    message = message .. ": " .. detail
+  end
+
+  return {
+    message = message,
+    command = command,
+    code = type(entry) == "table" and entry.code or nil,
+    timed_out = type(entry) == "table" and entry.timed_out or nil,
+    detail = detail,
+    base = upstream,
+    base_sha = base_sha,
+    failed = #failed,
+  }
+end
+
 -- Move the task to failed, recording why first. The note is appended before the
 -- transition so the reason survives even if the move itself is refused.
 local function fail_task(state, root, id, err)
@@ -1058,10 +1126,20 @@ local function run_impl(opts)
     end
     checks_result = cres
     if cres.ok == false then
-      fail_task(state, root, id, "post-merge checks failed")
+      -- Attribute the red base to THIS task and name the cause, so the journal
+      -- says which check reddened the merged base instead of a mute
+      -- "checks failed". `error` stays the stable summary; the detail is
+      -- returned as `check_failure` and written to the task's note.
+      local merged_base = remote .. "/" .. base
+      local merged_base_sha = type(git.rev_parse) == "function"
+        and git.rev_parse(opts.repo, merged_base) or nil
+      local failure = merge_check_failure(cres, merged_base,
+        is_non_empty(merged_base_sha) and merged_base_sha or nil)
+      fail_task(state, root, id, failure.message)
       return {
         ok = false,
         error = "post-merge checks failed",
+        check_failure = failure,
         rebase = rebase,
         merge = merged,
         checks = cres,
