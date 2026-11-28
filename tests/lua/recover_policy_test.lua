@@ -735,6 +735,11 @@ return function()
   --    re-checked once in a separate environment --------------------------
 
   local runtime = load_module("runtime")
+  -- The false-red case pins the real report_path contract: a re-run writes a
+  -- report under its isolated root, and the verdict the deploy guard reads is
+  -- the canonical file at paths.root. Use the real writer so the test cannot
+  -- pass on a fallback branch no production caller takes.
+  local checks_mod = load_module("checks")
 
   -- A stub state that behaves like the journal for one task: the status moves,
   -- the failure fields land on the record, and every `note` event is captured
@@ -908,6 +913,7 @@ return function()
   --     discarded before the re-run. The rollback only happens once the red is
   --     confirmed (6c).
   local flaky_verifies = {}
+  local flaky_report_paths = {}
   local flaky_rollbacks = {}
   local flaky_record = {
     id = "T-20261128-0005f", status = "ready", title = "flaky checks",
@@ -925,16 +931,27 @@ return function()
       checks = {
         verify = function(opts)
           flaky_verifies[#flaky_verifies + 1] = opts
+          local result
           if #flaky_verifies == 1 then
-            return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
+            result = { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
+          else
+            result = { ok = true, results = {} }
           end
-          return { ok = true }
+          -- Mirror checks.verify: the report lands under opts.root and the
+          -- result carries the path actually written.
+          result.report_path = checks_mod.write_report(opts.root, opts.task_id, result, {})
+          -- Capture the path as written: the runtime later repoints the shared
+          -- result table at the canonical report on a green re-run.
+          flaky_report_paths[#flaky_report_paths + 1] = result.report_path
+          return result
         end,
         rollback = function(opts)
           flaky_rollbacks[#flaky_rollbacks + 1] = { opts = opts, after = #flaky_verifies }
           return { ok = true, checkpoint = "cp-f", sha = "sha-f" }
         end,
-        write_report = function() end,
+        write_report = function(root, task_id, result, opts)
+          return checks_mod.write_report(root, task_id, result, opts)
+        end,
       },
     })
   rt_flaky.submit({ intention = "x", fast = false }, { session = "S1" })
@@ -964,6 +981,23 @@ return function()
     "the false-red note names the task")
   has(tostring(false_red_note and false_red_note.text), "edited tree",
     "the false-red note says the re-run saw the edited tree")
+  -- The re-run reported under its isolated root, not the canonical one: the
+  -- verdict the rest of the run reads is paths.root/checks/<task>.json, and it
+  -- must be green now. A red canonical file would refuse the deploy and
+  -- contradict the reviewer's 'continuing' evidence.
+  local canonical_root = tostring(first.root or "")
+  local rerun_path = tostring(flaky_report_paths[2] or "")
+  eq(canonical_root ~= "" and rerun_path ~= "", true,
+    "the re-run returns the report_path contract, not a bare ok")
+  eq(rerun_path:find("checks-rerun", 1, true) ~= nil, true,
+    "the isolated re-run writes its report under its per-task root")
+  local canonical_path = maki.fs.joinpath(canonical_root, "checks",
+    "T-20261128-0005f.json")
+  eq(maki.fs.metadata(canonical_path) ~= nil, true,
+    "the canonical checks report is written at paths.root")
+  local decoded = maki.json.decode(maki.fs.read(canonical_path) or "")
+  eq(type(decoded) == "table" and decoded.ok, true,
+    "the canonical report is green after the false red, not the stale red payload")
 
   -- 6c. A red that stays red: the implementer is relaunched with the checks
   --     report as feedback (q1), never a bare re-run of the same red gate.

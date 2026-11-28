@@ -1753,10 +1753,19 @@ function M.new(deps)
         end
         if rerun_green then
           -- The declarative half of the verdict is the report the deploy guard
-          -- reads: a red file with a green re-run would block the deploy of a
-          -- task that is in fact green, so the isolation's result replaces it.
-          -- The shared block below writes the report when the re-run did not.
+          -- and the reviewer read: paths.root/checks/<task>.json. The isolated
+          -- re-run wrote its own report under its alternate root, so that file
+          -- still holds the earlier red payload. Rewrite the canonical one
+          -- green here, or the deploy of a task that is in fact green is
+          -- refused and the reviewer's evidence contradicts the verdict.
           verified = rerun
+          verified.report_path = nil
+          if type(deps.checks.write_report) == "function" then
+            local canonical = deps.checks.write_report(paths.root, task_id, rerun, {})
+            if is_non_empty(canonical) then
+              verified.report_path = canonical
+            end
+          end
           log(paths, "task " .. tostring(task_id)
             .. ": checks were red once, green on an isolated re-run: continuing")
         else
