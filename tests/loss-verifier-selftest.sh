@@ -14,6 +14,8 @@
 #   (f) an untouched base file deleted        -> exit 1, reason=file-deleted
 #   (g) a duplicate added line lost           -> exit 1, reason=absent
 #   (h) a marker that only pre-exists in base -> exit 1, reason=absent
+#   (i) a PRE-EXISTING base file deleted and declared by one task -> PASS
+#       (the other task never touched it and must not be blamed for the loss)
 #
 # Everything lives in `mktemp -d`: no protected path (review-rules.md, AGENTS.md,
 # .metronome/, config.toml, deploy.md) is read for writing or modified.
@@ -85,6 +87,9 @@ printf 'base shared\n' >"$REPO/shared.txt"
 printf 'only base\n' >"$REPO/only-base.txt"
 # A base file that already contains the ghost marker used by case (h).
 printf 'MARKER_GHOST\n' >"$REPO/trap.txt"
+# A base file no task branch modifies, deleted on purpose by task A (case i).
+# Because no task branch touches it, both branches still carry the base version.
+printf 'legacy base\n' >"$REPO/legacy.txt"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "base"
 BASE="$(git -C "$REPO" rev-parse HEAD)"
@@ -153,6 +158,16 @@ write_union
 rm -f "$REPO/only-base.txt"
 commit_all "final removes an untouched base file"
 
+# (i) legacy.txt is a PRE-EXISTING base file that task A explicitly deletes and
+# declares in `deletes`; task B never touches it and still carries the base
+# version on its branch. The correct final base lacks the file, which must not be
+# reported as a loss for task B (regression guard: this used to print
+# `LOSS task=T-B file=legacy.txt ... reason=file-deleted`).
+branch_from_main final-declared-base
+write_union
+rm -f "$REPO/legacy.txt"
+commit_all "final removes a base file declared by task A"
+
 # (g) task A added two identical non-marker lines to dup.txt; the final base
 # keeps only one, so a duplicate hunk was lost.
 branch_from_main final-dup
@@ -171,7 +186,7 @@ cat >"$PLAN" <<JSON
         {"marker": "MARKER_A", "file": "a.txt"},
         {"marker": "MARKER_A_SHARED", "file": "shared.txt"}
       ],
-      "deletes": ["gone.txt"]
+      "deletes": ["gone.txt", "legacy.txt"]
     },
     {
       "id": "T-B",
@@ -253,5 +268,14 @@ expect_loss "(g) duplicate line lost" \
 expect_loss "(h) pre-existing marker does not mask a loss" \
   "^LOSS task=T-A file=trap\\.txt hunk=MARKER_GHOST:trap\\.txt reason=absent$" \
   markers --repo "$REPO" --plan "$PLAN_GHOST" --final final-ok
+
+# ---------------------------------------------------------------------------
+# (i) a pre-existing base file deleted and declared by task A -> PASS: task B,
+# which never touched it, must not be blamed for the legitimate deletion.
+# ---------------------------------------------------------------------------
+expect_pass "(i) declared deletion of a pre-existing base file" \
+  check --repo "$REPO" --plan "$PLAN" --final final-declared-base
+! grep -q '^LOSS ' <<<"$OUTPUT" ||
+  fail "(i) declared base deletion reported as loss: $OUTPUT"
 
 echo "PASS: loss verifier detects absent, overwritten and file-deleted losses"

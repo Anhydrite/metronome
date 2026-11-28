@@ -280,18 +280,35 @@ def verify_hunks(
     #     (e.g. a created file that disappeared);
     #   * files deleted by `git diff base..final`, including base files no task
     #     branch ever touched — e.g. a conflict resolution that wipes a file.
-    # The exemption is scoped to the task that declared the deletion: a file
-    # declared by task A is still a loss for task B, which expected it.
+    #
+    # The exemption is scoped along two axes, so a legitimate deletion cannot be
+    # blamed on an innocent task:
+    #   * the task that CREATED or MODIFIED the file (``task_files``) is only
+    #     exempt if it declared the deletion itself: losing its own work is a
+    #     loss unless it asked for it;
+    #   * a task that never touched the file only expected the base version to
+    #     survive, so any task's declared deletion covers it (global exemption).
+    #     Without this, task A declaring the deletion of a pre-existing base file
+    #     would be reported as a loss for task B, which still carries the base
+    #     version in its own branch.
+    # A task that removed the file in its own branch without declaring it stays
+    # accountable.
     final_deleted = {path for s, path in git.diff_status(base, final) if s == "D"}
     branch_status = {
         task["id"]: git.diff_status(base, task["branch"]) for task in tasks
     }
+    declared_anywhere = {d for task in tasks for d in task["deletes"]}
     for task in tasks:
         declared_deletes = set(task["deletes"])
         branch_deleted = {path for s, path in branch_status[task["id"]] if s == "D"}
-        candidates = set(task_files[task["id"]])
+        own_files = task_files[task["id"]]
+        candidates = set(own_files)
         for path in final_deleted:
-            if path in declared_deletes or path in candidates:
+            if path in declared_deletes or path in own_files:
+                continue
+            if path not in branch_deleted and path in declared_anywhere:
+                # Some task legitimately asked for this base file to go away and
+                # this task never touched it: nothing was lost for this task.
                 continue
             # A base file the task still carries, or one it removed in its own
             # branch without declaring it, also belongs to this task.
