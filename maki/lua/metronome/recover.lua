@@ -307,6 +307,19 @@ local RULES = {
     remedy = "revert the change to the file that must not be modified or is out of scope, or declare it in the sheet.",
   },
   {
+    cause = "review_stuck",
+    -- The reviewer and the implementer disagree: the same gating finding comes
+    -- back after a correction. Spending another review round would only replay
+    -- it, so this is not a budget exhaustion but a typed disagreement that a
+    -- human has to arbitrate (the finding, its file and the reviewed SHA).
+    patterns = {
+      "review stuck",
+      "review_stuck",
+    },
+    transient = false,
+    remedy = "arbitrate the reviewer/implementer disagreement by hand: the named finding, its file and the reviewed SHA are the subject, and relaunching the task would only repeat the same finding.",
+  },
+  {
     cause = "review_escalated",
     -- The review loop ran out of rounds and handed the task to a human. It is
     -- not transient in the retry sense: re-running the same attempt would
@@ -862,23 +875,27 @@ end
 
 -- Review budget ---------------------------------------------------------------
 
--- Is this task's failure a review escalation? Three shapes are admitted:
+-- Is this task's failure a review *budget* escalation? Two shapes are admitted:
 --   * the typed cause `review_escalated`, written by the current pipeline for
 --     an exhausted safety budget;
---   * the typed cause `review_stuck`, written when the reviewer repeats a
---     gating finding before the budget is spent (a reviewer/implementer
---     disagreement): it must reach the same human-relaunch path so a retry
---     grants a fresh review round instead of being skipped;
 --   * a legacy escalation, where the task carries a stored round that reached
 --     its budget AND the review phase or the escalation wording proves the
 --     review is what failed it. A task that simply reached its round count
 --     (an in-flight round, a task parked for another reason) is not one.
+-- The typed cause `review_stuck` is deliberately NOT one: it names a
+-- reviewer/implementer disagreement over a finding that survived a correction,
+-- not a spent budget. Recycling its round to 0 would replay the same finding
+-- and turn the disagreement back into a silent, repeated escalation; a human
+-- has to arbitrate the finding, its file and the SHA instead.
 function M.is_review_escalation(task)
   if type(task) ~= "table" then
     return false
   end
   local failure = type(task.failure) == "table" and task.failure or nil
-  if failure and (failure.cause == "review_escalated" or failure.cause == "review_stuck") then
+  if failure and failure.cause == "review_stuck" then
+    return false
+  end
+  if failure and failure.cause == "review_escalated" then
     return true
   end
 
