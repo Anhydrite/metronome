@@ -423,6 +423,119 @@ return function()
   })
   eq(clean_scan.ok, true, "an empty session scan leaves a green run green")
 
+  -- An escapee is drained on the success and ordinary-failure paths too ------
+  --
+  -- `setsid sleep 30 &` leaves the check's process group and would be
+  -- reparented to init the moment the check's shell exited. The wrapper
+  -- therefore keeps the check's own process alive (it becomes a blocking
+  -- `tail -f`) until the reaper has walked the tree, so the escapee still has
+  -- a parent on EVERY outcome path -- not only on timeout.
+
+  if sh({ "setsid", "--wait", "true" }) == 0 then
+    local green_escapee = "setsid sleep 30 >/dev/null 2>&1 & echo $! > green-escapee.pid"
+    local green_esc, geerr = checks.run({ green_escapee }, { worktree = work, timeout_ms = 10000 })
+    eq(geerr, nil, "green escapee run has no error: " .. tostring(geerr))
+    eq(green_esc and green_esc.results[1].code, 0, "the escapee check exits 0")
+    eq(green_esc and green_esc.results[1].ok, true, "a green check stays green")
+    eq(green_esc and #green_esc.results[1].survivors, 0, "no escapee survives a green check")
+    local green_esc_child = read_pid("green-escapee.pid")
+    eq(type(green_esc_child), "number", "the green check escaped a child")
+    eq(wait_gone(green_esc_child), true,
+      "a child that left the group does not outlive a green check")
+    local green_named = false
+    for _, entry in ipairs(green_esc and green_esc.results[1].reaped or {}) do
+      if entry.pid == green_esc_child then
+        green_named = true
+      end
+    end
+    eq(green_named, true, "the escapee of a green check is named among the reaped")
+
+    local red_escapee = "setsid sleep 30 >/dev/null 2>&1 & echo $! > red-escapee.pid; false"
+    local red_esc, reerr = checks.run({ red_escapee }, { worktree = work, timeout_ms = 10000 })
+    eq(reerr, nil, "red escapee run has no error: " .. tostring(reerr))
+    eq(red_esc and red_esc.results[1].code, 1, "the escapee check fails with its own code")
+    eq(red_esc and red_esc.results[1].cause, nil,
+      "an ordinary red check is a plain failure, not a survivor")
+    local red_esc_child = read_pid("red-escapee.pid")
+    eq(type(red_esc_child), "number", "the red check escaped a child")
+    eq(wait_gone(red_esc_child), true,
+      "a child that left the group does not outlive a failed check")
+
+    -- The direct path has no group at all: the parentage walk is the whole
+    -- drain, and it must work on the success path too.
+    local direct_green = "setsid sleep 30 >/dev/null 2>&1 & echo $! > direct-green.pid"
+    local direct_green_run, dgerr = checks.run({ direct_green }, {
+      worktree = work,
+      setsid = false,
+      timeout_ms = 10000,
+    })
+    eq(dgerr, nil, "direct green run has no error: " .. tostring(dgerr))
+    eq(direct_green_run and direct_green_run.results[1].isolation, "direct",
+      "the direct-mode check runs without a group")
+    eq(direct_green_run and direct_green_run.results[1].code, 0, "the direct check exits 0")
+    local direct_green_child = read_pid("direct-green.pid")
+    eq(type(direct_green_child), "number", "the direct check escaped a child")
+    eq(wait_gone(direct_green_child), true,
+      "the ppid walk drains a direct-mode escapee on a green check")
+  end
+
+  -- A blind reaper never reports a clean drain ------------------------------
+  --
+  -- When `ps` cannot be run (missing, broken, hung) the reaper cannot prove
+  -- that nothing survived. Returning an empty list would turn the check green
+  -- and leak every child it left behind, so the drain degrades to
+  -- `unreapable` and the check is not ok.
+
+  local degraded, dgerr2 = checks.run({ "true" }, {
+    worktree = work,
+    timeout_ms = 10000,
+    process_table = function()
+      return nil, "ps: not installed on this host"
+    end,
+  })
+  eq(dgerr2, nil, "degraded run has no error: " .. tostring(dgerr2))
+  eq(degraded and degraded.results[1].ok, false, "a blind drain does not mark a check ok")
+  eq(degraded and degraded.results[1].cause, "unreapable",
+    "a blind drain is reported as unreapable")
+  has(tostring(degraded and degraded.results[1].error), "ps: not installed",
+    "the degraded report names the failure of the process table")
+
+  -- The runner's survivor scan is scoped to the run it belongs to -----------
+  --
+  -- With no session id attributable to the run, the scan must report nothing:
+  -- falling back to `maki.session.current()` would list (and stop) another
+  -- task's background jobs.
+
+  local foreign_listed = 0
+  local scoped = runner.scan_session_jobs({
+    joblist = function()
+      foreign_listed = foreign_listed + 1
+      return { { id = 1, pid = 4242, command = "sleep 30", status = "running" } }
+    end,
+    jobstop = function() end,
+  })
+  eq(#scoped, 0, "a scan with no attributable session reports nothing")
+  eq(foreign_listed, 0, "the scan does not list another session's jobs")
+
+  local unowned_listed = 0
+  local unowned = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h9",
+    prompt = "do it",
+    open_session = function()
+      return {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    joblist = function()
+      unowned_listed = unowned_listed + 1
+      return { { id = 1, pid = 4243, command = "sleep 31", status = "running" } }
+    end,
+  })
+  eq(unowned.ok, true, "a run with no attributable session stays green")
+  eq(unowned_listed, 0, "the end-of-run scan does not touch a session the run does not own")
+
   -- Cleanup -----------------------------------------------------------------
   --
   -- The workspace holds no journal, so it can be removed: leaving it behind

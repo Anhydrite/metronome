@@ -207,6 +207,13 @@ end
 -- `opts.joblist` / `opts.jobstop` are injectable, so the policy is testable
 -- without maki. A host without `joblist` reports nothing rather than guessing:
 -- an unscoped process scan would name another task's child.
+--
+-- The scan is strictly scoped to `opts.session_ids`, the ids the run itself can
+-- attribute to itself. There is deliberately no fallback to
+-- `maki.session.current()`: a foreground run whose opened session does not
+-- report an id would otherwise scan whatever session happens to be current --
+-- the orchestrator's, or a sibling consumer's -- and `jobstop` every running
+-- job found there, failing a clean run and stopping unrelated background work.
 function M.scan_session_jobs(opts)
   opts = type(opts) == "table" and opts or {}
   local list = {}
@@ -224,11 +231,10 @@ function M.scan_session_jobs(opts)
   end
 
   local ids = opts.session_ids or {}
-  if #ids == 0 and maki.session and type(maki.session.current) == "function" then
-    local ok_cur, current = pcall(maki.session.current)
-    if ok_cur and current ~= nil and current ~= "" then
-      ids = { current }
-    end
+  if #ids == 0 then
+    -- Nothing this run owns: scanning a session it does not own would blame a
+    -- sibling for its jobs. Reporting nothing is the only safe answer.
+    return list
   end
 
   local seen = {}
