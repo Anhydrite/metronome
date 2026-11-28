@@ -23,8 +23,9 @@ Subcommands
 -----------
 
 ``markers``
-    Every unique marker declared by a task must appear at least once in a file
-    added or modified by the final base (``git diff <base>..<final>``).
+    Every unique marker declared by a task must appear in a line ADDED by the
+    final base (``git diff <base>..<final>``), not merely pre-exist somewhere in
+    the file: a marker already present in the base cannot mask a lost change.
 
 ``check``
     The final base must contain EVERY hunk expected from the union of
@@ -49,6 +50,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections import Counter
 
 
 class GitError(RuntimeError):
@@ -209,24 +211,34 @@ def marker_token_for(task: dict, line: str) -> str:
     return token(line, fallback="hunk")
 
 
+def changed_additions(git: Git, base: str, final: str) -> dict[str, str]:
+    """Return ``{path: added_text}`` for every file added/modified base..final.
+
+    Only lines ADDED by the final base are collected. A marker that merely
+    pre-exists in the base (an unchanged file, or a line already present before
+    the merge) must not mask the loss of the task's own addition.
+    """
+    added: dict[str, str] = {}
+    for status, path in git.diff_status(base, final):
+        if status == "D":
+            continue
+        added[path] = "\n".join(git.added_lines(base, final, path))
+    return added
+
+
 def verify_markers(
     git: Git, base: str, final: str, tasks: list[dict], report: Report
 ) -> None:
-    changed = {p for s, p in git.diff_status(base, final) if s != "D"}
-    searchable = sorted(changed)
+    added = changed_additions(git, base, final)
+    searchable = sorted(added)
     for task in tasks:
         for marker in task["markers"]:
             name = marker["marker"]
             declared = norm_path(marker["file"]) if marker["file"] else None
             candidates = [declared] if declared else searchable
-            found = False
-            for path in candidates:
-                if path is None:
-                    continue
-                content = git.show(final, path)
-                if content is not None and name in content:
-                    found = True
-                    break
+            found = any(
+                path and name in added.get(path, "") for path in candidates
+            )
             if found:
                 continue
             path = declared or guess_marker_path(git, base, task, name)
@@ -261,15 +273,32 @@ def verify_hunks(
                     continue
                 expectations.append((task, path, line.strip()))
 
-    # 1. Files that vanished without an explicit request.
-    # The exemption is scoped to the task that declared the deletion: a shared
-    # file deleted by task A is still a loss for task B, which did not declare it.
+    # 1. Files that vanished from the final base without an explicit request.
+    #
+    # Two sources are combined:
+    #   * files a task branch created or modified but the final base lacks
+    #     (e.g. a created file that disappeared);
+    #   * files deleted by `git diff base..final`, including base files no task
+    #     branch ever touched — e.g. a conflict resolution that wipes a file.
+    # The exemption is scoped to the task that declared the deletion: a file
+    # declared by task A is still a loss for task B, which expected it.
+    final_deleted = {path for s, path in git.diff_status(base, final) if s == "D"}
+    branch_status = {
+        task["id"]: git.diff_status(base, task["branch"]) for task in tasks
+    }
     for task in tasks:
         declared_deletes = set(task["deletes"])
-        for path in sorted(task_files[task["id"]]):
-            if git.exists(final, path):
+        branch_deleted = {path for s, path in branch_status[task["id"]] if s == "D"}
+        candidates = set(task_files[task["id"]])
+        for path in final_deleted:
+            if path in declared_deletes or path in candidates:
                 continue
-            if path in declared_deletes:
+            # A base file the task still carries, or one it removed in its own
+            # branch without declaring it, also belongs to this task.
+            if git.exists(task["branch"], path) or path in branch_deleted:
+                candidates.add(path)
+        for path in sorted(candidates):
+            if path in declared_deletes or git.exists(final, path):
                 continue
             hunk = next(
                 (
@@ -285,22 +314,39 @@ def verify_hunks(
 
     # 2. Every expected hunk must be present in the fresh final base.
     #
-    # Hunk matching below is line-based, not positional: an added line is
-    # considered present if the same text appears anywhere in the final file.
-    # A non-unique added line (e.g. a closing brace) could therefore be masked
-    # by a copy elsewhere. Per-hunk uniqueness is guaranteed by the separate
-    # `verify_markers` pass, whose markers MUST be unique per task; this hunk
-    # audit is what attributes a loss to a cause.
+    # Matching is per file and multiplicity-aware: each expected added line is
+    # compared against the lines actually ADDED by `git diff base..final`, not
+    # against the whole final file. A line that merely pre-exists in the base
+    # (or elsewhere in the file) can no longer mask a loss, and a line added N
+    # times requires N surviving copies: an unmatched duplicate is a loss.
+    expected_paths = {path for _, path, _ in expectations}
+    final_added = {
+        path: Counter(
+            line.strip()
+            for line in git.added_lines(base, final, path)
+            if line.strip()
+        )
+        for path in expected_paths
+        if git.exists(final, path)
+    }
+
+    grouped: dict[str, dict[str, list[dict]]] = {}
     for task, path, line in expectations:
-        content = git.show(final, path)
-        if content is None:
-            continue  # already reported as file-deleted above
-        if line in {candidate.strip() for candidate in content.splitlines()}:
-            continue
-        reason = "absent"
-        if is_overwritten(git, final, path, task, tasks, touched):
-            reason = "overwritten"
-        report.loss(task["id"], path, marker_token_for(task, line), reason)
+        grouped.setdefault(path, {}).setdefault(line, []).append(task)
+
+    for path, per_line in grouped.items():
+        if path not in final_added:
+            continue  # file missing: already reported as file-deleted above
+        available = final_added[path]
+        for line, line_tasks in per_line.items():
+            present = available.get(line, 0)
+            kept = min(present, len(line_tasks))
+            available[line] = present - kept
+            for task in line_tasks[kept:]:
+                reason = "absent"
+                if is_overwritten(git, final, path, task, tasks, touched):
+                    reason = "overwritten"
+                report.loss(task["id"], path, marker_token_for(task, line), reason)
 
 
 def is_overwritten(

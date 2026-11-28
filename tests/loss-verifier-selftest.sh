@@ -11,6 +11,9 @@
 #   (c) shared file replaced by one branch    -> exit 1, reason=overwritten
 #   (d) a created file deleted                -> exit 1, reason=file-deleted
 #   (e) deletion explicitly declared          -> PASS
+#   (f) an untouched base file deleted        -> exit 1, reason=file-deleted
+#   (g) a duplicate added line lost           -> exit 1, reason=absent
+#   (h) a marker that only pre-exists in base -> exit 1, reason=absent
 #
 # Everything lives in `mktemp -d`: no protected path (review-rules.md, AGENTS.md,
 # .metronome/, config.toml, deploy.md) is read for writing or modified.
@@ -23,6 +26,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 REPO="$TMP/repo"
 PLAN="$TMP/plan.json"
+PLAN_GHOST="$TMP/plan-ghost.json"
 OUTPUT=""
 RC=0
 
@@ -77,6 +81,10 @@ git -C "$REPO" symbolic-ref HEAD refs/heads/main
 
 printf 'base\n' >"$REPO/base.txt"
 printf 'base shared\n' >"$REPO/shared.txt"
+# A base file no task branch touches: deleting it must still be a loss (f).
+printf 'only base\n' >"$REPO/only-base.txt"
+# A base file that already contains the ghost marker used by case (h).
+printf 'MARKER_GHOST\n' >"$REPO/trap.txt"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "base"
 BASE="$(git -C "$REPO" rev-parse HEAD)"
@@ -85,10 +93,12 @@ branch_from_main() { git -C "$REPO" checkout -q main && git -C "$REPO" checkout 
 commit_all() { git -C "$REPO" add -A && git -C "$REPO" commit -q -m "$1"; }
 
 # Task A: creates a.txt and gone.txt (a non-marker file it may later delete),
-# adds a line to the shared file.
+# creates dup.txt with two identical non-marker lines, adds a line to the
+# shared file.
 branch_from_main task-a
 printf 'A created\nMARKER_A\n' >"$REPO/a.txt"
 printf 'A scratch\n' >"$REPO/gone.txt"
+printf 'dup\ndup\n' >"$REPO/dup.txt"
 printf 'base shared\nMARKER_A_SHARED\n' >"$REPO/shared.txt"
 commit_all "task a"
 
@@ -101,6 +111,7 @@ commit_all "task b"
 write_union() {
   printf 'A created\nMARKER_A\n' >"$REPO/a.txt"
   printf 'A scratch\n' >"$REPO/gone.txt"
+  printf 'dup\ndup\n' >"$REPO/dup.txt"
   printf 'B created\nMARKER_B\n' >"$REPO/b.txt"
   printf 'base shared\nMARKER_A_SHARED\nMARKER_B_SHARED\n' >"$REPO/shared.txt"
 }
@@ -135,6 +146,20 @@ write_union
 rm -f "$REPO/gone.txt"
 commit_all "final declared delete"
 
+# (f) only-base.txt exists in the base, no task branch touches it, yet the final
+# base deletes it: an undeclared deletion must still be caught.
+branch_from_main final-base-deleted
+write_union
+rm -f "$REPO/only-base.txt"
+commit_all "final removes an untouched base file"
+
+# (g) task A added two identical non-marker lines to dup.txt; the final base
+# keeps only one, so a duplicate hunk was lost.
+branch_from_main final-dup
+write_union
+printf 'dup\n' >"$REPO/dup.txt"
+commit_all "final drops a duplicate line"
+
 cat >"$PLAN" <<JSON
 {
   "base": "$BASE",
@@ -160,6 +185,17 @@ cat >"$PLAN" <<JSON
   ]
 }
 JSON
+
+# (h) a plan that declares a marker living in a file the base already contains:
+# the marker pre-exists in the base but is never ADDED by any task.
+python3 - "$PLAN" "$PLAN_GHOST" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    plan = json.load(fh)
+plan["tasks"][0]["markers"].append({"marker": "MARKER_GHOST", "file": "trap.txt"})
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(plan, fh)
+PY
 
 
 # ---------------------------------------------------------------------------
@@ -196,5 +232,26 @@ expect_loss "(d) created file deleted" \
 # (e) deletion explicitly declared in `deletes` -> PASS
 # ---------------------------------------------------------------------------
 expect_pass "(e) declared deletion" check --repo "$REPO" --plan "$PLAN" --final final-declared
+
+# ---------------------------------------------------------------------------
+# (f) an untouched base file deleted -> file-deleted (no branch touched it)
+# ---------------------------------------------------------------------------
+expect_loss "(f) untouched base file deleted" \
+  "^LOSS task=T-[AB] file=only-base\\.txt hunk=[^ ]+:only-base\\.txt reason=file-deleted$" \
+  check --repo "$REPO" --plan "$PLAN" --final final-base-deleted
+
+# ---------------------------------------------------------------------------
+# (g) a duplicate added line lost -> absent (multiplicity, not mere presence)
+# ---------------------------------------------------------------------------
+expect_loss "(g) duplicate line lost" \
+  "^LOSS task=T-A file=dup\\.txt hunk=dup:dup\\.txt reason=absent$" \
+  check --repo "$REPO" --plan "$PLAN" --final final-dup
+
+# ---------------------------------------------------------------------------
+# (h) a marker that only pre-exists in the base cannot mask its absence
+# ---------------------------------------------------------------------------
+expect_loss "(h) pre-existing marker does not mask a loss" \
+  "^LOSS task=T-A file=trap\\.txt hunk=MARKER_GHOST:trap\\.txt reason=absent$" \
+  markers --repo "$REPO" --plan "$PLAN_GHOST" --final final-ok
 
 echo "PASS: loss verifier detects absent, overwritten and file-deleted losses"
