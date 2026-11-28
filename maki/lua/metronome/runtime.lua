@@ -936,6 +936,23 @@ function M.new(deps)
     })
   end
 
+  -- `[deploy] confirm` is the human gate. Auto-deploy may answer it on the
+  -- human's behalf only when the project explicitly set `confirm = false`
+  -- (the unattended harness path); any other value — including a missing
+  -- deploy section — keeps the deploy waiting for a human. `deploy.run` then
+  -- returns `needs_confirmation`, and the task stays `merged`.
+  local function deploy_without_prompt(cfg)
+    return type(cfg) == "table"
+      and type(cfg.deploy) == "table"
+      and cfg.deploy.confirm == false
+  end
+
+  local function deploy_awaiting_confirmation(deployed)
+    return type(deployed) == "table"
+      and deployed.needs_confirmation == true
+      and deployed.ok ~= true
+  end
+
   -- An epic task owns the single PR from the epic branch to the project base.
   --
   -- It has no implementation, no checks and no review of its own: the subtasks
@@ -1391,6 +1408,7 @@ function M.new(deps)
     end
 
     if cfg.deploy and cfg.deploy.auto_deploy then
+      local silent = deploy_without_prompt(cfg)
       local deployed = deps.deploy.run({
         task = task_id,
         root = paths.root,
@@ -1399,13 +1417,21 @@ function M.new(deps)
         plan_path = fs.joinpath(paths.repo, cfg.deploy.plan_file or "deploy.md"),
         runner = runner,
         script = true,
-        confirm = false,
-        confirmed = true,
+        -- deploy.run asks unless `confirm` is false, so the human gate is
+        -- `confirm = true`: passing `confirmed = false` keeps it waiting.
+        confirm = not silent,
+        confirmed = false,
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
         checks = deps.checks,
       })
+      if deploy_awaiting_confirmation(deployed) then
+        -- The human gate held: the task stays `merged` and deploy.run has
+        -- journaled the wait. That is a successful merge, not a failure.
+        return { ok = true, task_id = task_id, pr = pr, merged = merged,
+          deploy_awaiting_confirmation = true, deployed = deployed, epic = true }
+      end
       if not deployed.ok then
         return {
           ok = false,
@@ -2125,9 +2151,11 @@ function M.new(deps)
     end
 
     -- The merger redeploys: once the PR is merged and the checks are green on
-    -- the merged base, run the deploy plan without asking. `auto_deploy` is
-    -- the project's switch; a project that wants a human gate keeps it off.
+    -- the merged base, run the deploy plan — unattended only when the project
+    -- set `auto_deploy` and `[deploy] confirm = false`. With confirmation on,
+    -- the task stays `merged` and the wait is journaled instead.
     if cfg.deploy and cfg.deploy.auto_deploy then
+      local silent = deploy_without_prompt(cfg)
       local deployed = deps.deploy.run({
         task = task_id,
         root = paths.root,
@@ -2136,13 +2164,21 @@ function M.new(deps)
         plan_path = fs.joinpath(paths.repo, cfg.deploy.plan_file or "deploy.md"),
         runner = runner,
         script = true,
-        confirm = false,
-        confirmed = true,
+        -- deploy.run asks unless `confirm` is false, so the human gate is
+        -- `confirm = true`: passing `confirmed = false` keeps it waiting.
+        confirm = not silent,
+        confirmed = false,
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
         checks = deps.checks,
       })
+      if deploy_awaiting_confirmation(deployed) then
+        -- The human gate held: the task stays `merged` and deploy.run has
+        -- journaled the wait. That is a successful merge, not a failure.
+        return { ok = true, task_id = task_id, sha = approved_sha, pr = pr, merged = merged,
+          deploy_awaiting_confirmation = true, deployed = deployed }
+      end
       if not deployed.ok then
         return {
           ok = false,
@@ -3025,6 +3061,7 @@ function M.new(deps)
 
     local results = {}
     local deployed = false
+    local awaiting_confirmation = false
 
     -- `max_parallel` is the project's cap, not a hardcoded one: a queue of
     -- independent asks must not take one full pipeline each, end to end. Read
@@ -3123,6 +3160,7 @@ function M.new(deps)
       }
     end
     if last then
+      local silent = deploy_without_prompt(cfg)
       local deployed_result = deps.deploy.run({
         task = last.id,
         root = paths.root,
@@ -3131,18 +3169,26 @@ function M.new(deps)
         plan_path = fs.joinpath(paths.repo, cfg.deploy.plan_file or "deploy.md"),
         runner = runner,
         script = true,
-        confirm = false,
-        confirmed = true,
+        -- deploy.run asks unless `confirm` is false, so the human gate is
+        -- `confirm = true`: passing `confirmed = false` keeps it waiting.
+        confirm = not silent,
+        confirmed = false,
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
         checks = deps.checks,
       })
       deployed = deployed_result.ok or false
+      if deploy_awaiting_confirmation(deployed_result) then
+        -- `[deploy] confirm = true`: nothing failed, the deploy is simply
+        -- waiting for a human and the task is left `merged` by deploy.run.
+        awaiting_confirmation = true
+      end
       results[#results + 1] = deployed_result
     end
 
     return { ok = true, results = results, deployed = deployed,
+      awaiting_confirmation = awaiting_confirmation,
       quarantined = quarantined, findings = findings }
   end
 
