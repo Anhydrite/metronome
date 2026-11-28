@@ -149,17 +149,36 @@ if not fixture or not invariants then
   return
 end
 
-local state = load_module("state")
-local git = load_module("git")
-local config = load_module("config")
-local qualify = load_module("qualify")
-local pipeline = load_module("pipeline")
-local implement = load_module("implement")
-local checks = load_module("checks")
-local review = load_module("review")
-local merge = load_module("merge")
-local deploy = load_module("deploy")
-local fence = load_module("fence")
+-- A module that raises while loading must still be a named failure: an
+-- uncaught error aborts the driver before it writes a result, and the shell can
+-- only report that as a muted `FAIL`. Every top-level call is guarded so the
+-- result file always carries `FAIL: TASK <id>: <cause>`.
+local function require_module(name)
+  local called, mod = pcall(load_module, name)
+  if not called then
+    fail_line("(global)", "cannot load module " .. name .. ": " .. tostring(mod))
+    return nil
+  end
+  return mod
+end
+
+local state = require_module("state")
+local git = require_module("git")
+local config = require_module("config")
+local qualify = require_module("qualify")
+local pipeline = require_module("pipeline")
+local implement = require_module("implement")
+local checks = require_module("checks")
+local review = require_module("review")
+local merge = require_module("merge")
+local deploy = require_module("deploy")
+local fence = require_module("fence")
+
+if not (state and git and config and qualify and pipeline and implement and checks
+    and review and merge and deploy and fence) then
+  finish()
+  return
+end
 
 local SESSION = {
   system = "stress-e2e-system",
@@ -279,7 +298,11 @@ local function config_check(cond, name, detail)
   end
 end
 
-local cfg, cfg_errors = config.load(CONFIG_PATH)
+local loaded_ok, cfg, cfg_errors = pcall(config.load, CONFIG_PATH)
+if not loaded_ok then
+  -- `cfg` holds the raised message; re-shape it so the failure keeps its name.
+  cfg, cfg_errors = nil, { "config.load raised: " .. tostring(cfg) }
+end
 config_check(cfg ~= nil, "config loads",
   cfg_errors and table.concat(cfg_errors, "; ") or nil)
 if cfg then
@@ -329,9 +352,11 @@ for _, intent in ipairs(intents) do
   }
 end
 
-local applied, apply_err = qualify.apply(state, STATE_ROOT, { ok = true, tasks = batch }, {
-  tasks_dir = TASKS_DIR,
-})
+local applied_ok, applied, apply_err = pcall(qualify.apply, state, STATE_ROOT,
+  { ok = true, tasks = batch }, { tasks_dir = TASKS_DIR })
+if not applied_ok then
+  applied, apply_err = nil, applied
+end
 if not applied then
   fail_line("(missing)", "cannot submit the intentions: " .. tostring(apply_err))
   finish()
@@ -341,7 +366,7 @@ ok("submit " .. #task_ids .. " intentions")
 
 -- Scheduler ------------------------------------------------------------------
 
-local tick = pipeline.tick({
+local tick_ok, tick = pcall(pipeline.tick, {
   state = state,
   root = STATE_ROOT,
   max_parallel = MAX_PARALLEL,
@@ -349,6 +374,9 @@ local tick = pipeline.tick({
   apply = true,
   dispatch = function() end,
 })
+if not tick_ok then
+  tick = { ok = false, error = "pipeline.tick raised: " .. tostring(tick) }
+end
 if not tick.ok then
   fail_line("(global)", "scheduler tick failed: " .. tostring(tick.error))
 elseif #tick.started ~= #task_ids then
@@ -582,7 +610,15 @@ for _, id in ipairs(task_ids) do
   end
 end
 
-local stage_one_results = gather(stage_one_fns)
+local gathered, stage_one_results = pcall(gather, stage_one_fns)
+if not gathered then
+  -- The host raised instead of returning per-task results: name every task
+  -- rather than aborting with no result file.
+  for _, id in ipairs(task_ids) do
+    fail_task(id, "driver: the parallel stage raised: " .. tostring(stage_one_results))
+  end
+  stage_one_results = nil
+end
 for index, id in ipairs(task_ids) do
   local result = stage_one_results and stage_one_results[index]
   local cause
@@ -605,6 +641,16 @@ end
 -- escalated: the branch is moved back to the fresh base, the work is redone by
 -- the same scripted runner, and the merge is retried.
 
+-- Sequential stages move the shared base, so a raise there would abort the
+-- whole driver. Guarding them keeps the failure named instead of muted.
+local function guarded(label, fn)
+  local called, result = pcall(fn)
+  if not called then
+    return nil, label .. " raised: " .. tostring(result)
+  end
+  return result
+end
+
 local function merge_one(id)
   if remaining_ms() <= 0 then
     expire(id, "merge")
@@ -619,22 +665,29 @@ local function merge_one(id)
   local intent = intents_by_id[id]
   local worktree = task and task.worktree
   local branch = task and task.branch
-  local merged = merge.run({
-    task = id,
-    worktree = worktree,
-    repo = REPO,
-    git = git,
-    state = state,
-    root = STATE_ROOT,
-    remote = "origin",
-    base = "main",
-    checks = checks,
-    gh = "gh",
-    method = "squash",
-    verify = true,
-    commands = intent.checks,
-    timeout_ms = budget_ms(60000),
-  })
+  local function attempt()
+    return merge.run({
+      task = id,
+      worktree = worktree,
+      repo = REPO,
+      git = git,
+      state = state,
+      root = STATE_ROOT,
+      remote = "origin",
+      base = "main",
+      checks = checks,
+      gh = "gh",
+      method = "squash",
+      verify = true,
+      commands = intent.checks,
+      timeout_ms = budget_ms(60000),
+    })
+  end
+  local merged, merge_err = guarded("merge.run", attempt)
+  if not merged then
+    fail_task(id, "merge: " .. tostring(merge_err))
+    return
+  end
   local repairs = 0
   while not merged.ok and merged.conflict and repairs < max_conflict_retries do
     if budget_ms() <= 0 then
@@ -672,22 +725,11 @@ local function merge_one(id)
       return
     end
     ok("task " .. id .. " conflict repaired on the fresh base (" .. repairs .. ")")
-    merged = merge.run({
-      task = id,
-      worktree = worktree,
-      repo = REPO,
-      git = git,
-      state = state,
-      root = STATE_ROOT,
-      remote = "origin",
-      base = "main",
-      checks = checks,
-      gh = "gh",
-      method = "squash",
-      verify = true,
-      commands = intent.checks,
-      timeout_ms = budget_ms(60000),
-    })
+    merged, merge_err = guarded("merge.run", attempt)
+    if not merged then
+      fail_task(id, "merge: " .. tostring(merge_err))
+      return
+    end
   end
   if not merged.ok then
     fail_task(id, "merge: " .. tostring(merged.error))
@@ -721,27 +763,31 @@ local function deploy_one(id)
   if status_of(id) ~= "merged" then
     return
   end
-  local deployed = deploy.run({
-    task = id,
-    root = STATE_ROOT,
-    state = state,
-    repo = REPO,
-    plan_path = join(REPO, "deploy.md"),
-    runner = function()
-      return { ok = true, text = "deployed" }
-    end,
-    confirm = false,
-    confirmed = true,
-    session_opts = SESSION,
-    state_root = RUNS,
-    ctx = "stress",
-    checks = checks,
-    git = git,
-    gh = "gh",
-    worktree = REPO,
-    timeout_ms = budget_ms(60000),
-  })
-  if not deployed.ok then
+  local deployed, deploy_err = guarded("deploy.run", function()
+    return deploy.run({
+      task = id,
+      root = STATE_ROOT,
+      state = state,
+      repo = REPO,
+      plan_path = join(REPO, "deploy.md"),
+      runner = function()
+        return { ok = true, text = "deployed" }
+      end,
+      confirm = false,
+      confirmed = true,
+      session_opts = SESSION,
+      state_root = RUNS,
+      ctx = "stress",
+      checks = checks,
+      git = git,
+      gh = "gh",
+      worktree = REPO,
+      timeout_ms = budget_ms(60000),
+    })
+  end)
+  if not deployed then
+    fail_task(id, "deploy: " .. tostring(deploy_err))
+  elseif not deployed.ok then
     fail_task(id, "deploy: " .. tostring(deployed.error))
   else
     ok("task " .. id .. " deployed without confirmation")
