@@ -62,6 +62,19 @@ return function()
     return false
   end
 
+  -- The check's own wrapper is the group leader (it records its pid in the
+  -- leader file): it stays alive as a blocking `tail -f` until the drain
+  -- releases it. In group mode the drain must therefore stop it too, or every
+  -- check -- green, red or timed out -- leaves its wrapper behind as an orphan.
+  -- Assert the reported pgid is dead; a direct-mode run has no group to check.
+  local function group_dead(entry, label)
+    if entry and entry.isolation == "group" then
+      eq(type(entry.pgid), "number", label .. ": the check's group leader pid is reported")
+      eq(wait_gone(entry.pgid), true,
+        label .. ": the check's own group leader is gone after the run")
+    end
+  end
+
   local function read_pid(name)
     local text = maki.fs.read(maki.fs.joinpath(work, name))
     return tonumber((tostring(text or "")):match("^%s*(%d+)") or "")
@@ -80,6 +93,7 @@ return function()
   local timed_child = read_pid("timed-child.pid")
   eq(type(timed_child), "number", "the timed out check forked a child")
   eq(wait_gone(timed_child), true, "the forked child is dead after the timeout")
+  group_dead(timed and timed.results[1], "timeout")
 
   -- An escapee that left the process group is still named and killed --------
   --
@@ -107,6 +121,7 @@ return function()
     end
     eq(named_escapee, true, "the escaped child is named among the reaped")
     eq(escaped and #escaped.results[1].survivors, 0, "no escapee survives the drain")
+    group_dead(escaped and escaped.results[1], "escapee timeout")
   end
 
   -- Without a process group, the check still runs and is drained by parentage -
@@ -147,6 +162,7 @@ return function()
   end
   eq(drained and type(drained.results[1].survivors), "table", "survivors are a list")
   eq(drained and #drained.results[1].survivors, 0, "nothing survives the drain")
+  group_dead(drained and drained.results[1], "green check")
 
   -- reap_group names what it kills, with the task id -----------------------
   --
@@ -505,6 +521,7 @@ return function()
       end
     end
     eq(green_named, true, "the escapee of a green check is named among the reaped")
+    group_dead(green_esc and green_esc.results[1], "green escapee")
 
     local red_escapee = "setsid sleep 30 >/dev/null 2>&1 & echo $! > red-escapee.pid; false"
     local red_esc, reerr = checks.run({ red_escapee }, { worktree = work, timeout_ms = 10000 })
@@ -516,6 +533,7 @@ return function()
     eq(type(red_esc_child), "number", "the red check escaped a child")
     eq(wait_gone(red_esc_child), true,
       "a child that left the group does not outlive a failed check")
+    group_dead(red_esc and red_esc.results[1], "red check")
 
     -- The direct path has no group at all: the parentage walk is the whole
     -- drain, and it must work on the success path too.

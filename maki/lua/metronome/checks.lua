@@ -553,25 +553,6 @@ local function pause(cwd)
   capture({ "sleep", "0.05" }, cwd, 5000)
 end
 
-local function wait_empty(pgid, read_table, cwd, budget_ms, skip)
-  local waited = 0
-  local list, err = read_table()
-  if not list then
-    return nil, err
-  end
-  local members = live_members(pgid, list, skip)
-  while #members > 0 and waited < budget_ms do
-    pause(cwd)
-    waited = waited + 50
-    list, err = read_table()
-    if not list then
-      return nil, err
-    end
-    members = live_members(pgid, list, skip)
-  end
-  return members
-end
-
 local function named(list, opts)
   local out = {}
   for _, proc in ipairs(list or {}) do
@@ -607,19 +588,46 @@ function M.reap_group(pgid, opts)
   local skip = skip_set(opts.skip_pids)
   local terminate_blind = false
 
-  local members, terr = wait_empty(pgid, read_table, cwd, 0, skip)
+  -- The decision to signal is taken on *every* live member of the group, the
+  -- skipped root included. A skipped root is still signalled -- it is the
+  -- check's own wrapper, i.e. this group's leader, and leaving it alive leaks
+  -- one orphan per check -- it is only kept out of `reaped`/`survivors`. Were
+  -- the decision made on the reportable members alone, a group whose only
+  -- survivor is the skipped wrapper would look empty and never be signalled.
+  local function live_group()
+    local list, err = read_table()
+    if not list then
+      return nil, err
+    end
+    return live_members(pgid, list, nil)
+  end
+
+  local function waited(budget_ms)
+    local elapsed = 0
+    local members, err = live_group()
+    while members and #members > 0 and elapsed < budget_ms do
+      pause(cwd)
+      elapsed = elapsed + 50
+      members, err = live_group()
+    end
+    return members, err
+  end
+
+  local members, terr = waited(0)
   if not members then
     report.unreapable = "cannot read the process table: " .. tostring(terr)
     terminate_blind = true
     members = {}
   end
-  if #members == 0 and not terminate_blind then
-    return report
-  end
-  report.reaped = named(members, opts)
+  -- What had to be killed, minus the skipped root: evidence of a leaked child.
+  report.reaped = named(live_members(pgid, members, skip), opts)
 
   local term_grace = tonumber(opts.term_grace_ms) or 200
   local kill_grace = tonumber(opts.kill_grace_ms) or 500
+
+  if #members == 0 and not terminate_blind then
+    return report
+  end
 
   signal_group(pgid, "TERM", cwd)
   if terminate_blind then
@@ -628,17 +636,17 @@ function M.reap_group(pgid, opts)
     signal_group(pgid, "KILL", cwd)
     return report
   end
-  members, terr = wait_empty(pgid, read_table, cwd, term_grace, skip)
+  members, terr = waited(term_grace)
   if members and #members > 0 then
     signal_group(pgid, "KILL", cwd)
-    members, terr = wait_empty(pgid, read_table, cwd, kill_grace, skip)
+    members, terr = waited(kill_grace)
   end
   if not members then
     report.unreapable = "cannot read the process table: " .. tostring(terr)
     return report
   end
 
-  report.survivors = named(members, opts)
+  report.survivors = named(live_members(pgid, members, skip), opts)
   return report
 end
 
@@ -878,9 +886,11 @@ local function drain(started, job, opts)
   end
 
   -- Second pass: the process group, which still holds the children that kept
-  -- it (a plain `sleep 30 &`) even after their parent was reparented. The
-  -- check's own root is signalled by this pass when it is still in the group,
-  -- but never reported: it is not a leaked child.
+  -- it (a plain `sleep 30 &`) even after their parent was reparented, and the
+  -- check's own wrapper/root -- alive as a blocking `tail -f` until released.
+  -- The group is signalled on every live member, so the skipped root is stopped
+  -- too (see `reap_group`); it is only excluded from the report: a wrapper we
+  -- deliberately keep alive until the drain is not a leaked child.
   if started.mode == "group" then
     if report.pgid then
       local group_opts = {}
