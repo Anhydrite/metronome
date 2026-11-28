@@ -179,7 +179,7 @@
         "shared/c.txt": ["METRONOME_STRESS_T16 shared c line"],
         "exclusive/T16.txt": ["METRONOME_STRESS_T16 exclusive line"]
       },
-      "deletes": []
+      "deletes": ["shared/obsolete.txt"]
     }
   ]
 }

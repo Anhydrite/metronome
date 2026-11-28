@@ -24,6 +24,14 @@
 #        - a whole task entry duplicated (self-consistent, so only the id
 #          uniqueness guard can reject it);
 #        - a task with zero files.
+#   4. the T0 gate: `check` (the union-of-diffs comparator) really DETECTS the
+#      two remaining loss kinds the intent requires, so it cannot silently
+#      always PASS. Two copies of the correct fixture are corrupted on purpose:
+#        - a shared file replaced by a single task's version  -> overwritten;
+#        - a file created by a task removed without `deletes`  -> file-deleted.
+#      The plan's own `deletes` field is exercised too: T16 legitimately asks
+#      for `shared/obsolete.txt` to disappear, and the correct fixture must
+#      still PASS with that file gone.
 #
 # Everything runs in `mktemp -d`. No protected path (review-rules.md, AGENTS.md,
 # .metronome/, config.toml, deploy.md) is read for writing or modified.
@@ -132,9 +140,11 @@ for task in tasks:
         die(f"{tid}: marker {marker!r} must be METRONOME_STRESS_{tid}")
     markers.append(marker)
 
+    # `markers` is redundant with `marker`: the verifier reads this list, so it
+    # must stay exactly in sync instead of allowing extra undeclared entries.
     declared = task.get("markers")
-    if not isinstance(declared, list) or marker not in declared:
-        die(f"{tid}: markers list must include {marker}")
+    if declared != [marker]:
+        die(f"{tid}: markers must be exactly [{marker!r}], got {declared!r}")
 
     files = task.get("files")
     if not isinstance(files, dict) or not files:
@@ -159,6 +169,11 @@ for task in tasks:
     deletes = task.get("deletes", [])
     if not isinstance(deletes, list):
         die(f"{tid}: deletes must be a list")
+    for path in deletes:
+        if not isinstance(path, str) or not path:
+            die(f"{tid}: empty path in deletes")
+        if path in files:
+            die(f"{tid}: {path} is both added and deleted")
 
 if len(set(ids)) != len(ids):
     die(f"duplicate ids: {sorted(ids)}")
@@ -275,9 +290,11 @@ FIXTURE="$TMP/fixture"
 BASE_REF="$(python3 "$TMP/fixture.py" "$PLAN" "$FIXTURE")"
 [[ -n "$BASE_REF" ]] || fail "fixture builder printed no base sha"
 # The plan carries its own base ref; it must resolve to the fixture base.
-DECLARED_BASE="$(git -C "$FIXTURE" rev-parse stress16-base)"
+DECLARED_BASE_REF="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["base"])' "$PLAN")"
+[[ -n "$DECLARED_BASE_REF" ]] || fail "plan declares no base ref"
+DECLARED_BASE="$(git -C "$FIXTURE" rev-parse "$DECLARED_BASE_REF")"
 [[ "$DECLARED_BASE" == "$BASE_REF" ]] ||
-  fail "declared base stress16-base ($DECLARED_BASE) != fixture base ($BASE_REF)"
+  fail "declared base $DECLARED_BASE_REF ($DECLARED_BASE) != fixture base ($BASE_REF)"
 
 # No --base override: the verifier must use the plan's declared base.
 expect_pass "well-formed plan (markers)" \
@@ -354,4 +371,34 @@ python3 "$TMP/fixture.py" "$MUT_MARKER" "$FIXTURE_LOSS" >/dev/null
 expect_loss "erased marker (verifier)" '^LOSS task=T03 ' \
   markers --plan "$MUT_MARKER" --repo "$FIXTURE_LOSS" --final final
 
-echo "PASS: 16-task stress plan contract holds and mutations are refused"
+# ---------------------------------------------------------------------------
+# 4. T0 gate: `check` must DETECT a real loss, not merely accept a good tree.
+#
+# Each case copies the correct fixture and corrupts only the final base; the
+# expected LOSS line proves the comparator actually compares the union of the
+# 16 branch diffs to the merged tree instead of always printing PASS.
+# ---------------------------------------------------------------------------
+FIXTURE_OVERWRITTEN="$TMP/fixture-overwritten"
+cp -a "$FIXTURE" "$FIXTURE_OVERWRITTEN"
+# A conflict resolved with `--ours`-style overwrite: shared/a.txt becomes
+# byte-identical to T01's version, so the hunks of every other sharer are lost.
+git -C "$FIXTURE_OVERWRITTEN" checkout -q stress16/T01 -- shared/a.txt
+git -C "$FIXTURE_OVERWRITTEN" commit -q -m "overwrite shared/a.txt with T01 only"
+expect_loss "overwritten shared hunk (check)" \
+  '^LOSS task=T02 file=shared/a\.txt hunk=[^ ]+ reason=overwritten$' \
+  check --plan "$PLAN" --repo "$FIXTURE_OVERWRITTEN" --final final
+
+FIXTURE_DELETED="$TMP/fixture-deleted"
+cp -a "$FIXTURE" "$FIXTURE_DELETED"
+# A file created by T05 vanishes from the merged tree without appearing in any
+# task's `deletes` list: that is a loss, not a legitimate deletion.
+git -C "$FIXTURE_DELETED" rm -q exclusive/T05.txt
+git -C "$FIXTURE_DELETED" commit -q -m "drop T05's exclusive file"
+expect_loss "undeclared file deletion (check)" \
+  '^LOSS task=T05 file=exclusive/T05\.txt hunk=[^ ]+ reason=file-deleted$' \
+  check --plan "$PLAN" --repo "$FIXTURE_DELETED" --final final
+
+# A declared deletion is not a loss: T16 asks for shared/obsolete.txt to go
+# away, and the correct fixture (section 2, `check`) deleted it while passing.
+
+echo "PASS: 16-task stress plan contract holds, mutations are refused and real losses are detected"
