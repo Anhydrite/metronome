@@ -1679,13 +1679,30 @@ function M.new(deps)
         root = paths.root,
         task_id = task_id,
       })
-      -- A red gate is re-run once in a separate, freshly scoped environment
-      -- before a model turn is spent on it: leftovers of the red run (a stale
-      -- journal, a cache, a file another task wrote at the same time) can make
-      -- a green tree look red, and a retry that re-launches the implementer on
-      -- such a false red burns a turn and a review round for nothing. The
-      -- re-run is bounded to exactly one, never a loop, and it is read-only:
-      -- the same worktree, the same checks, a different state home.
+      -- A red gate is repaired the way the operator described it: the worktree
+      -- is first rolled back to the last checkpoint, then the checks are re-run
+      -- exactly once in a separate, freshly scoped environment. A red that was
+      -- flaky or caused by a concurrent run goes green on that state, and no
+      -- model turn is spent on a false red; a red that survives the rollback is
+      -- real, and the implementer is relaunched with the checks report as
+      -- feedback. Never a re-run loop, never a model turn on a transient false
+      -- red.
+      local function rollback_to_checkpoint()
+        if type(deps.checks.rollback) ~= "function" then
+          return nil
+        end
+        local ok, rolled = pcall(deps.checks.rollback, {
+          git = deps.git,
+          state = deps.state,
+          root = paths.root,
+          task_id = task_id,
+          worktree = worktree,
+        })
+        if not ok or type(rolled) ~= "table" or rolled.ok ~= true then
+          return nil
+        end
+        return rolled
+      end
       local function rerun_checks_once()
         if type(deps.checks.verify) ~= "function" or type(verified) ~= "table" then
           return nil
@@ -1705,15 +1722,21 @@ function M.new(deps)
         return again
       end
       if not verified or not verified.ok then
+        local rolled = rollback_to_checkpoint()
         local rerun = rerun_checks_once()
         local rerun_green = type(rerun) == "table" and rerun.ok == true
         if type(rerun) == "table" and type(deps.state.append) == "function" then
+          local where = type(rolled) == "table" and is_non_empty(rolled.checkpoint)
+            and ("rolled back to the checkpoint " .. tostring(rolled.checkpoint))
+            or "the checkpoint rollback was not available"
           pcall(deps.state.append, paths.root, {
             kind = "note",
             task_id = task_id,
             text = rerun_green
-              and "checks re-run once in a separate environment: green, the red was a false one (flaky or concurrency), continuing"
-              or "checks re-run once in a separate environment: still red, the implementer is relaunched with the report",
+              and ("checks re-run once in a separate environment (" .. where
+                .. "): green, the red was a false one (flaky or concurrency), continuing")
+              or ("checks re-run once in a separate environment (" .. where
+                .. "): still red, the implementer is relaunched with the report"),
           })
         end
         if rerun_green then
@@ -2350,11 +2373,12 @@ function M.new(deps)
   -- a human even for an automatic cause, for a project that does not want the
   -- scheduler spending a budget on a durably broken environment.
   --
-  -- `unified = true` selects the one recovery policy the scheduler runs: every
-  -- cause but the terminal ones is retried with a backoff while its budget is
-  -- not spent (a red check, a conflict and an unknown included — their retry
-  -- re-runs the step that repairs them), and only a spent budget escalates,
-  -- with the cause, the remedy and the attempts/max count.
+  -- The one recovery policy the scheduler runs: every cause but the terminal
+  -- ones is retried with a backoff while its budget is not spent (a red check, a
+  -- conflict and an unknown included — their retry re-runs the step that repairs
+  -- them), and only a spent budget escalates, with the cause, the remedy and the
+  -- attempts/max count. `unified = true` is kept in the table for the callers that
+  -- read it; the policy has no other variant.
   recover_opts = function(cfg)
     local section = type(cfg) == "table" and type(cfg.recover) == "table" and cfg.recover or nil
     local out = { unified = true }

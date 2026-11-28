@@ -14,26 +14,24 @@
 --   recover.record(err, prior, opts) -> failure = { cause, message, remedy,
 --                                       transient, attempts, at, next_retry_at, phase }
 --   recover.policy(failure, opts) -> the scheduler's decision (unified below)
---   recover.decide(failure, opts) -> { action, delay_secs, max_attempts, phase, reason }
+--   recover.decide(failure, opts) -> the same decision; one policy, no variant
 --   recover.describe(failure)     -> one short human line
 --
--- Two policies share one implementation:
+-- There is exactly one policy, and `policy` and `decide` both run it: every
+-- cause but the terminal ones (`auth`, `nothing_to_commit`) is retried
+-- automatically, with a positive backoff, as long as the attempt budget is not
+-- spent. A red check, a conflict, an unknown and a review escalation are
+-- repaired by re-running the step that repairs them, so escalating them on the
+-- first failure would leave an autonomous run stuck on a human for a problem it
+-- can fix itself. Only a spent budget (or a terminal cause) escalates, and the
+-- escalation carries the cause, the remedy and `attempts/max_attempts`.
 --
---   * the unified policy (`recover.policy`, and `recover.decide` when the
---     caller passes `unified = true`) is what the scheduler runs. Every cause
---     but the terminal ones (`auth`, `nothing_to_commit`) is retried
---     automatically, with a positive backoff, as long as the attempt budget is
---     not spent: a red check, a conflict, an unknown and a review escalation
---     are repaired by re-running the step that repairs them, so escalating
---     them on the first failure leaves an autonomous run stuck on a human.
---     Only a spent budget (or a terminal cause) escalates, and the escalation
---     carries the cause, the remedy and `attempts/max_attempts`.
---
---   * the conservative policy is `decide`'s documented historical behaviour,
---     kept for the callers that call it without `unified = true` (the
---     existing contract tests): only a transient cause is retried, every
---     other one escalates at once. It is a policy of last resort, never what
---     the scheduler picks.
+-- `decide` used to keep a second, conservative verdict (only a transient cause
+-- retried, everything else escalated at once) for the callers that never passed
+-- `unified = true`. That variant was the dead end this module exists to remove:
+-- a documented entry point that condemns a red check or a conflict on the first
+-- failure. It is gone; `opts.unified` is still accepted (and ignored) so an old
+-- caller passing it keeps working.
 
 local M = {}
 
@@ -753,110 +751,10 @@ function M.record(err, prior, opts)
   }
 end
 
--- The historical, conservative policy: only a transient cause is retried.
---   auto_retry: transient and under the attempt bound;
---   human:      retrying can no longer help under this policy (auth, unknown,
---               conflict, checks_failed, or the budget is exhausted);
---   none:       not a failure at all (benign), or no failure given.
---
--- No scheduler path uses it: `M.policy` is the one authority that retries
--- every non-terminal cause. `M.decide` runs it when the caller does not pass
--- `unified = true`, so the historical callers keep this verdict untouched.
-local function conservative_decide(failure, opts)
-  local b = bounds(opts)
-  local max_attempts = b.max_attempts
-  local now = number(opts.now, nil)
-
-  if type(failure) ~= "table" then
-    return {
-      action = "none",
-      delay_secs = 0,
-      max_attempts = max_attempts,
-      phase = opts.phase,
-      reason = "no failure to recover from",
-    }
-  end
-
-  local phase = failure.phase or opts.phase
-  local attempts = number(failure.attempts, 1)
-  local cause = failure.cause or "unknown"
-
-  if cause == "nothing_to_commit" then
-    return {
-      action = "none",
-      delay_secs = 0,
-      max_attempts = max_attempts,
-      phase = phase,
-      reason = "benign: nothing to commit, this is not a failure",
-    }
-  end
-
-  if failure.transient then
-    if attempts < max_attempts then
-      local delay
-      if now ~= nil and type(failure.next_retry_at) == "number" then
-        delay = failure.next_retry_at - now
-      else
-        delay = M.backoff_secs(attempts, opts)
-      end
-      if delay < 0 then
-        delay = 0
-      end
-      return {
-        action = "auto_retry",
-        delay_secs = math.floor(delay),
-        max_attempts = max_attempts,
-        phase = phase,
-        reason = string.format("transient %s, attempt %d/%d", cause, attempts, max_attempts),
-      }
-    end
-    return {
-      action = "human",
-      delay_secs = 0,
-      max_attempts = max_attempts,
-      phase = phase,
-      reason = string.format("attempt budget exhausted (%d/%d)", attempts, max_attempts),
-    }
-  end
-
-  local why
-  if cause == "auth" then
-    why = "authentication must be fixed before any retry can succeed"
-  elseif cause == "review_escalated" then
-    why = "the review budget is spent: a human must relaunch the task with a fresh review round budget"
-  elseif cause == "unknown" then
-    why = "unknown cause: a human must inspect the transcript"
-  elseif cause == "conflict" then
-    why = "the conflict must be resolved in the worktree"
-  elseif cause == "checks_failed" then
-    why = "the checks are red: the code must be fixed"
-  else
-    why = "this failure is not transient"
-  end
-  return {
-    action = "human",
-    delay_secs = 0,
-    max_attempts = max_attempts,
-    phase = phase,
-    reason = why,
-  }
-end
-
--- Decide what to do with a failure record. `M.policy` is the unified policy and
--- the only authority the scheduler acts on; `decide` is that same policy when
--- the caller passes `unified = true`, and the historical conservative verdict
--- otherwise. The conservative verdict is pinned by the pre-existing contract
--- tests (`recover_test.lua` escalates a structured conflict and an unknown on
--- the first failure, `review_test.lua` escalates a review escalation), so it
--- cannot be removed from this entry point without widening the sheet to those
--- files; every scheduler path (`pipeline.retryable`, `runtime.handle_failure`)
--- reads `policy`, never the conservative branch.
+-- Decide what to do with a failure record: the unified policy, always.
+-- `opts.unified` is accepted for backward compatibility and changes nothing.
 function M.decide(failure, opts)
-  opts = default_opts(opts)
-  if opts.unified == true then
-    return M.policy(failure, opts)
-  end
-  return conservative_decide(failure, opts)
+  return M.policy(failure, opts)
 end
 
 -- Unified policy --------------------------------------------------------------
@@ -934,8 +832,6 @@ function M.policy(failure, opts)
     local why
     if cause == "auth" then
       why = "authentication must be fixed before any retry can succeed"
-    elseif cause == "review_escalated" then
-      why = "the review budget is spent: relaunch the task to grant a fresh review round budget"
     else
       why = "this cause is not retried automatically"
     end

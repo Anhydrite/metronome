@@ -22,13 +22,14 @@
 -- `running` task into the `stalled` status (a legal transition) and flags the
 -- others suspect, because their status has no `stalled` edge.
 --
--- A failure is not a scheduling dead end. A `failed` task that carries a
--- transient diagnosis, is under its attempt bound and whose backoff has elapsed
--- is a retry candidate exactly like a `ready` task: `retry_ready()` selects it,
--- `tick()` starts it again through the legal `failed -> running` edge, and a
--- dependent waits for it ("retrying") instead of being declared blocked. The
--- module stays pure Lua: the clock comes from `opts.now` and the recovery
--- policy from `opts.recover` (falling back to the `recover` module).
+-- A failure is not a scheduling dead end. A `failed` task the recovery policy
+-- retries (every cause but the terminal ones), is under its attempt bound and
+-- whose backoff has elapsed is a retry candidate exactly like a `ready` task:
+-- `retry_ready()` selects it, `tick()` starts it again through the legal
+-- `failed -> running` edge and appends the `automatic retry:` note that proves
+-- it, and a dependent waits for it ("retrying") instead of being declared
+-- blocked. The module stays pure Lua: the clock comes from `opts.now` and the
+-- recovery policy from `opts.recover` (falling back to the `recover` module).
 
 local M = {}
 
@@ -163,12 +164,12 @@ local function failure_due(failure, now)
 end
 
 -- Is the task allowed to retry at all (ignoring the backoff clock)? The
--- unified policy decides: every cause but the terminal ones (`auth`, a review
--- escalation) is retried while the attempt budget is not spent, including the
--- repairable ones (a red check, a conflict, an unknown) whose retry re-runs
--- the step that repairs them. Uses `recover.policy` when the module is
--- available so the policy has a single authority, and falls back to the
--- persisted failure fields otherwise.
+-- unified policy decides: every cause but the terminal ones (`auth`,
+-- `nothing_to_commit`) is retried while the attempt budget is not spent,
+-- including the repairable ones (a red check, a conflict, an unknown, a review
+-- escalation) whose retry re-runs the step that repairs them. Uses
+-- `recover.policy` when the module is available so the policy has a single
+-- authority, and falls back to the persisted failure fields otherwise.
 local function retryable(task, opts)
   if type(task) ~= "table" or task.status ~= "failed" then
     return false
@@ -687,19 +688,19 @@ end
 
 -- One scheduling tick -------------------------------------------------------
 
--- Journal one note, never raising: a tick that crashed must leave a trace an
--- external verifier can find, and a journal that cannot take the note must not
--- turn the crash into a second one.
+-- Journal one task-scoped note, never raising: an incident (a crashed tick, a
+-- stranded dispatch) and an automatic retry must leave a trace an external
+-- verifier can find, and a journal that cannot take the note must not turn the
+-- incident into a second one.
 --
--- The note is scoped to the task the tick was working on when it raised. A
--- `note` is a task-scoped event in the journal (`schemas/event.schema.json`),
--- so it must carry a `task_id`: an unscoped note would be rejected by the
--- schema and dropped by `state.replay`, which is exactly the silent gap the
--- trace exists to close. When no task is in flight yet (the crash happened
--- while loading the projection) there is nothing to scope the note to: the
--- incident is reported by the returned result and the runtime log instead of
--- writing a schema-invalid line.
-local function journal_crash(state, root, text, task_id)
+-- The note is scoped to the task it describes. A `note` is a task-scoped event
+-- in the journal (`schemas/event.schema.json`), so it must carry a `task_id`:
+-- an unscoped note would be rejected by the schema and dropped by
+-- `state.replay`, which is exactly the silent gap the trace exists to close.
+-- When no task is known yet (the crash happened while loading the projection)
+-- there is nothing to scope the note to: the incident is reported by the
+-- returned result and the runtime log instead of writing a schema-invalid line.
+local function journal_note(state, root, text, task_id)
   if type(state) ~= "table" or type(state.append) ~= "function" then
     return false
   end
@@ -712,6 +713,37 @@ local function journal_crash(state, root, text, task_id)
     text = text,
   })
   return ok and true or false
+end
+
+-- The one machine-readable line an automatic retry appends to the journal
+-- (`automatic retry: cause=<cause> attempt=<n>/<max> delay=<d>s phase=<p>`).
+-- Its shape is the one the runtime's scheduled retry writes, so an external
+-- verifier reads the same fields whether the retry went through the drain
+-- (`pipeline.tick`) or through the runtime job. The delay is the backoff the
+-- policy planned for that attempt (`next_retry_at - at`), falling back to the
+-- policy's own backoff when the record predates the deadline.
+local function retry_note_text(task, phase, opts)
+  local failure = type(task) == "table" and type(task.failure) == "table" and task.failure or {}
+  local cause = tostring(is_non_empty(failure.cause) and failure.cause or "unknown")
+  local attempt = tonumber(failure.attempts) or 1
+  local at = tonumber(failure.at)
+  local next_at = tonumber(failure.next_retry_at)
+  local delay
+  if at ~= nil and next_at ~= nil then
+    delay = math.floor(next_at - at)
+  end
+  if delay == nil or delay < 0 then
+    local rec = recover_module(opts)
+    delay = 0
+    if rec and type(rec.backoff_secs) == "function" then
+      local ok, planned = pcall(rec.backoff_secs, attempt, opts)
+      if ok then
+        delay = math.max(0, math.floor(tonumber(planned) or 0))
+      end
+    end
+  end
+  return string.format("automatic retry: cause=%s attempt=%d/%d delay=%ds phase=%s",
+    cause, attempt, max_attempts(opts), delay, tostring(phase))
 end
 
 -- The body of one tick. Split from `M.tick` so the scheduler entry point can
@@ -841,8 +873,30 @@ local function tick_once(opts)
         -- A task that cannot move is reported, never fatal: the tick succeeded
         -- and the next one can try again.
         skipped[#skipped + 1] = { id = task.id, reason = merr }
-      elseif type(opts.dispatch) == "function" then
-        pcall(opts.dispatch, moved, phase)
+      else
+        -- The retry really started: leave the machine-readable trace an
+        -- external verifier reads to prove a failed task was retried instead
+        -- of inferring it from a silent gap. Journaled after the move, so a
+        -- note never announces a retry the state refused.
+        if retry_ids[task.id] then
+          local text = retry_note_text(task, phase, schedule_opts)
+          journal_note(state, root, text, task.id)
+        end
+        if type(opts.dispatch) == "function" then
+          local called, derr = pcall(opts.dispatch, moved, phase)
+          if not called then
+            -- A raising dispatch leaves a task `running` with no worker: that
+            -- is the orphaned in-flight incident this scheduler must make
+            -- visible. The tick still succeeds (the next one, or the stall
+            -- detector, picks the task up) and the incident is journaled on
+            -- the task's scope.
+            local text = string.format(
+              "dispatch of task %s failed after the move to %s: %s",
+              tostring(task.id), tostring(phase), tostring(derr))
+            journal_note(state, root, text, task.id)
+            skipped[#skipped + 1] = { id = task.id, reason = text, dispatch_failed = true }
+          end
+        end
       end
     end
   end
@@ -889,7 +943,7 @@ function M.tick(opts)
     message = tostring(result)
   end
   local text = "scheduler tick crashed: " .. message
-  local journaled = journal_crash(opts.state, opts.root, text, trace.task_id)
+  local journaled = journal_note(opts.state, opts.root, text, trace.task_id)
   return {
     ok = false,
     error = text,

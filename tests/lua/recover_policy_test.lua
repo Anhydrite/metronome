@@ -141,28 +141,26 @@ return function()
   has(escalation, "3/3", "the escalation names the attempts/max count")
   eq(escalation:find("\n", 1, true), nil, "the escalation stays on one line")
 
-  -- `policy` is the one authority the scheduler acts on; `decide` runs it when
-  -- the caller asks (`unified = true`) and keeps its historical conservative
-  -- verdict otherwise, a contract pinned by `recover_test.lua` and
-  -- `review_test.lua` (a structured conflict, an unknown and a review
-  -- escalation escalate at once there). The two never disagree on the unified
-  -- path, so `pipeline.retryable` and `runtime.handle_failure` — which both
-  -- read `policy` — see exactly the decisions asserted above.
+  -- `decide` is the unified policy: the documented entry point now returns the
+  -- same decision as `policy` for every cause, so an external caller can no
+  -- longer get the old dead-end verdict for a red check, a conflict or an
+  -- unknown. `unified = true` is still accepted and changes nothing.
   local red = recover.record("checks failed: bash tests/run-lua.sh exited 1", nil, { now = 0 })
-  eq(recover.decide(red, { now = 0 }).action, "human",
-    "the conservative decision still escalates an old-style record")
+  eq(recover.decide(red, { now = 0 }).action, "auto_retry",
+    "decide retries a red check without any extra flag")
+  eq(recover.decide(red, { now = 0 }).delay_secs > 0, true,
+    "decide retries a red check with a positive backoff")
   eq(recover.decide(red, { now = 0, unified = true }).action, "auto_retry",
-    "decide(unified = true) runs the unified policy")
+    "decide(unified = true) still runs the unified policy")
   local structured_conflict = recover.record({
     conflict = true,
     conflict_files = { "maki/lua/metronome/runtime.lua" },
     base = "origin/master",
   }, nil, { now = 0 })
-  eq(recover.decide(structured_conflict, { now = 0, unified = true }).action, "auto_retry",
-    "decide(unified = true) retries a conflict, the cause the conservative path escalates")
-  eq(recover.policy(red, { now = 0 }).action,
-    recover.decide(red, { now = 0, unified = true }).action,
-    "policy and decide(unified) agree")
+  eq(recover.decide(structured_conflict, { now = 0 }).action, "auto_retry",
+    "decide retries a conflict without any extra flag")
+  eq(recover.policy(red, { now = 0 }).action, recover.decide(red, { now = 0 }).action,
+    "policy and decide agree")
   eq(recover.describe(red):find("retry in", 1, true) ~= nil, true,
     "describe reports the retry the policy will really perform")
 
@@ -246,7 +244,9 @@ return function()
   has(tostring(blind_result and blind_result.error), "state exploded",
     "the returned incident still names what raised")
 
-  -- A dispatch that raises is contained as well: the tick still succeeds.
+  -- A dispatch that raises is contained as well: the tick still succeeds, and
+  -- the incident — a task `running` with no worker — is journaled on the
+  -- task's scope instead of staying invisible.
   local dispatch_root = tmp_root("recover-policy-dispatch")
   state.create(dispatch_root, {
     id = "T-20261128-0005a",
@@ -254,8 +254,17 @@ return function()
     status = "ready",
     files = { "src/a.lua" },
   })
+  local raised_notes = {}
+  local raised_state = {}
+  for key, value in pairs(state) do
+    raised_state[key] = value
+  end
+  raised_state.append = function(root, event)
+    raised_notes[#raised_notes + 1] = event
+    return state.append(root, event)
+  end
   local raised = pipeline.tick({
-    state = state,
+    state = raised_state,
     root = dispatch_root,
     stall = false,
     max_parallel = 1,
@@ -266,6 +275,85 @@ return function()
   })
   eq(raised and raised.ok, true, "a raising dispatch is contained by the tick")
   eq(#(raised and raised.started or {}), 1, "the task was still admitted")
+  local dispatch_note
+  for _, event in ipairs(raised_notes) do
+    if tostring(event.text or ""):find("dispatch of task", 1, true) then
+      dispatch_note = event
+    end
+  end
+  eq(type(dispatch_note), "table", "a raising dispatch appends a journal note")
+  eq(dispatch_note and dispatch_note.kind, "note", "the dispatch incident is a note event")
+  eq(dispatch_note and dispatch_note.task_id, "T-20261128-0005a",
+    "the dispatch note is scoped to the task it stranded")
+  has(tostring(dispatch_note and dispatch_note.text), "dispatch exploded",
+    "the dispatch note names the error the dispatch raised")
+  local dispatch_skip = (raised and raised.skipped or {})[1] or {}
+  eq(dispatch_skip.dispatch_failed, true,
+    "the tick reports the stranded dispatch in its skipped list")
+
+  -- 3b. The retry the scheduler itself starts appends the same machine-readable
+  --     note the runtime's scheduled retry writes, so a run driven through
+  --     `pipeline.tick` leaves the trace an external verifier reads.
+  local note_root = tmp_root("recover-policy-retry-note")
+  local note_failure = {
+    cause = "checks_failed",
+    message = "checks failed: bash tests/run-lua.sh exited 1",
+    remedy = "read the checks report and fix the code.",
+    transient = false,
+    attempts = 1,
+    at = 1000,
+    next_retry_at = 1030,
+    phase = "verify",
+  }
+  state.create(note_root, {
+    id = "T-20261128-0005n",
+    title = "retried by the drain",
+    status = "failed",
+    files = { "src/n.lua" },
+    branch = "metronome/n",
+    worktree = "/tmp/wt-n",
+    failure = note_failure,
+  })
+  local retry_notes = {}
+  local retry_state = {}
+  for key, value in pairs(state) do
+    retry_state[key] = value
+  end
+  retry_state.append = function(root, event)
+    retry_notes[#retry_notes + 1] = event
+    return state.append(root, event)
+  end
+  local retry_tick = pipeline.tick({
+    state = retry_state,
+    root = note_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function() end,
+  })
+  eq(retry_tick and retry_tick.ok, true, "the drain tick succeeds")
+  eq(#(retry_tick and retry_tick.started or {}), 1, "the due retry is started")
+  local drain_note
+  for _, event in ipairs(retry_notes) do
+    if tostring(event.text or ""):find("automatic retry:", 1, true) then
+      drain_note = event
+    end
+  end
+  eq(type(drain_note), "table", "the drain's automatic retry appends a journal note")
+  eq(drain_note and drain_note.kind, "note", "the drain's retry trace is a note event")
+  eq(drain_note and drain_note.task_id, "T-20261128-0005n",
+    "the drain retry note names the task id")
+  has(tostring(drain_note and drain_note.text), "cause=checks_failed",
+    "the drain retry note names the typed cause")
+  has(tostring(drain_note and drain_note.text), "attempt=1/3",
+    "the drain retry note names the attempt and the bound")
+  has(tostring(drain_note and drain_note.text), "delay=30s",
+    "the drain retry note names the backoff it waited")
+  has(tostring(drain_note and drain_note.text), "phase=verify",
+    "the drain retry note names the phase it resumes in")
 
   -- 4. Two retries admitted at once never exceed max_parallel --------------
 
@@ -560,9 +648,11 @@ return function()
     "the retry note names the delay")
   eq(red_record.branch, "metronome/e", "the retried task keeps its branch")
 
-  -- 6b. q1: a red check is re-run once in a separate environment first, so a
-  --     false red (flaky check, concurrent run) never spends a model turn.
+  -- 6b. q1: on a red gate the worktree is rolled back to the last checkpoint,
+  --     then the checks are re-run once in a separate environment, so a false
+  --     red (flaky check, concurrent run) never spends a model turn.
   local flaky_verifies = {}
+  local flaky_rollbacks = {}
   local flaky_record = {
     id = "T-20261128-0005f", status = "ready", title = "flaky checks",
     checks = { "true" }, branch = "metronome/f", worktree = "/tmp/wt-f",
@@ -584,14 +674,24 @@ return function()
           end
           return { ok = true }
         end,
+        rollback = function(opts)
+          flaky_rollbacks[#flaky_rollbacks + 1] = { opts = opts, after = #flaky_verifies }
+          return { ok = true, checkpoint = "cp-f", sha = "sha-f" }
+        end,
         write_report = function() end,
       },
     })
   rt_flaky.submit({ intention = "x", fast = false }, { session = "S1" })
   rt_flaky.run_pending()
   eq(#flaky_verifies, 2, "a red check is re-run exactly once")
+  eq(#flaky_rollbacks, 1, "the red gate is rolled back to its checkpoint once")
+  eq(flaky_rollbacks[1] and flaky_rollbacks[1].after, 1,
+    "the rollback happens before the re-run, not after it")
+  eq(flaky_rollbacks[1] and flaky_rollbacks[1].opts.worktree,
+    tostring((flaky_verifies[1] or {}).worktree),
+    "the rollback targets the worktree the red gate verified")
   local rerun = flaky_verifies[2] or {}
-  eq(rerun.rollback, false, "the re-run leaves the tree for inspection")
+  eq(rerun.rollback, false, "the re-run leaves the rolled-back tree in place")
   eq(tostring(rerun.root) ~= tostring((flaky_verifies[1] or {}).root), true,
     "the re-run runs in a separate environment")
   eq(flaky_record.status ~= "failed", true,
@@ -605,6 +705,8 @@ return function()
   eq(type(false_red_note), "table", "the false red is journaled")
   eq(false_red_note and false_red_note.task_id, "T-20261128-0005f",
     "the false-red note names the task")
+  has(tostring(false_red_note and false_red_note.text), "cp-f",
+    "the false-red note names the checkpoint the tree went back to")
 
   -- 6c. A red that stays red: the implementer is relaunched with the checks
   --     report as feedback (q1), never a bare re-run of the same red gate.
