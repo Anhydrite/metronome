@@ -936,6 +936,55 @@ function M.new(deps)
     })
   end
 
+  -- The durable half of a red verdict. The failure message sends the operator to
+  -- `checks/<task>.json`, so the report has to be on disk *before* the failure
+  -- is returned: a path cited by a message that does not exist is a dead end.
+  -- `checks.write_report` is the single writer for both verdicts; it returns the
+  -- absolute path it wrote, or nil and the reason it could not write.
+  local function write_checks_report(root, task_id, result)
+    if type(deps.checks.write_report) ~= "function" then
+      return nil, "the checks module has no write_report"
+    end
+    local path, err = deps.checks.write_report(root, task_id, result, {})
+    if is_non_empty(path) then
+      return path, nil
+    end
+    return nil, tostring(err or "unknown error")
+  end
+
+  -- The failure a red verdict returns. The error keeps the "checks failed"
+  -- wording `recover` classifies as `checks_failed` and cites the report's real
+  -- path; the diagnosis carries the same path in its remedy, so
+  -- `recover.describe` names a file that exists instead of the generic "read
+  -- the checks report" sentence. When the write itself failed, no path is
+  -- cited: the message says the report could not be written.
+  local function red_checks_failure(kind, result, report_path, report_err)
+    local cause = type(result) == "table" and is_non_empty(result.error) and result.error or nil
+    if cause == kind or cause == "checks failed" then
+      cause = nil
+    end
+    local head = kind .. (cause and (" (" .. cause .. ")") or "")
+    if not is_non_empty(report_path) then
+      return {
+        error = head .. "; the checks report could not be written: " .. tostring(report_err),
+      }
+    end
+    local error_text = head .. ": read the checks report at " .. report_path
+    return {
+      error = error_text,
+      checks_report = report_path,
+      diagnosis = {
+        cause = "checks_failed",
+        message = error_text,
+        remedy = "read the checks report at " .. report_path
+          .. " and fix the failing checks; the last checkpoint is still available.",
+        transient = false,
+        retryable = false,
+        remediable = true,
+      },
+    }
+  end
+
   -- An epic task owns the single PR from the epic branch to the project base.
   --
   -- It has no implementation, no checks and no review of its own: the subtasks
@@ -1382,7 +1431,17 @@ function M.new(deps)
         return { ok = false, error = "cannot verify the merged base: " .. tostring(cerr) }
       end
       if cres.ok == false then
-        return { ok = false, error = "post-merge checks failed", checks = cres }
+        -- The epic has no verify phase, so the report the deploy guard and the
+        -- operator read is written here, before the failure can cite it.
+        local report_path, report_err = write_checks_report(paths.root, task_id, cres)
+        local fields = red_checks_failure("post-merge checks failed", cres, report_path, report_err)
+        return {
+          ok = false,
+          error = fields.error,
+          checks = cres,
+          checks_report = fields.checks_report,
+          diagnosis = fields.diagnosis,
+        }
       end
       checks_result = cres
     end
@@ -1663,10 +1722,19 @@ function M.new(deps)
         task_id = task_id,
       })
       if not verified or not verified.ok then
+        -- The report is written for a red verdict too, and before the failure:
+        -- the message sends the operator to a path that must already exist. A
+        -- result with no `ok` at all is red, and `error` becomes its cause.
+        local result = type(verified) == "table" and verified
+          or { ok = false, error = "checks failed" }
+        local report_path, report_err = write_checks_report(paths.root, task_id, result)
+        local fields = red_checks_failure("checks failed", result, report_path, report_err)
         return nil, {
           ok = false,
           phase = "verify",
-          error = (verified and verified.error) or "checks failed",
+          error = fields.error,
+          checks_report = fields.checks_report,
+          diagnosis = fields.diagnosis,
           impl = impl,
         }
       end
