@@ -936,6 +936,79 @@ function M.new(deps)
     })
   end
 
+  -- The durable half of a red verdict. The failure message sends the operator to
+  -- `checks/<task>.json`, so the report has to be on disk *before* the failure
+  -- is returned: a path cited by a message that does not exist is a dead end.
+  -- `checks.write_report` is the single writer for both verdicts; it returns the
+  -- absolute path it wrote, or nil and the reason it could not write.
+  local function write_checks_report(root, task_id, result)
+    if type(deps.checks.write_report) ~= "function" then
+      return nil, "the checks module has no write_report"
+    end
+    local path, err = deps.checks.write_report(root, task_id, result, {})
+    if is_non_empty(path) then
+      return path, nil
+    end
+    return nil, tostring(err or "unknown error")
+  end
+
+  -- The failure a red verdict returns. The error keeps the "checks failed"
+  -- wording `recover` classifies as `checks_failed` and cites the report's real
+  -- path; the diagnosis carries the same path in its message and its remedy, so
+  -- `recover.describe` names a file that exists instead of the generic "read
+  -- the checks report" sentence.
+  --
+  -- `describe` bounds its message at 160 chars, and a deep state root can push
+  -- the path past that bound: the diagnosis message therefore puts the path
+  -- right after a short head ("checks failed; report: <path>"), so as much of
+  -- it as possible survives the journal's rendering (see `describe_failure`,
+  -- which appends a clipped path whole). When the write itself failed, no path
+  -- is cited: the message says so and the remedy points at the journal and the
+  -- run transcript instead of a report that was never written.
+  local function red_checks_failure(kind, result, report_path, report_err, where)
+    local cause = type(result) == "table" and is_non_empty(result.error) and result.error or nil
+    if cause == kind or cause == "checks failed" then
+      cause = nil
+    end
+    local head = kind .. (cause and (" (" .. cause .. ")") or "")
+    if not is_non_empty(report_path) then
+      where = type(where) == "table" and where or {}
+      local error_text = head .. "; the checks report could not be written: " .. tostring(report_err)
+      return {
+        error = error_text,
+        diagnosis = {
+          cause = "checks_failed",
+          message = error_text,
+          -- The journal and the transcript come first: `describe` caps the
+          -- remedy at 160 chars, and those are the artefacts that still exist.
+          remedy = "the checks report could not be written; read the journal at "
+            .. tostring(where.journal or "the state journal")
+            .. " and the run transcript under " .. tostring(where.runs or "the runs directory")
+            .. " instead, then fix the failing checks (" .. tostring(report_err) .. ").",
+          transient = false,
+          retryable = false,
+          remediable = true,
+        },
+      }
+    end
+    local error_text = head .. ": read the checks report at " .. report_path
+    return {
+      error = error_text,
+      checks_report = report_path,
+      diagnosis = {
+        cause = "checks_failed",
+        -- The short head keeps the path as early as `describe` allows.
+        message = kind .. "; report: " .. report_path,
+        checks_report = report_path,
+        remedy = "read the checks report at " .. report_path
+          .. " and fix the failing checks; the last checkpoint is still available.",
+        transient = false,
+        retryable = false,
+        remediable = true,
+      },
+    }
+  end
+
   -- An epic task owns the single PR from the epic branch to the project base.
   --
   -- It has no implementation, no checks and no review of its own: the subtasks
@@ -1128,6 +1201,31 @@ function M.new(deps)
               phase = "merge",
               task_id = task_id,
               epic = true,
+            }
+          end
+          -- A first-time epic merge whose post-merge checks are red lands here:
+          -- `merge.run` ran the checks and handed back the red result without a
+          -- conflict to reconcile. The epic has no verify phase, so this is the
+          -- only place the report can be written, and it must happen before
+          -- the failure can cite it. `merge.fail_task` has already moved the
+          -- task to failed with a bare reason; the runtime re-synthesizes that
+          -- reason from the diagnosis, so it names the same path.
+          if merged.error == "post-merge checks failed" and type(merged.checks) == "table" then
+            local report_path, report_err = write_checks_report(paths.root, task_id, merged.checks)
+            local fields = red_checks_failure("post-merge checks failed", merged.checks,
+              report_path, report_err, {
+                journal = fs.joinpath(paths.root, "state.jsonl"),
+                runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+              })
+            return {
+              ok = false,
+              error = fields.error,
+              rebase = merged.rebase,
+              merge = merged.merge,
+              branch_cleanup = merged.branch_cleanup,
+              checks = merged.checks,
+              checks_report = fields.checks_report,
+              diagnosis = fields.diagnosis,
             }
           end
           return merged
@@ -1382,7 +1480,20 @@ function M.new(deps)
         return { ok = false, error = "cannot verify the merged base: " .. tostring(cerr) }
       end
       if cres.ok == false then
-        return { ok = false, error = "post-merge checks failed", checks = cres }
+        -- The epic has no verify phase, so the report the deploy guard and the
+        -- operator read is written here, before the failure can cite it.
+        local report_path, report_err = write_checks_report(paths.root, task_id, cres)
+        local fields = red_checks_failure("post-merge checks failed", cres, report_path, report_err, {
+          journal = fs.joinpath(paths.root, "state.jsonl"),
+          runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+        })
+        return {
+          ok = false,
+          error = fields.error,
+          checks = cres,
+          checks_report = fields.checks_report,
+          diagnosis = fields.diagnosis,
+        }
       end
       checks_result = cres
     end
@@ -1663,10 +1774,22 @@ function M.new(deps)
         task_id = task_id,
       })
       if not verified or not verified.ok then
+        -- The report is written for a red verdict too, and before the failure:
+        -- the message sends the operator to a path that must already exist. A
+        -- result with no `ok` at all is red, and `error` becomes its cause.
+        local result = type(verified) == "table" and verified
+          or { ok = false, error = "checks failed" }
+        local report_path, report_err = write_checks_report(paths.root, task_id, result)
+        local fields = red_checks_failure("checks failed", result, report_path, report_err, {
+          journal = fs.joinpath(paths.root, "state.jsonl"),
+          runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+        })
         return nil, {
           ok = false,
           phase = "verify",
-          error = (verified and verified.error) or "checks failed",
+          error = fields.error,
+          checks_report = fields.checks_report,
+          diagnosis = fields.diagnosis,
           impl = impl,
         }
       end
@@ -2281,11 +2404,35 @@ function M.new(deps)
     return text
   end
 
+  -- `recover.describe` caps its message and remedy at 160 chars each, and a
+  -- deep state root can push a report path past that bound. The journaled
+  -- reason is what a human opens later, so when the rendered line lost the
+  -- path, append it whole: a reason that cites a clipped path is a dead end,
+  -- the very defect this report exists to remove.
+  --
+  -- The path travels beside the failure, never inside it: the persisted
+  -- `failure` object is pinned to the schema's eight keys (see FAILURE_KEYS in
+  -- state.lua and schemas/task.schema.json), and `set_fields` writes it
+  -- verbatim, so a `checks_report` key stored there would poison the state the
+  -- project's own validator replays.
+  local function reason_with_report(line, failure, report)
+    report = is_non_empty(report) and report
+      or (type(failure) == "table" and failure.checks_report or nil)
+    if is_non_empty(report) and not line:find(report, 1, true) then
+      line = line .. " — report: " .. report
+    end
+    return line
+  end
+
   -- One line that names the cause, the remedy and what happens next, so a log
   -- line or a notification is actionable without reading the transcript.
   -- `recover.describe` is the authority: it normalises the message and bounds
   -- it. The local formatting only runs when that module is not wired.
-  describe_failure = function(failure, decision)
+  --
+  -- `report` is the checks report the failure cites, when it wrote one. It is
+  -- passed beside the record rather than stored on it: the record is persisted
+  -- into a schema that knows no such key.
+  describe_failure = function(failure, decision, report)
     failure = type(failure) == "table" and failure or {}
     decision = type(decision) == "table" and decision or {}
     local recover = recover_module()
@@ -2303,7 +2450,7 @@ function M.new(deps)
             line = line .. " — effective: " .. effective
           end
         end
-        return line
+        return reason_with_report(line, failure, report)
       end
     end
     local action
@@ -2322,13 +2469,13 @@ function M.new(deps)
     if remedy == "" then
       remedy = "inspect the transcript"
     end
-    return string.format("%s: %s — remedy: %s — %s (attempt %s/%s)",
+    return reason_with_report(string.format("%s: %s — remedy: %s — %s (attempt %s/%s)",
       tostring(failure.cause or "unknown"),
       message,
       remedy,
       action,
       tostring(failure.attempts or 0),
-      tostring(decision.max_attempts or "?"))
+      tostring(decision.max_attempts or "?")), failure, report)
   end
 
   -- A step may hand back its own diagnosis: a fetch failure is a network or
@@ -2342,6 +2489,12 @@ function M.new(deps)
     failure.cause = diagnosis.cause or failure.cause
     failure.message = diagnosis.message or failure.message
     failure.remedy = diagnosis.remedy or failure.remedy
+    -- A diagnosis may cite an artefact the failure wrote (the checks report),
+    -- but the record must stay inside the schema's closed failure key set: it
+    -- is persisted verbatim by `set_fields` in the `already_failed` branch, and
+    -- a `checks_report` key there is rejected by the project's state validator.
+    -- The path already travels in `message` and `remedy`, and `handle_failure`
+    -- reads it off the diagnosis to append it to the journaled reason.
     failure.transient = diagnosis.transient == true
     failure.retryable = diagnosis.retryable == true
     failure.remediable = diagnosis.remediable ~= false
@@ -3506,6 +3659,11 @@ function M.new(deps)
     -- journal as "no error details", whatever the generic classifier makes of
     -- the string. Applied before the decision so the decision reads the record
     -- that will actually be persisted.
+    -- The checks report the failure cites travels beside the record, never in
+    -- it: the diagnosis already names the path in its message and remedy, and
+    -- the journaled reason appends it whole when `describe` clipped it.
+    local report = type(diagnosis) == "table" and is_non_empty(diagnosis.checks_report)
+      and diagnosis.checks_report or nil
     failure = typed_failure(failure, diagnosis, ropts)
     local decision
     if recover and type(recover.decide) == "function" then
@@ -3529,7 +3687,13 @@ function M.new(deps)
       -- task, and a module-initiated failure that writes neither a reason nor a
       -- failure record would otherwise leave `task.failure` missing, which is
       -- what the panel and a resume (`state.failure_of`) read.
-      if is_non_empty(now.failure_reason) then
+      --
+      -- A failure that cites a checks report re-derives its reason instead of
+      -- adopting `now.failure_reason`: a resumed task carries the reason of an
+      -- earlier failure verbatim (it survives a resume), and adopting it would
+      -- journal a line that names no report while the operator is told to read
+      -- one.
+      if is_non_empty(now.failure_reason) and not report then
         reason = now.failure_reason
         pcall(deps.state.set_fields, paths.root, task_id, { failure = failure })
       else
@@ -3537,14 +3701,14 @@ function M.new(deps)
         -- and `merge` both do). The journal event stays as the module wrote it,
         -- but persist the synthesized reason beside it so the projection, the
         -- log and the panel agree instead of showing a mute `failed`.
-        reason = describe_failure(failure, decision)
+        reason = describe_failure(failure, decision, report)
         pcall(deps.state.set_fields, paths.root, task_id, {
           failure = failure,
           failure_reason = reason,
         })
       end
     else
-      reason = describe_failure(failure, decision)
+      reason = describe_failure(failure, decision, report)
       pcall(deps.state.set_fields, paths.root, task_id, { failure = failure })
       if type(deps.state.transition) == "function" then
         local moved, merr = deps.state.transition(paths.root, task_id, "failed", {
