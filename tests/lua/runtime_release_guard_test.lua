@@ -544,6 +544,15 @@ local function case_release_respects_max_parallel(env)
 
   local id = case.task_id
   start_turn(case)
+  -- Non-regression of the claim/spawn couple this file depends on:
+  -- `schedule_job` claims the pass *before* spawning it, so the pass is
+  -- already queued (`#jobs >= 1`) while `has_pending()` — "waiting *and* not
+  -- claimed" — is already `false`. Moving the claim after the spawn would let
+  -- a host-killed pass be lost, so the two reads must stay distinct.
+  local claimed = case.rt.drain_state()
+  eq(#case.jobs >= 1, true, "the submit queues a drain pass")
+  eq(claimed.claimed, true, "the drain pass is claimed before it is spawned")
+  eq(case.rt.has_pending(), false, "a claimed pass is never reported as pending")
   -- The dispatch completes through the runtime's own drain, not through the
   -- test: run the queued jobs until the release has parked the task.
   run_jobs_until(case, function()
@@ -575,8 +584,13 @@ local function case_release_respects_max_parallel(env)
   has(log_text, "stale review verdict", "the log line names the cause")
 
   -- The release armed the production drain on top of the dispatch completion,
-  -- so the re-dispatch does not depend on a human `/reload` (`resume`).
-  eq(case.rt.has_pending(), true, "the release leaves the drain armed")
+  -- so the re-dispatch does not depend on a human `/reload` (`resume`). "Armed"
+  -- is the real invariant, and it has two shapes: work may be waiting to be
+  -- drained (`pending`) *or* a pass may already own the drain (`claimed` —
+  -- `schedule_job` claims before spawning, so `has_pending()` alone can be
+  -- `false` while the drain is armed). Assert the disjunction, never one name.
+  local drain = case.rt.drain_state()
+  eq(drain.pending or drain.claimed, true, "the release leaves the drain armed")
   eq(#case.jobs >= 2, true,
     "the release arms a drain pass on top of the dispatch completion ("
       .. tostring(#case.jobs) .. " queued)")
