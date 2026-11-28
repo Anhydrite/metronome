@@ -63,12 +63,28 @@ cat >"$TMP/quarantine-extra.json" <<'JSON'
 JSON
 reject quarantine-extra "$TMP/quarantine-extra.json" "blocked_by"
 
-# acceptance is not a task field: the schema forbids it, and this is the exact
-# mistake the old hand-copied subset let through.
+# acceptance IS a task field: #107 kept it on the task record so the sheet can be
+# re-rendered from the task alone, and the schema types it as an array of
+# non-empty strings. This case used to demand its rejection — the stale half of
+# the drift #107 left behind (« acceptance is not a task field »).
 cat >"$TMP/acceptance.json" <<'JSON'
-{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"checks":["c"],"acceptance":["works"]}
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"checks":["c"],"acceptance":["the export matches the CSV spec","the command exits 0"]}
 JSON
-reject extra-acceptance "$TMP/acceptance.json" "acceptance"
+accept acceptance "$TMP/acceptance.json"
+
+# The task object stays closed at the root: a key the runtime never writes is a
+# typo, and the schema must name it rather than reject with a vague error.
+cat >"$TMP/acceptance-extra.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"checks":["c"],"acceptance":["works"],"acceptance_rows":3}
+JSON
+reject acceptance-extra "$TMP/acceptance-extra.json" "acceptance_rows"
+
+# Every acceptance item is a non-empty string: a number is drift on the schema
+# and the error must point at the offending index.
+cat >"$TMP/acceptance-nonstring.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"checks":["c"],"acceptance":["ok",42]}
+JSON
+reject acceptance-nonstring "$TMP/acceptance-nonstring.json" "acceptance"
 
 # An id that does not match the pattern is refused.
 cat >"$TMP/bad-id.json" <<'JSON'
