@@ -29,6 +29,11 @@ return function()
     { "run the tests", "prose whose first word looks like a program" },
     { "make sure the build passes", "prose after a make-like program word" },
     { "server must start", "prose after a server-like program word" },
+    -- A program-like first word does not launder a sentence: the grammatical
+    -- word right after it (or a run of several of them) still gives it away.
+    { "make it work", "prose with a pronoun after a make-like program" },
+    { "pytest must succeed", "prose with a modal after a program word" },
+    { "eslint --fix all of the files", "prose whose stop-words sit in a later run" },
     { 'echo "hello', "an unbalanced double quote" },
     { "echo 'hello", "an unbalanced single quote" },
     { "echo $(git status", "an unbalanced parenthesis" },
@@ -74,6 +79,10 @@ return function()
     { "make all", "a make target that is also a stop-word" },
     { "echo on", "an echo argument that is also a stop-word" },
     { "git branch all", "a branch named like a stop-word" },
+    -- A stop-word used as a plain argument is still a command: a run of only
+    -- two bare words is program + argument, never a sentence.
+    { "grep -rn the src", "a stop-word as a grep pattern" },
+    { "grep -n the README", "a stop-word before a capitalised argument" },
     -- A program that is not installed here is not a shape problem.
     { "terraform apply -auto-approve", "a plausible program word" },
     -- Shell syntax is executable, not prose: subshells, the test builtin and
