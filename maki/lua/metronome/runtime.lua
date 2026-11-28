@@ -27,6 +27,38 @@ local function is_non_empty(s)
   return type(s) == "string" and trim(s) ~= ""
 end
 
+-- One line per finding, in the shape review.lua wrote it: severity, path:line,
+-- message. The runtime composes a failure reason from this evidence so an
+-- escalation names the finding it is about instead of a bare round count.
+local function describe_review_findings(findings)
+  local parts = {}
+  for _, finding in ipairs(type(findings) == "table" and findings or {}) do
+    if type(finding) == "table" then
+      local where = ""
+      if is_non_empty(finding.path) then
+        where = " " .. tostring(finding.path)
+        if type(finding.line) == "number" then
+          where = where .. ":" .. tostring(finding.line)
+        end
+      end
+      parts[#parts + 1] = string.format("%s%s — %s",
+        tostring(finding.severity or "finding"), where,
+        tostring(finding.message or ""))
+    end
+  end
+  return table.concat(parts, "; ")
+end
+
+-- The review causes a step may hand back verbatim. They are authoritative over
+-- the text classifier, but no other step's cause (convergence, checks, fetch)
+-- travels through this channel: those keep their diagnosis/classification
+-- retry contract untouched.
+local REVIEW_TYPED_CAUSES = {
+  review_invalid = true,
+  review_stuck = true,
+  review_escalated = true,
+}
+
 local function log(paths, message)
   if paths and paths.root then
     pcall(fs.append, fs.joinpath(paths.root, "runtime.log"),
@@ -345,6 +377,11 @@ local function normalize_init(input, paths, current)
       max_rounds = as_number(pick(flat, current_review, "review.max_rounds", 3), 3),
       require_checks_green = pick(flat, current_review, "review.require_checks_green", true) == true
         or pick(flat, current_review, "review.require_checks_green", true) == "true",
+      -- The severities that alone re-open a round live in the config so the
+      -- policy is visible in the generated file; the review module keeps the
+      -- same default, and code is the authority once the config names it.
+      gating_severities = pick(flat, current_review, "review.gating_severities",
+        { "blocking", "major" }),
       protected_paths = pick(flat, current_review, "review.protected_paths",
         { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }),
     },
@@ -416,6 +453,8 @@ local function render_config(answers)
   lines[#lines + 1] = "no_mistakes_bin = " .. toml_string(review.no_mistakes_bin or "no-mistakes")
   lines[#lines + 1] = "max_rounds = " .. s(review.max_rounds or 3)
   lines[#lines + 1] = "require_checks_green = " .. b(review.require_checks_green ~= false)
+  lines[#lines + 1] = "gating_severities = " .. toml_array(review.gating_severities
+    or { "blocking", "major" })
   lines[#lines + 1] = "protected_paths = " .. toml_array(review.protected_paths
     or { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" })
   lines[#lines + 1] = ""
@@ -1913,6 +1952,10 @@ function M.new(deps)
           session_opts = session.reviewer,
           fence = deps.fence,
           max_rounds = (cfg.review and cfg.review.max_rounds) or 3,
+          -- The severity threshold travels with every round: the code default
+          -- (blocking+major) applies when the config does not name one.
+          gating_severities = (cfg.review and cfg.review.gating_severities)
+            or { "blocking", "major" },
           fix = fix,
         }
         if type(deps.review.loop) == "function" then
@@ -1938,8 +1981,32 @@ function M.new(deps)
         end
         if not reviewed.ok or not reviewed.approved then
           local reason = (reviewed and reviewed.error) or "review not approved"
+          local typed_cause = nil
+          if type(reviewed) == "table" then
+            -- review.lua's typed cause is authoritative: `review_invalid` /
+            -- transient keeps its contract, and `review_stuck` names the
+            -- reviewer/implementer disagreement. A budget escalation has no
+            -- cause field; it is typed `review_escalated`, the cause recover
+            -- already keys the review budget on.
+            typed_cause = reviewed.cause or reviewed.escalation_cause or nil
+          end
           if type(reviewed) == "table" and reviewed.escalated then
-            reason = string.format("review escalated after %s round(s)", tostring(reviewed.round or "?"))
+            -- The escalation carries its evidence: the findings of the last
+            -- round (severity, path:line, message) and the reviewed SHA. A
+            -- bare "review escalated after N round(s)" is an empty diagnosis
+            -- for the human who receives the task.
+            if typed_cause == nil then
+              typed_cause = "review_escalated"
+            end
+            reason = string.format("review escalated after %s round(s)",
+              tostring(reviewed.round or "?"))
+            local details = describe_review_findings(reviewed.findings)
+            if details ~= "" then
+              reason = reason .. ": " .. details
+            end
+            if is_non_empty(reviewed.sha) then
+              reason = reason .. " at sha " .. tostring(reviewed.sha)
+            end
           end
           local failed = { ok = false, error = reason, review = reviewed, pr = pr,
             -- A malformed rebase during the fix turn is named for the failure policy.
@@ -1948,9 +2015,12 @@ function M.new(deps)
           -- stayed malformed after its replay is `review_invalid`/transient, and
           -- the failure handlers must hold the task in `reviewing` rather than
           -- condemn work whose code is committed and whose checks are green.
-          if type(reviewed) == "table" and reviewed.cause ~= nil then
-            failed.cause = reviewed.cause
-            failed.transient = reviewed.transient == true
+          -- The same channel carries the typed escalation cause, which the
+          -- failure policy persists without letting the text classifier
+          -- overwrite it.
+          if typed_cause ~= nil then
+            failed.cause = typed_cause
+            failed.transient = type(reviewed) == "table" and reviewed.transient == true or false
           end
           return failed
         end
@@ -3507,6 +3577,30 @@ function M.new(deps)
     -- the string. Applied before the decision so the decision reads the record
     -- that will actually be persisted.
     failure = typed_failure(failure, diagnosis, ropts)
+    -- A step's own typed cause (review.lua's `review_invalid`/transient and the
+    -- `review_stuck` escalation) is authoritative over the text classifier: the
+    -- step knows what happened, and the journal must carry that cause instead
+    -- of a guess from the message. The transient/retry contract follows the
+    -- step's own verdict, so a typed `review_invalid` still retries and a
+    -- `review_stuck` still wakes a human.
+    if type(result) == "table" and is_non_empty(result.cause)
+        and REVIEW_TYPED_CAUSES[result.cause] then
+      failure.cause = result.cause
+      -- Only an explicit transient verdict from the review step overrides the
+      -- flags the classifier and the typed diagnosis established. A review
+      -- cause with no transient field (a budget escalation) keeps whatever the
+      -- diagnosis computed instead of being forced non-retryable; a cause from
+      -- another step (convergence) never reaches this block at all.
+      if result.transient ~= nil then
+        failure.transient = result.transient == true
+        failure.retryable = result.transient == true
+        if not failure.transient then
+          failure.next_retry_at = tonumber(failure.at) or os.time()
+        end
+      elseif result.retryable ~= nil then
+        failure.retryable = result.retryable == true
+      end
+    end
     local decision
     if recover and type(recover.decide) == "function" then
       decision = recover.decide(failure, ropts)

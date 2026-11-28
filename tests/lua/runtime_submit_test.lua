@@ -2256,6 +2256,274 @@ local function case_review_loop(env)
   eq(saw_running, true, "a fix round moves the task back to running")
 end
 
+local function case_review_config(env)
+  local runtime = env.runtime
+  -- The gating threshold travels through init/render -------------------------
+  --
+  -- The severities that alone re-open a round must be visible in the generated
+  -- config, with the code default (blocking+major) when nothing answers, and
+  -- the current value preserved when the question is not answered.
+  local config_mod = load_module("config")
+  local cfg_paths = { repo = "/tmp/repo" }
+
+  local empty = runtime.normalize_init({ answers = {} }, cfg_paths, {})
+  eq(type(empty.review.gating_severities), "table",
+    "normalize_init emits review.gating_severities")
+  eq(empty.review.gating_severities[1], "blocking",
+    "the default threshold starts at blocking")
+  eq(empty.review.gating_severities[2], "major",
+    "the default threshold includes major")
+  eq(#empty.review.gating_severities, 2, "the default threshold is exactly blocking+major")
+
+  local kept = runtime.normalize_init({ answers = {} }, cfg_paths,
+    { review = { gating_severities = { "blocking" } } })
+  eq(kept.review.gating_severities[1], "blocking",
+    "an unanswered question keeps the current threshold")
+  eq(#kept.review.gating_severities, 1, "the current threshold is not widened")
+
+  local chosen = runtime.normalize_init(
+    { answers = { review = { gating_severities = { "blocking" } } } }, cfg_paths, {})
+  eq(#chosen.review.gating_severities, 1, "an explicit answer is honoured")
+
+  local rendered = runtime.render_config(empty)
+  has(rendered, 'gating_severities = ["blocking", "major"]',
+    "render_config emits the threshold")
+
+  local parsed = config_mod.parse(rendered)
+  eq(type(parsed), "table", "the generated config parses")
+  local valid = parsed and config_mod.validate(parsed) or nil
+  eq(valid ~= nil, true, "the generated config satisfies the schema/loader")
+  eq(valid and valid.review.gating_severities[1], "blocking",
+    "the loader keeps the emitted threshold")
+end
+
+local function case_review_convergence(env)
+  local runtime, paths = env.runtime, env.paths
+  -- The review converges on "no blocking defect left" -----------------------
+  --
+  -- minor/nit alone ship the PR; a typed review_stuck escalation names the
+  -- finding, its file and the SHA; a budget escalation carries the last round's
+  -- findings; and the configured threshold reaches the review loop verbatim.
+  local recover = load_module("recover")
+  local function run_fixture(review_cfg, review_loop, converge_run)
+    local record = {
+      id = "T1", status = "ready", title = "t", checks = { "true" },
+      branch = "metronome/t1", worktree = "/tmp/wt-t1", run_dir = "/tmp/runs/T1",
+    }
+    local transitions = {}
+    local seen_loop = nil
+    local dispatched = false
+    local deferred = {}
+    local fixture_deps = {
+      config = {
+        load = function()
+          return {
+            project = { repo = "/tmp/repo", base_ref = "main" },
+            checks = { default = { "true" }, timeout_secs = 10 },
+            merge = { method = "squash", auto_merge = false },
+            review = review_cfg,
+            deploy = { auto_deploy = false },
+            recover = { max_attempts = 2, backoff_base_secs = 30 },
+          }
+        end,
+      },
+      roles = { session_opts = function() return { system = "", model_spec = "m", thinking = "low", tools = {} } end },
+      recover = load_module("recover"),
+      state = {
+        load = function() return { tasks = { T1 = record } } end,
+        transition = function(_, id, status, extra)
+          extra = extra or {}
+          transitions[#transitions + 1] = { status = status, extra = extra }
+          record.status = status
+          if extra.reason then record.failure_reason = extra.reason end
+          if type(extra.failure) == "table" then record.failure = extra.failure end
+          return { id = id, status = status }
+        end,
+        set_fields = function(_, id, fields)
+          for key, value in pairs(fields or {}) do record[key] = value end
+          return record
+        end,
+      },
+      implement = {
+        run = function()
+          return { ok = true, ctx = { worktree = "/tmp/wt-t1", branch = "metronome/t1" }, sha = "s1" }
+        end,
+        read_sheet = function() return {} end,
+      },
+      checks = { verify = function() return { ok = true } end, write_report = function() end },
+      converge = { run = converge_run or function() return { ok = true } end },
+      review = {
+        loop = function(opts)
+          seen_loop = opts
+          return review_loop(opts)
+        end,
+      },
+      git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
+      merge = { run = function() return { ok = true } end },
+      deploy = { run = function() return { ok = true } end },
+      pipeline = {
+        tick = function(opts)
+          if not dispatched then
+            dispatched = true
+            opts.dispatch({ id = "T1" })
+          end
+          return { ok = true, started = {} }
+        end,
+      },
+      paths = function() return paths end,
+      spawn = function(fn) fn() end,
+      defer = function(fn, ms)
+        deferred[#deferred + 1] = { fn = fn, ms = ms }
+        return {}
+      end,
+      wait_turn_end = false,
+      runner = {},
+      qualify = {
+        run = function() return { ok = true, tasks = { { title = "t", files = { "f" }, checks = { "true" } } } } end,
+        next_id = function() return "T1" end,
+        apply = function() return { ok = true, tasks = { { id = "T1", title = "t" } } } end,
+      },
+      questions = { round = function() return { questions = {} } end, answer = function() return {} end },
+      analyze = { gate = function() return { ok = true } end },
+      calibrate = {}, fence = {}, mode = {},
+    }
+    local rt = runtime.new(fixture_deps)
+    rt.submit({ intention = "x", fast = false }, { session = "S1" })
+    rt.run_pending()
+    return { record = record, transitions = transitions, loop_opts = seen_loop,
+      deferred = deferred }
+  end
+
+  local function saw(fixture, wanted)
+    for _, event in ipairs(fixture.transitions) do
+      if event.status == wanted then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- (a) An approved round carrying only minor/nit ships the PR.
+  local minor = run_fixture({ max_rounds = 3 }, function()
+    return { ok = true, approved = true, round = 2, sha = "s2", findings = {
+      { severity = "minor", message = "rename helper", path = "a.lua", line = 3 },
+      { severity = "nit", message = "typo", path = "b.lua" },
+    } }
+  end)
+  eq(minor.record.status, "pr_open", "(a) a minor/nit approval opens the PR")
+  eq(saw(minor, "failed"), false, "(a) minor/nit alone never fail the task")
+
+  -- (b) A typed review_stuck escalation names the finding, file and SHA.
+  local stuck = run_fixture({ max_rounds = 3 }, function()
+    return {
+      ok = false, escalated = true, escalation = "review_stuck",
+      escalation_cause = "review_stuck", round = 3, sha = "abc123",
+      findings = {
+        { severity = "blocking", message = "touch target too small", path = "maki/a.lua", line = 12 },
+      },
+    }
+  end)
+  eq(stuck.record.status, "failed", "(b) a review_stuck escalation fails the task")
+  eq(stuck.record.failure and stuck.record.failure.cause, "review_stuck",
+    "(b) the failure cause is typed review_stuck")
+  local stuck_reason = tostring(stuck.record.failure_reason)
+  has(stuck_reason, "touch target too small", "(b) the reason names the finding")
+  has(stuck_reason, "maki/a.lua", "(b) the reason names the file")
+  has(stuck_reason, "abc123", "(b) the reason names the SHA")
+
+  -- (c) A budget escalation carries the last round's findings in the reason.
+  local budget = run_fixture({ max_rounds = 3 }, function()
+    return {
+      ok = false, escalated = true, round = 3, sha = "def456",
+      findings = {
+        { severity = "major", message = "missing null check", path = "b.lua", line = 7 },
+      },
+    }
+  end)
+  eq(budget.record.status, "failed", "(c) an exhausted budget fails the task")
+  eq(budget.record.failure and budget.record.failure.cause, "review_escalated",
+    "(c) a budget escalation keeps the review_escalated cause")
+  local budget_reason = tostring(budget.record.failure_reason)
+  has(budget_reason, "missing null check", "(c) the reason lists the last round's finding")
+  has(budget_reason, "b.lua", "(c) the reason names the finding's file")
+  has(budget_reason, "def456", "(c) the reason names the reviewed SHA")
+
+  -- (d) The configured threshold reaches the review loop verbatim.
+  local custom = run_fixture({ max_rounds = 3, gating_severities = { "blocking" } },
+    function()
+      return { ok = true, approved = true, round = 1, sha = "s1", findings = {} }
+    end)
+  eq(type(custom.loop_opts and custom.loop_opts.gating_severities), "table",
+    "(d) review_opts carries gating_severities")
+  eq(custom.loop_opts and custom.loop_opts.gating_severities
+    and custom.loop_opts.gating_severities[1], "blocking",
+    "(d) the configured severity reaches the loop")
+  eq(custom.loop_opts and custom.loop_opts.gating_severities
+    and #custom.loop_opts.gating_severities, 1,
+    "(d) the configured threshold is not widened")
+
+  local default = run_fixture({ max_rounds = 3 }, function()
+    return { ok = true, approved = true, round = 1, sha = "s1", findings = {} }
+  end)
+  eq(default.loop_opts and default.loop_opts.gating_severities
+    and default.loop_opts.gating_severities[1], "blocking",
+    "(d) the default threshold reaches the loop")
+  eq(default.loop_opts and default.loop_opts.gating_severities
+    and default.loop_opts.gating_severities[2], "major",
+    "(d) the default threshold keeps major")
+
+  -- (e) A convergence failure keeps its diagnosis' retry contract.
+  --
+  -- converge.lua types a repairable failure in `result.diagnosis` (transient
+  -- and retryable). The review-cause override must not touch it: keying on any
+  -- top-level cause once forced these back to non-retryable and turned an
+  -- auto-retry into a human escalation.
+  local convergence = run_fixture({ max_rounds = 3 }, function()
+    return { ok = true, approved = true, round = 1, sha = "s1", findings = {} }
+  end, function()
+    return {
+      ok = false,
+      cause = "convergence_missing_change",
+      error = "convergence failed: f was not changed",
+      diagnosis = {
+        cause = "convergence_missing_change",
+        message = "f was not changed",
+        remedy = "change the declared file.",
+        transient = true,
+        retryable = true,
+        remediable = true,
+      },
+    }
+  end)
+  eq(convergence.record.failure and convergence.record.failure.cause,
+    "convergence_missing_change", "(e) the convergence cause is preserved")
+  eq(convergence.record.failure and convergence.record.failure.transient, true,
+    "(e) a repairable convergence failure stays transient")
+  eq(convergence.record.failure and convergence.record.failure.retryable, true,
+    "(e) a repairable convergence failure stays retryable")
+  eq(#convergence.deferred, 1, "(e) the convergence failure is auto-retried")
+
+  -- (f) recover recognises a review_stuck escalation as a relaunchable review.
+  --
+  -- The repeated-finding escalation happens before the budget is spent, so the
+  -- legacy round>=max_rounds path never sees it. Without the typed cause it
+  -- would be skipped by /reload and get no fresh review round on retry.
+  local stuck_task = {
+    status = "failed",
+    failure = { cause = "review_stuck", phase = "review",
+      message = "review stuck: repeated finding" },
+    review = { round = 2, max_rounds = 3, findings = {
+      { severity = "blocking", message = "still broken", path = "maki/a.lua" },
+    } },
+  }
+  eq(recover.is_review_escalation(stuck_task), true,
+    "(f) a review_stuck escalation is recognised as a review escalation")
+  local reset = recover.review_budget_reset(stuck_task)
+  eq(type(reset), "table", "(f) a review_stuck escalation gets a fresh review budget")
+  eq(reset and reset.review and reset.review.round, 0,
+    "(f) the relaunch resets the review round counter")
+end
+
 local function case_rebase_push(env)
   local runtime, root, config, paths, deps, ctx =
     env.runtime, env.root, env.config, env.paths, env.deps, env.ctx
@@ -5393,6 +5661,8 @@ return function()
   case_prune(env)
   case_config_base(env)
   case_review_loop(env)
+  case_review_config(env)
+  case_review_convergence(env)
   case_rebase_push(env)
   case_rebase_conflict(env)
   case_second_conflict(env)
