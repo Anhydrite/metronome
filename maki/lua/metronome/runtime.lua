@@ -4577,6 +4577,28 @@ function M.new(deps)
     return result
   end
 
+  -- Read-only snapshot of the drain contract. The two notions it separates are
+  -- distinct and must never be conflated by a name or a doc:
+  --   * `pending` — work is waiting to be drained (`scheduler_dirty or
+  --     #scheduler_extra > 0`). It says nothing about whether a pass already
+  --     exists to pick that work up;
+  --   * `claimed` — a drain pass owns the flag (`scheduler_running`), and
+  --     `since` is that claim's epoch ms (`scheduler_pass_since`, `nil` when no
+  --     pass is claimed). `schedule_job` claims *before* spawning, so a claimed
+  --     pass is already queued even though `has_pending()` below returns
+  --     `false`.
+  function runtime.drain_state()
+    return {
+      pending = scheduler_dirty == true or #scheduler_extra > 0,
+      claimed = scheduler_running == true,
+      since = scheduler_pass_since,
+    }
+  end
+
+  -- Work is waiting *and* no pass has claimed it yet. This is a narrower
+  -- question than "is the drain busy": right after `schedule_job` the pass is
+  -- claimed (and spawned), so this returns `false` while the drain is armed.
+  -- Use `drain_state()` to tell "pending, unclaimed" from "pass claimed".
   function runtime.has_pending()
     return (scheduler_dirty or #scheduler_extra > 0) and not scheduler_running
   end
