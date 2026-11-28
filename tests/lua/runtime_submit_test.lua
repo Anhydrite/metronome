@@ -2304,7 +2304,8 @@ local function case_review_convergence(env)
   -- minor/nit alone ship the PR; a typed review_stuck escalation names the
   -- finding, its file and the SHA; a budget escalation carries the last round's
   -- findings; and the configured threshold reaches the review loop verbatim.
-  local function run_fixture(review_cfg, review_loop)
+  local recover = load_module("recover")
+  local function run_fixture(review_cfg, review_loop, converge_run)
     local record = {
       id = "T1", status = "ready", title = "t", checks = { "true" },
       branch = "metronome/t1", worktree = "/tmp/wt-t1", run_dir = "/tmp/runs/T1",
@@ -2312,6 +2313,7 @@ local function case_review_convergence(env)
     local transitions = {}
     local seen_loop = nil
     local dispatched = false
+    local deferred = {}
     local fixture_deps = {
       config = {
         load = function()
@@ -2349,7 +2351,7 @@ local function case_review_convergence(env)
         read_sheet = function() return {} end,
       },
       checks = { verify = function() return { ok = true } end, write_report = function() end },
-      converge = { run = function() return { ok = true } end },
+      converge = { run = converge_run or function() return { ok = true } end },
       review = {
         loop = function(opts)
           seen_loop = opts
@@ -2370,6 +2372,10 @@ local function case_review_convergence(env)
       },
       paths = function() return paths end,
       spawn = function(fn) fn() end,
+      defer = function(fn, ms)
+        deferred[#deferred + 1] = { fn = fn, ms = ms }
+        return {}
+      end,
       wait_turn_end = false,
       runner = {},
       qualify = {
@@ -2384,7 +2390,8 @@ local function case_review_convergence(env)
     local rt = runtime.new(fixture_deps)
     rt.submit({ intention = "x", fast = false }, { session = "S1" })
     rt.run_pending()
-    return { record = record, transitions = transitions, loop_opts = seen_loop }
+    return { record = record, transitions = transitions, loop_opts = seen_loop,
+      deferred = deferred }
   end
 
   local function saw(fixture, wanted)
@@ -2464,6 +2471,57 @@ local function case_review_convergence(env)
   eq(default.loop_opts and default.loop_opts.gating_severities
     and default.loop_opts.gating_severities[2], "major",
     "(d) the default threshold keeps major")
+
+  -- (e) A convergence failure keeps its diagnosis' retry contract.
+  --
+  -- converge.lua types a repairable failure in `result.diagnosis` (transient
+  -- and retryable). The review-cause override must not touch it: keying on any
+  -- top-level cause once forced these back to non-retryable and turned an
+  -- auto-retry into a human escalation.
+  local convergence = run_fixture({ max_rounds = 3 }, function()
+    return { ok = true, approved = true, round = 1, sha = "s1", findings = {} }
+  end, function()
+    return {
+      ok = false,
+      cause = "convergence_missing_change",
+      error = "convergence failed: f was not changed",
+      diagnosis = {
+        cause = "convergence_missing_change",
+        message = "f was not changed",
+        remedy = "change the declared file.",
+        transient = true,
+        retryable = true,
+        remediable = true,
+      },
+    }
+  end)
+  eq(convergence.record.failure and convergence.record.failure.cause,
+    "convergence_missing_change", "(e) the convergence cause is preserved")
+  eq(convergence.record.failure and convergence.record.failure.transient, true,
+    "(e) a repairable convergence failure stays transient")
+  eq(convergence.record.failure and convergence.record.failure.retryable, true,
+    "(e) a repairable convergence failure stays retryable")
+  eq(#convergence.deferred, 1, "(e) the convergence failure is auto-retried")
+
+  -- (f) recover recognises a review_stuck escalation as a relaunchable review.
+  --
+  -- The repeated-finding escalation happens before the budget is spent, so the
+  -- legacy round>=max_rounds path never sees it. Without the typed cause it
+  -- would be skipped by /reload and get no fresh review round on retry.
+  local stuck_task = {
+    status = "failed",
+    failure = { cause = "review_stuck", phase = "review",
+      message = "review stuck: repeated finding" },
+    review = { round = 2, max_rounds = 3, findings = {
+      { severity = "blocking", message = "still broken", path = "maki/a.lua" },
+    } },
+  }
+  eq(recover.is_review_escalation(stuck_task), true,
+    "(f) a review_stuck escalation is recognised as a review escalation")
+  local reset = recover.review_budget_reset(stuck_task)
+  eq(type(reset), "table", "(f) a review_stuck escalation gets a fresh review budget")
+  eq(reset and reset.review and reset.review.round, 0,
+    "(f) the relaunch resets the review round counter")
 end
 
 local function case_rebase_push(env)

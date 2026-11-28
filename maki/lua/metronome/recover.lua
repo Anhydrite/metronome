@@ -44,6 +44,7 @@ M.CAUSES = {
   "convergence_unexpected_change",
   "auth",
   "review_escalated",
+  "review_stuck",
   "unknown",
 }
 
@@ -796,6 +797,8 @@ function M.decide(failure, opts)
     why = "authentication must be fixed before any retry can succeed"
   elseif cause == "review_escalated" then
     why = "the review budget is spent: a human must relaunch the task with a fresh review round budget"
+  elseif cause == "review_stuck" then
+    why = "the reviewer repeatedly reports the same gating finding: a human must resolve the disagreement and relaunch the task with a fresh review round budget"
   elseif cause == "unknown" then
     why = "unknown cause: a human must inspect the transcript"
   elseif cause == "conflict" then
@@ -859,8 +862,13 @@ end
 
 -- Review budget ---------------------------------------------------------------
 
--- Is this task's failure a review escalation? Two shapes are admitted:
---   * the typed cause `review_escalated`, written by the current pipeline;
+-- Is this task's failure a review escalation? Three shapes are admitted:
+--   * the typed cause `review_escalated`, written by the current pipeline for
+--     an exhausted safety budget;
+--   * the typed cause `review_stuck`, written when the reviewer repeats a
+--     gating finding before the budget is spent (a reviewer/implementer
+--     disagreement): it must reach the same human-relaunch path so a retry
+--     grants a fresh review round instead of being skipped;
 --   * a legacy escalation, where the task carries a stored round that reached
 --     its budget AND the review phase or the escalation wording proves the
 --     review is what failed it. A task that simply reached its round count
@@ -870,7 +878,7 @@ function M.is_review_escalation(task)
     return false
   end
   local failure = type(task.failure) == "table" and task.failure or nil
-  if failure and failure.cause == "review_escalated" then
+  if failure and (failure.cause == "review_escalated" or failure.cause == "review_stuck") then
     return true
   end
 

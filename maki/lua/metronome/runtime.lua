@@ -49,6 +49,16 @@ local function describe_review_findings(findings)
   return table.concat(parts, "; ")
 end
 
+-- The review causes a step may hand back verbatim. They are authoritative over
+-- the text classifier, but no other step's cause (convergence, checks, fetch)
+-- travels through this channel: those keep their diagnosis/classification
+-- retry contract untouched.
+local REVIEW_TYPED_CAUSES = {
+  review_invalid = true,
+  review_stuck = true,
+  review_escalated = true,
+}
+
 local function log(paths, message)
   if paths and paths.root then
     pcall(fs.append, fs.joinpath(paths.root, "runtime.log"),
@@ -3573,14 +3583,22 @@ function M.new(deps)
     -- of a guess from the message. The transient/retry contract follows the
     -- step's own verdict, so a typed `review_invalid` still retries and a
     -- `review_stuck` still wakes a human.
-    if type(result) == "table" and is_non_empty(result.cause) then
+    if type(result) == "table" and is_non_empty(result.cause)
+        and REVIEW_TYPED_CAUSES[result.cause] then
       failure.cause = result.cause
-      if result.transient == true then
-        failure.transient = true
-        failure.retryable = true
-      else
-        failure.transient = false
-        failure.retryable = false
+      -- Only an explicit transient verdict from the review step overrides the
+      -- flags the classifier and the typed diagnosis established. A review
+      -- cause with no transient field (a budget escalation) keeps whatever the
+      -- diagnosis computed instead of being forced non-retryable; a cause from
+      -- another step (convergence) never reaches this block at all.
+      if result.transient ~= nil then
+        failure.transient = result.transient == true
+        failure.retryable = result.transient == true
+        if not failure.transient then
+          failure.next_retry_at = tonumber(failure.at) or os.time()
+        end
+      elseif result.retryable ~= nil then
+        failure.retryable = result.retryable == true
       end
     end
     local decision
