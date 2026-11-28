@@ -91,6 +91,14 @@
         "no_mistakes_bin": { "type": "string", "minLength": 1, "default": "no-mistakes" },
         "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
         "require_checks_green": { "type": "boolean", "default": true },
+        "gating_severities": {
+          "type": "array",
+          "description": "The severities that alone open an implementation round: a finding of another severity is mirrored as a PR comment and never reopens the loop. Only `blocking` and `major` are accepted — a project cannot let `minor`/`nit` findings gate convergence.",
+          "items": { "type": "string", "enum": ["blocking", "major"] },
+          "minItems": 1,
+          "uniqueItems": true,
+          "default": ["blocking", "major"]
+        },
         "protected_paths": {
           "type": "array",
           "description": "A diff touching any of these is a blocking finding: an agent must not rewrite its own rules.",

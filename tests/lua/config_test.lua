@@ -44,6 +44,7 @@ re_run_after_merge = true
 [review]
 max_rounds = 4
 protected_paths = ["review-rules.md", "AGENTS.md"]
+gating_severities = ["blocking"]
 
 [merge]
 auto_merge = true
@@ -90,6 +91,8 @@ max_questions_per_round = 15
   eq(verr, nil, "valid config has no problems")
   eq(valid.project.max_parallel, 3, "explicit value kept")
   eq(valid.review.max_rounds, 4, "explicit review rounds kept")
+  eq(valid.review.gating_severities[1], "blocking", "explicit gating severity kept")
+  eq(#valid.review.gating_severities, 1, "explicit gating list kept whole")
   eq(valid.merge.max_conflict_retries, 1, "explicit conflict retry bound kept")
 
   -- Defaults fill what the file leaves out.
@@ -126,6 +129,9 @@ thinking = "low"
   eq(filled.merge.max_conflict_retries, 2, "max_conflict_retries defaults to 2")
   eq(filled.limits.max_questions_per_round, 15, "question limit defaults to 15")
   eq(filled.review.protected_paths[1], "review-rules.md", "protected paths defaulted")
+  eq(filled.review.gating_severities[1], "blocking", "gating severity defaults to blocking")
+  eq(filled.review.gating_severities[2], "major", "gating severity defaults to major")
+  eq(#filled.review.gating_severities, 2, "gating severity default is exactly blocking+major")
   eq(filled.quality.variants, 1, "variants default to 1")
   eq(filled.deploy.plan_file, "deploy.md", "deploy plan defaulted")
 
@@ -262,12 +268,60 @@ max_conflict_retries = ]] .. value .. "\n")
     )
   end
 
+  -- The gating severity list decides when a review reopens implementation:
+  -- an empty list or a severity outside {blocking, major} is refused, because
+  -- that would either gate everything or nothing.
+  local function with_gating(value)
+    return config.parse([[
+[project]
+repo = "/tmp/repo"
+base_ref = "main"
+
+[roles.qualifier]
+model = "a/b"
+thinking = "high"
+
+[roles.analyst]
+model = "a/b"
+thinking = "low"
+
+[roles.implementer]
+model = "a/b"
+thinking = "max"
+
+[roles.reviewer]
+model = "a/b"
+thinking = "high"
+
+[roles.deployer]
+model = "a/b"
+thinking = "low"
+
+[review]
+gating_severities = ]] .. value .. "\n")
+  end
+
+  for _, bad in ipairs({ "[]", '["blocking", "nit"]', '["minor"]', '["critical"]', '"blocking"' }) do
+    local cfg, prob = config.validate(with_gating(bad))
+    eq(cfg, nil, "gating_severities " .. bad .. " is refused")
+    has(
+      table.concat(prob or {}, " | "),
+      "review.gating_severities",
+      "invalid gating_severities names the key"
+    )
+  end
+
+  local strict, strict_err = config.validate(with_gating('["blocking"]'))
+  eq(strict_err, nil, "a blocking-only gating list is accepted")
+  eq(strict ~= nil and strict.review.gating_severities[1], "blocking", "blocking-only list kept")
+
   -- Loading the shipped template through the real loader.
   local loaded, lerr = config.load(maki.fs.joinpath(cwd, "templates", "config.toml"))
   eq(lerr, nil, "shipped template loads")
   eq(loaded ~= nil and loaded.roles.implementer.thinking, "max", "template implementer thinking")
   eq(loaded ~= nil and loaded.limits.max_questions_per_round, 15, "template question limit")
   eq(loaded ~= nil and loaded.merge.max_conflict_retries, 2, "template conflict retry bound")
+  eq(loaded ~= nil and loaded.review.gating_severities[2], "major", "template gating default applies")
 
   -- A missing file is reported, not raised.
   local nf, nferr = config.load(maki.fs.joinpath(cwd, "does-not-exist.toml"))
