@@ -343,12 +343,19 @@ function M.build_prompt(intent, context, opts)
   line("")
   line("Return exactly one JSON object with this shape:")
   line("")
-  line('{"tasks":[{"title":"...","intent":"...","files":["..."],"unchanged_files":["..."],"checks":["..."],"acceptance":["..."],"depends_on":["..."],"questions":[{"id":"q1","text":"..."}]}]}')
+  line('{"tasks":[{"title":"...","intent":"...","files":["..."],"may_change":["..."],"unchanged_files":["..."],"checks":["..."],"acceptance":["..."],"depends_on":["..."],"questions":[{"id":"q1","text":"..."}]}]}')
   line("")
   line("Every task needs at least one file and at least one check.")
   line("A file whose acceptance requires it to stay unchanged goes in "
     .. "unchanged_files, never in files: files is exactly what the branch "
-    .. "must modify. A file appears in at most one of the two lists.")
+    .. "must modify, and a declared file the branch leaves alone is a "
+    .. "missing_file. A path the branch MAY touch as a predictable "
+    .. "repercussion — the existing test suite of a declared module "
+    .. "(tests/lua/<module>_test.lua), a direct consumer named in the checks "
+    .. "or acceptance — goes in may_change, never in files: a may_change path "
+    .. "is declared when it changes and its absence is not a missing_file. A "
+    .. "path outside the three lists stays blocking when it changes. A file "
+    .. "appears in at most one of files, may_change and unchanged_files.")
   line(M.WIDENING_RULE)
   line("Declare depends_on for every cross-file contract: if a task's checks or "
     .. "acceptance name a file, route or payload another task produces, it must "
@@ -478,6 +485,9 @@ function M.task_projection(task, opts)
   -- legal, an object where an array belongs is not.
   if type(task.unchanged_files) == "table" and #task.unchanged_files > 0 then
     projection.unchanged_files = task.unchanged_files
+  end
+  if type(task.may_change) == "table" and #task.may_change > 0 then
+    projection.may_change = task.may_change
   end
   if type(task.depends_on) == "table" and #task.depends_on > 0 then
     projection.depends_on = task.depends_on
@@ -689,6 +699,13 @@ function M.normalize(parsed, opts)
     if not unchanged_files then
       return nil, string.format("task %d: unchanged_files must be an array of non-empty strings", i)
     end
+    -- Files the task MAY touch as a repercussion (the module's existing test
+    -- suite, a direct consumer). Same shape as unchanged_files, and omitted
+    -- when empty so an empty list never encodes as `{}` instead of `[]`.
+    local may_change = optional_strings(raw.may_change)
+    if not may_change then
+      return nil, string.format("task %d: may_change must be an array of non-empty strings", i)
+    end
     local depends_on = optional_strings(raw.depends_on)
     if not depends_on then
       return nil, string.format("task %d: depends_on must be an array of non-empty strings", i)
@@ -719,6 +736,9 @@ function M.normalize(parsed, opts)
     }
     if #unchanged_files > 0 then
       task.unchanged_files = unchanged_files
+    end
+    if #may_change > 0 then
+      task.may_change = may_change
     end
     if type(raw.id) == "string" and raw.id:match(ID_PATTERN) then
       task.id = raw.id
@@ -972,6 +992,9 @@ function M.sheet_markdown(task)
   if task.unchanged_files and #task.unchanged_files > 0 then
     line("- Unchanged (must not be modified): " .. table.concat(task.unchanged_files, ", "))
   end
+  if task.may_change and #task.may_change > 0 then
+    line("- Optional (may change): " .. table.concat(task.may_change, ", "))
+  end
   line("- Checks: " .. table.concat(task.checks or {}, ", "))
   if task.depends_on and #task.depends_on > 0 then
     line("- Depends on: " .. table.concat(task.depends_on, ", "))
@@ -1151,6 +1174,9 @@ function M.apply(state, root, result, opts)
     if #(task.unchanged_files or {}) > 0 then
       record.unchanged_files = task.unchanged_files
     end
+    if #(task.may_change or {}) > 0 then
+      record.may_change = task.may_change
+    end
     if resolved_depends then
       record.depends_on = resolved_depends
     end
@@ -1262,11 +1288,22 @@ function M.apply(state, root, result, opts)
     for _, value in ipairs(unchanged) do
       unchanged_set[value] = true
     end
-    -- A file belongs to at most one of the two lists: a file some subtask
-    -- requires unchanged is not a file the epic must change.
+    -- may_change is the third list: the epic carries the union of what its
+    -- subtasks may touch, minus anything a subtask requires unchanged.
+    local may = {}
+    local may_set = {}
+    for _, value in ipairs(union("may_change")) do
+      if not unchanged_set[value] then
+        may_set[value] = true
+        may[#may + 1] = value
+      end
+    end
+    -- A file belongs to at most one of the three lists: a file some subtask
+    -- requires unchanged, or may change as a repercussion, is not a file the
+    -- epic must change.
     local files = {}
     for _, value in ipairs(union("files")) do
-      if not unchanged_set[value] then
+      if not unchanged_set[value] and not may_set[value] then
         files[#files + 1] = value
       end
     end
@@ -1279,6 +1316,9 @@ function M.apply(state, root, result, opts)
     end
     if #unchanged > 0 then
       record.unchanged_files = unchanged
+    end
+    if #may > 0 then
+      record.may_change = may
     end
 
     local epic_record, eerr = state.create(root, record)

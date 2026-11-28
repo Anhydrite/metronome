@@ -73,6 +73,23 @@ return function()
   eq(uok, true, "the real validator accepts a projection with unchanged_files: " .. tostring(uerr))
   eq(uerr, nil, "unchanged_files is schema-legal")
 
+  -- may_change is the third list, symmetric of unchanged_files: a path the
+  -- branch MAY touch as a repercussion. It is emitted like unchanged_files
+  -- (present when non-empty, absent otherwise) and legal for the real schema.
+  local may_proj = q.task_projection({
+    title = "t",
+    files = { "src/app.js" },
+    may_change = { "tests/lua/app_test.lua" },
+    checks = { "c" },
+  })
+  eq(may_proj.may_change and may_proj.may_change[1], "tests/lua/app_test.lua",
+    "the projection keeps a non-empty may_change")
+  eq(proj.may_change, nil, "an empty may_change is omitted from the projection")
+
+  local mok, merr = q.validate_projection(may_proj, { tmp_dir = validate_tmp })
+  eq(mok, true, "the real validator accepts a projection with may_change: " .. tostring(merr))
+  eq(merr, nil, "may_change is schema-legal")
+
   local bad_unchanged = {
     id = "T-20261114-abcd",
     title = "t",
