@@ -608,6 +608,19 @@ local PROSE_STOPWORDS = {
   ["quand"] = true, ["si"] = true, ["alors"] = true,
 }
 
+-- Shell keywords and builtins that open a real, executable composition. They
+-- are programs the shell itself runs (`if …; then …; fi`, `for x in …; do …;
+-- done`), so they must not be mistaken for prose just because they are
+-- grammatical words. `[` / `[[` are the test builtins and belong here too.
+local SHELL_KEYWORDS = {
+  ["if"] = true, ["then"] = true, ["else"] = true, ["elif"] = true,
+  ["fi"] = true, ["for"] = true, ["while"] = true, ["until"] = true,
+  ["do"] = true, ["done"] = true, ["case"] = true, ["esac"] = true,
+  ["in"] = true, ["function"] = true, ["time"] = true, ["exec"] = true,
+  ["command"] = true, ["builtin"] = true, ["eval"] = true, ["source"] = true,
+  ["{"] = true, ["}"] = true, ["!"] = true, ["["] = true, ["[["] = true,
+}
+
 local SHELL_SEP = "\0sep"
 
 -- A bare word is plain letters (optionally hyphenated): no flag, path,
@@ -644,7 +657,10 @@ local function looks_like_prose(words, program_index)
   for _, words_run in ipairs(runs) do
     local stops = 0
     for _, word in ipairs(words_run) do
-      if PROSE_STOPWORDS[word:lower()] then
+      -- A shell keyword is syntax, not grammar: it proves the segment is a
+      -- real composition (`for f in src; do …; done`), so it never counts as a
+      -- prose stop-word.
+      if PROSE_STOPWORDS[word:lower()] and not SHELL_KEYWORDS[word:lower()] then
         stops = stops + 1
       end
     end
@@ -653,7 +669,9 @@ local function looks_like_prose(words, program_index)
     -- that happens to be grammatical. Only a longer run can be a sentence, so
     -- the immediately-following grammatical word counts from three words on.
     local after_program = words_run[2]
-    if #words_run >= 3 and after_program and PROSE_STOPWORDS[after_program:lower()] then
+    if #words_run >= 3 and after_program
+      and PROSE_STOPWORDS[after_program:lower()]
+      and not SHELL_KEYWORDS[after_program:lower()] then
       return true
     end
     if stops >= 2 then
@@ -663,12 +681,26 @@ local function looks_like_prose(words, program_index)
   return false
 end
 
--- A program word is a bare executable name or a path. Capitalised words and
--- accented words are prose: shell programs are lowercase by convention, and
--- anything with a path separator stays legal ("./Build.sh" exists).
+-- A program word is a bare executable name, a path, a shell keyword/builtin or
+-- a subshell whose leading parentheses are glued to the inner program
+-- (`(cd src && make)`). Capitalised words and accented words are prose: shell
+-- programs are lowercase by convention, and anything with a path separator
+-- stays legal ("./Build.sh" exists).
 local function is_program_word(word)
   if type(word) ~= "string" or word == "" then
     return false
+  end
+  -- A grouping/subshell opener is glued to what follows it: judge the inner
+  -- program (`(cd`) and accept a bare opener (`(` alone closes elsewhere).
+  local stripped = word:gsub("^%(+", "")
+  if stripped ~= word then
+    if stripped == "" or stripped:match("^%)") then
+      return true
+    end
+    word = stripped
+  end
+  if SHELL_KEYWORDS[word] or SHELL_KEYWORDS[word:lower()] then
+    return true
   end
   if not word:match("^[%a_./~+][%w_./~+%-]*$") then
     return false
@@ -936,9 +968,8 @@ function M.validate_check(command)
   -- so flags, paths and quotes can prove the check is a real command.
   local words = shell_words(text)
   local program = nil
-  local program_index = nil
   local saw_assignment = false
-  for index, word in ipairs(words) do
+  for _, word in ipairs(words) do
     if word == SHELL_SEP then
       if not program then
         return false, "command starts with a shell operator"
@@ -950,7 +981,6 @@ function M.validate_check(command)
         -- A leading redirection is not the program word.
       else
         program = word
-        program_index = index
         if not is_program_word(program) then
           return false, "no program word in check (prose, not a command)"
         end
@@ -965,8 +995,29 @@ function M.validate_check(command)
     return false, "check has no program word"
   end
 
-  if looks_like_prose(words, program_index) then
-    return false, "no program word in check (prose, not a command)"
+  -- Prose detection runs on every simple command, not only the first: a
+  -- composition can hide a sentence after a shell operator (`echo ok && all
+  -- tests pass`). A segment whose program word is a shell keyword, a subshell
+  -- or the test builtin is a real composition, never prose.
+  for _, segment in ipairs(split_segments(text)) do
+    local seg_words = shell_words(segment.text)
+    local seg_program, seg_index = nil, nil
+    for index, word in ipairs(seg_words) do
+      if word ~= SHELL_SEP
+        and not word:match("^[%a_][%w_]*=")
+        and not word:match("^%d*[<>]") then
+        seg_program, seg_index = word, index
+        break
+      end
+    end
+    if seg_program and is_bare_word(seg_program)
+      and not SHELL_KEYWORDS[seg_program:lower()]
+      and PROSE_LEADERS[seg_program:lower()] then
+      return false, "no program word in check (prose, not a command)"
+    end
+    if looks_like_prose(seg_words, seg_index) then
+      return false, "no program word in check (prose, not a command)"
+    end
   end
 
   -- A background composition is where a temporary environment assignment is

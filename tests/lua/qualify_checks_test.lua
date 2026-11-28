@@ -35,6 +35,11 @@ return function()
     { "echo hi)", "a closing parenthesis with no opening" },
     { "PORT=0 server & curl localhost:$PORT", "a background job reading an unassigned variable" },
     { "server & echo $PORT", "a background job reading $PORT never assigned" },
+    -- Prose is caught in every simple command, not only the first: a sentence
+    -- hidden after a shell operator must not slip through as a composition.
+    { "echo ok && all tests pass", "prose hidden in a second segment" },
+    { "true && every check is green", "prose led by a determiner after &&" },
+    { "echo ok && the build succeeds", "prose after a first command" },
   }
   for _, case in ipairs(bad) do
     local okv, reason = q.validate_check(case[1])
@@ -71,6 +76,14 @@ return function()
     { "git branch all", "a branch named like a stop-word" },
     -- A program that is not installed here is not a shape problem.
     { "terraform apply -auto-approve", "a plausible program word" },
+    -- Shell syntax is executable, not prose: subshells, the test builtin and
+    -- keyword-led compositions are real checks that must never be refused.
+    { "(cd src && make)", "a subshell composition" },
+    { "[ -f deploy.md ]", "the test builtin" },
+    { "[[ -f deploy.md ]]", "the bash test builtin" },
+    { "if [ -f x ]; then echo ok; fi", "an if/then/fi composition" },
+    { "for f in src; do test -f $f; done", "a for/do/done composition" },
+    { "true && make all", "a composition whose second program is a stop-word" },
   }
   for _, case in ipairs(good) do
     local okv, reason = q.validate_check(case[1])
@@ -162,6 +175,44 @@ return function()
   eq(valid_task and valid_task.quarantine, nil, "a valid sheet carries no quarantine")
   eq(valid_task and valid_task.checks[1], "true", "the checks are kept unchanged")
   eq(valid_task and valid_task.checks[2], "git status --porcelain", "the second check is kept unchanged")
+
+  -- A sheet whose checks are shell compositions is valid and unchanged too:
+  -- the validator must not refuse executable syntax as prose.
+  local composed, cnerr = q.normalize({
+    tasks = {
+      {
+        title = "composed checks",
+        intent = "verify the deploy plan",
+        files = { "deploy.md" },
+        checks = { "[ -f deploy.md ]", "if [ -f deploy.md ]; then true; fi", "(cd src && make)" },
+      },
+    },
+  })
+  eq(cnerr, nil, "normalize accepts shell compositions")
+  eq(composed and composed.tasks[1] and composed.tasks[1].quarantine, nil,
+    "an executable composition is not quarantined")
+  eq(composed and composed.tasks[1] and composed.tasks[1].checks[1], "[ -f deploy.md ]",
+    "the composition is kept unchanged")
+
+  -- Prose hidden in a second segment quarantines the sheet and is cited
+  -- verbatim, exactly like prose in the first segment.
+  local prose_check = "echo ok && all tests pass"
+  local prose_sheet, pserr = q.normalize({
+    tasks = {
+      {
+        title = "prose sheet",
+        intent = "serve",
+        files = { "server.sh" },
+        checks = { prose_check },
+      },
+    },
+  })
+  eq(pserr, nil, "normalize keeps a sheet with prose in a later segment")
+  local prose_quarantine = prose_sheet and prose_sheet.tasks[1] and prose_sheet.tasks[1].quarantine
+  eq(prose_quarantine and prose_quarantine.reason, "unexecutable_check",
+    "prose in a later segment quarantines the sheet")
+  has(prose_quarantine and prose_quarantine.findings[1] and prose_quarantine.findings[1].message or "",
+    prose_check, "the finding cites the prose check verbatim")
 
   -- apply: the quarantined task is never moved to ready ---------------------
 
