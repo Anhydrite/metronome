@@ -120,6 +120,12 @@ end
 -- Files the task branch changes against its base. The three-dot range is what
 -- makes the answer about this branch: it compares the merge base to HEAD, not
 -- the base tree to the working tree.
+--
+-- The third return value is the structured diff git observed: one record per
+-- change, with the raw status letter and, for a rename/copy, its source and
+-- destination. An older or faked git module may only return the flat list, in
+-- which case every path is reported as a plain modification -- enough for the
+-- comparison, never enough to claim a move happened.
 function M.diff_files(worktree, base, opts)
   opts = type(opts) == "table" and opts or {}
   local ok, err = check_git(opts.git, "changed_files")
@@ -130,14 +136,20 @@ function M.diff_files(worktree, base, opts)
     return nil, "diff_files needs a worktree"
   end
 
-  local called, files, derr = pcall(opts.git.changed_files, worktree, base, { three_dot = true })
+  local called, files, derr, records = pcall(opts.git.changed_files, worktree, base, { three_dot = true })
   if not called then
     return nil, tostring(files)
   end
   if not files then
     return nil, derr or "cannot list changed files"
   end
-  return files
+  if type(records) ~= "table" then
+    records = {}
+    for _, path in ipairs(files) do
+      records[#records + 1] = { status = "M", path = path }
+    end
+  end
+  return files, nil, records
 end
 
 -- The human-readable diff summary that goes into the prompt and the report.
@@ -174,10 +186,54 @@ end
 
 -- Analysis -------------------------------------------------------------------
 
+-- One observed diff record as a short line: the status letter git reported and
+-- the path(s) involved. Quoting this instead of a generic sentence is what lets
+-- the implementer repair from the fact, not from a guess.
+local function format_record(record)
+  if type(record) ~= "table" then
+    return ""
+  end
+  local status = tostring(record.status or "?")
+  local kind = status:sub(1, 1)
+  if kind == "R" or kind == "C" then
+    return string.format("%s %s -> %s", status, tostring(record.from or ""), tostring(record.to or ""))
+  end
+  return string.format("%s %s", status, tostring(record.path or ""))
+end
+
+-- Index the observed records by every path they mention, so a lookup answers
+-- "what did git do to this path?" for a rename source and destination alike.
+local function index_records(records)
+  local index = {}
+  for _, record in ipairs(type(records) == "table" and records or {}) do
+    local text = format_record(record)
+    local kind = tostring(record.status or ""):sub(1, 1)
+    if kind == "R" or kind == "C" then
+      if is_non_empty(record.from) then
+        index[M.normalize_path(record.from)] = { record = record, text = text, role = "from" }
+      end
+      if is_non_empty(record.to) then
+        index[M.normalize_path(record.to)] = { record = record, text = text, role = "to" }
+      end
+    elseif is_non_empty(record.path) then
+      index[M.normalize_path(record.path)] = { record = record, text = text, role = "path" }
+    end
+  end
+  return index
+end
+
 -- Compare the sheet's declared files to the branch diff.
 --
 -- A task that declares nothing has nothing to compare: a sheet without files is
 -- a qualification problem, not a convergence one, so it passes here.
+--
+-- A rename is not a free pass. The declared path must still be accounted for:
+-- either the diff no longer moves it, or the sheet declares both the old and
+-- the new path (the move was intended, both ends are in scope). A declared path
+-- that the diff moved away but whose destination nobody declared is a loss and
+-- blocks with a finding that quotes the move; a plain deletion of a declared
+-- path blocks the same way. The comparison also carries the observed records so
+-- the repair prompt can cite them verbatim.
 function M.analyze(task, worktree, base, opts)
   opts = type(opts) == "table" and opts or {}
   task = type(task) == "table" and task or {}
@@ -187,7 +243,7 @@ function M.analyze(task, worktree, base, opts)
     return { ok = true, findings = {}, comparison = empty_comparison(), stat = "" }
   end
 
-  local changed, derr = M.diff_files(worktree, base, opts)
+  local changed, derr, records = M.diff_files(worktree, base, opts)
   if not changed then
     return nil, derr
   end
@@ -198,23 +254,97 @@ function M.analyze(task, worktree, base, opts)
   end
 
   local comparison = M.compare(declared, changed)
+  comparison.records = records or {}
+  local index = index_records(comparison.records)
+  comparison.observed = {}
+  for path, rec in pairs(index) do
+    comparison.observed[path] = rec.text
+  end
+
+  local declared_set = {}
+  for _, path in ipairs(comparison.declared) do
+    declared_set[path] = true
+  end
+
   local findings = {}
-  for _, path in ipairs(comparison.missing) do
-    findings[#findings + 1] = {
-      severity = "blocking",
-      rule = "missing_file",
-      message = "declared file " .. path .. " was not changed",
-      file = path,
-    }
+  local touched, missing = {}, {}
+  for _, path in ipairs(comparison.declared) do
+    local rec = index[path]
+    local rule, message, entry = nil, nil, nil
+    if not rec then
+      rule = "missing_file"
+      message = "declared file " .. path .. " was not changed"
+      entry = "no diff entry"
+    else
+      local record = rec.record
+      local kind = tostring(record.status or ""):sub(1, 1)
+      if (kind == "R" or kind == "C") and rec.role == "from" then
+        -- The declared path was moved away. That is only acceptable when the
+        -- destination is declared too; otherwise the declared path is lost.
+        if not declared_set[M.normalize_path(record.to)] then
+          rule = "moved_file"
+          message = "declared file " .. path .. " was moved to " ..
+            tostring(record.to) .. " (" .. rec.text ..
+            "); declare both the old and the new path, or restore it"
+          entry = rec.text
+        end
+      elseif kind == "D" then
+        rule = "deleted_file"
+        message = "declared file " .. path .. " was deleted (" .. rec.text ..
+          "); restore it or declare its replacement"
+        entry = rec.text
+      end
+    end
+
+    if rule then
+      missing[#missing + 1] = path
+      findings[#findings + 1] = {
+        severity = "blocking",
+        rule = rule,
+        message = message,
+        file = path,
+        entry = entry,
+      }
+    else
+      touched[#touched + 1] = path
+    end
   end
-  for _, path in ipairs(comparison.unexpected) do
-    findings[#findings + 1] = {
-      severity = "blocking",
-      rule = "unexpected_file",
-      message = "file " .. path .. " was changed but is not declared",
-      file = path,
-    }
+
+  local unexpected = {}
+  for _, path in ipairs(comparison.changed) do
+    if not declared_set[path] then
+      local rec = index[path]
+      local skip = false
+      local entry = "no diff entry"
+      local message = "file " .. path .. " was changed but is not declared"
+      if rec then
+        entry = rec.text
+        local kind = tostring(rec.record.status or ""):sub(1, 1)
+        if (kind == "R" or kind == "C") and rec.role == "to"
+          and declared_set[M.normalize_path(rec.record.from)] then
+          -- The declared source already reports this move; a second finding
+          -- for its destination would only repeat the same fact.
+          skip = true
+        elseif kind == "R" or kind == "C" then
+          message = message .. " (" .. rec.text .. ")"
+        end
+      end
+      if not skip then
+        unexpected[#unexpected + 1] = path
+        findings[#findings + 1] = {
+          severity = "blocking",
+          rule = "unexpected_file",
+          message = message,
+          file = path,
+          entry = entry,
+        }
+      end
+    end
   end
+
+  comparison.touched = touched
+  comparison.missing = missing
+  comparison.unexpected = unexpected
 
   return {
     ok = #findings == 0,
@@ -265,15 +395,40 @@ function M.prompt(task, sheet, analysis, opts)
   line("")
   line("## Missing (declared but unchanged)")
   line("")
-  bullets(out, comparison.missing or {}, function(path)
-    return "declared file " .. path .. " was not changed"
-  end, "- (none)")
+  local missing_findings, unexpected_findings = {}, {}
+  for _, finding in ipairs(type(analysis.findings) == "table" and analysis.findings or {}) do
+    if finding.rule == "missing_file" or finding.rule == "moved_file" or finding.rule == "deleted_file" then
+      missing_findings[#missing_findings + 1] = finding
+    elseif finding.rule == "unexpected_file" then
+      unexpected_findings[#unexpected_findings + 1] = finding
+    end
+  end
+  if #missing_findings > 0 then
+    for _, finding in ipairs(missing_findings) do
+      local suffix = ""
+      if finding.rule == "missing_file" then
+        suffix = " (observed: no diff entry)"
+      end
+      line("- " .. tostring(finding.message) .. suffix)
+    end
+  else
+    bullets(out, comparison.missing or {}, function(path)
+      return "declared file " .. path .. " was not changed"
+    end, "- (none)")
+  end
   line("")
   line("## Unexpected (changed but not declared)")
   line("")
-  bullets(out, comparison.unexpected or {}, function(path)
-    return "file " .. path .. " was changed but is not declared"
-  end, "- (none)")
+  if #unexpected_findings > 0 then
+    for _, finding in ipairs(unexpected_findings) do
+      local suffix = is_non_empty(finding.entry) and (" (observed: " .. finding.entry .. ")") or ""
+      line("- " .. tostring(finding.message) .. suffix)
+    end
+  else
+    bullets(out, comparison.unexpected or {}, function(path)
+      return "file " .. path .. " was changed but is not declared"
+    end, "- (none)")
+  end
   line("")
   line("## Diff stat")
   line("")
@@ -282,6 +437,17 @@ function M.prompt(task, sheet, analysis, opts)
     line(fence.wrap_output(stat, { label = tostring(task.id or "") }))
   else
     line(stat)
+  end
+  line("")
+  line("## Observed diff entries")
+  line("")
+  local records = type(comparison.records) == "table" and comparison.records or {}
+  if #records == 0 then
+    line("- (no structured diff entry)")
+  else
+    for _, record in ipairs(records) do
+      line("- " .. format_record(record))
+    end
   end
   line("")
   line("## What to do")
@@ -388,6 +554,7 @@ local function run_impl(opts)
     task_id = task.id,
     phase = "converge",
     prompt = prompt,
+    findings = analysis.findings,
     system = session_opts.system,
     model_spec = session_opts.model_spec,
     thinking = session_opts.thinking,
