@@ -93,9 +93,14 @@ E2E_RESULT="$E2E_DIR/result.txt"
 E2E_GH_STATE="$E2E_DIR/gh-state"
 E2E_GH_PR_LOG="$E2E_DIR/gh-prs.log"
 E2E_GH_CALL_LOG="$E2E_DIR/gh-calls.log"
-E2E_ERRFILE="${XDG_STATE_HOME:-$HOME/.local/state}/maki/metronome-e2e-error.txt"
+# The driver reports load/compile failures through maki's state dir. Pin
+# XDG_STATE_HOME inside the throwaway dir so two concurrent runs (or a stale
+# error from another harness) can never read or delete each other's file.
+XDG_STATE_HOME="$E2E_DIR/state-home"
+E2E_ERRFILE="$XDG_STATE_HOME/maki/metronome-e2e-error.txt"
 
-mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_TASKS" "$E2E_WORKTREES" "$E2E_RUNS" "$E2E_GH_STATE"
+mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_TASKS" "$E2E_WORKTREES" "$E2E_RUNS" \
+  "$E2E_GH_STATE" "$XDG_STATE_HOME/maki"
 : >"$E2E_GH_PR_LOG"
 : >"$E2E_GH_CALL_LOG"
 
@@ -110,13 +115,39 @@ pr_log="${E2E_GH_PR_LOG:?}"
 call_log="${E2E_GH_CALL_LOG:?}"
 mkdir -p "$state_dir"
 
+# `pr create` is called concurrently by every task, so the PR number and the
+# task id it is bound to must be allocated under one lock. Without it two
+# processes read the same `next`, reuse a number and overwrite `$n.task`, which
+# mis-attributes the merge journal and makes the run fail nondeterministically.
+lock=""
+release_lock() {
+  if [[ -n "$lock" ]]; then
+    rmdir "$lock" 2>/dev/null || true
+    lock=""
+  fi
+}
+trap release_lock EXIT
+
 case "$cmd" in
   "pr create")
+    task="$(basename "$PWD")"
+    tries=0
+    while ! mkdir "$state_dir/lock" 2>/dev/null; do
+      tries=$((tries + 1))
+      if (( tries > 5000 )); then
+        echo "fake gh: timed out waiting for the PR number lock" >&2
+        exit 1
+      fi
+      sleep 0.01
+    done
+    lock="$state_dir/lock"
     n="$(cat "$state_dir/next" 2>/dev/null || echo 1)"
     echo $((n + 1)) >"$state_dir/next"
-    task="$(basename "$PWD")"
+    # Persist number and owner together, atomically, before releasing the lock.
+    printf '%s' "$task" >"$state_dir/$n.task.tmp"
     printf 'OPEN' >"$state_dir/$n.state"
-    printf '%s' "$task" >"$state_dir/$n.task"
+    mv -f "$state_dir/$n.task.tmp" "$state_dir/$n.task"
+    release_lock
     echo "pr create $task #$n" >>"$call_log"
     echo "https://github.com/example/stress/pull/$n"
     ;;
@@ -153,6 +184,7 @@ git -C "$E2E_REPO" config user.name "Stress"
 
 export E2E_DIR E2E_REPO E2E_STATE E2E_TASKS E2E_WORKTREES E2E_RUNS
 export E2E_CONFIG E2E_RESULT E2E_GH_STATE E2E_GH_PR_LOG E2E_GH_CALL_LOG
+export XDG_STATE_HOME
 export E2E_STRESS_ROOT="$ROOT"
 export E2E_STRESS_TASKS="$TASKS"
 export E2E_STRESS_TIMEOUT="$TIMEOUT"
@@ -264,16 +296,35 @@ if ! grep -q '^PASS$' "$E2E_RESULT"; then
   exit 1
 fi
 
-# 4. The fake gh really pushed the merged work to the remote base.
-if ! git --git-dir="$E2E_REMOTE" show "main:check.sh" >/dev/null 2>&1; then
-  echo "FAIL: the remote main does not contain the base check script" >&2
+# 4. The fake gh really pushed the merged work to the remote base. `check.sh`
+#    alone is part of the green base and proves nothing, so assert a task-owned
+#    private file (the fixture only creates `tasks/tNN/files/NN.md`) landed.
+remote_tree="$(git --git-dir="$E2E_REMOTE" ls-tree -r --name-only main 2>/dev/null || true)"
+if [[ -z "$remote_tree" ]]; then
+  echo "FAIL: cannot read the remote main tree" >&2
   exit 1
 fi
+if ! grep -qE '^tasks/t[0-9][0-9]/files/[0-9]+\.md$' <<<"$remote_tree"; then
+  echo "FAIL: no task-owned private file landed on the remote main" >&2
+  exit 1
+fi
+# Count distinct merged tasks and distinct PR numbers as well as raw lines: the
+# same task listed twice, or two tasks sharing one number, must not pass.
 merged_prs="$(grep -c ' MERGED$' "$E2E_GH_PR_LOG" || true)"
+merged_tasks="$(awk '$NF == "MERGED" { print $3 }' "$E2E_GH_PR_LOG" | sort -u | wc -l | tr -d ' ')"
+merged_numbers="$(grep -oE '#[0-9]+' "$E2E_GH_PR_LOG" | sort -u | wc -l | tr -d ' ')"
 if [[ "$merged_prs" -lt "$TASKS" ]]; then
   echo "FAIL: the fake gh logged $merged_prs merged PRs, expected at least $TASKS" >&2
   exit 1
 fi
-echo "ok[remote]: $merged_prs merged PRs landed on the remote main"
+if [[ "$merged_tasks" -lt "$TASKS" ]]; then
+  echo "FAIL: the fake gh merged $merged_tasks distinct tasks, expected at least $TASKS" >&2
+  exit 1
+fi
+if [[ "$merged_numbers" -lt "$TASKS" ]]; then
+  echo "FAIL: the fake gh merged $merged_numbers distinct PR numbers, expected at least $TASKS" >&2
+  exit 1
+fi
+echo "ok[remote]: $merged_tasks merged tasks / $merged_numbers distinct PRs landed on the remote main"
 
 echo "PASS"
