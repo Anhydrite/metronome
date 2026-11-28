@@ -86,6 +86,20 @@ cat >"$TMP/acceptance-nonstring.json" <<'JSON'
 JSON
 reject acceptance-nonstring "$TMP/acceptance-nonstring.json" "acceptance"
 
+# unchanged_files is the counterpart of files: the files a task touches
+# conceptually but must NOT modify. A task carrying it is a valid task.
+cat >"$TMP/unchanged.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["src/export.ts"],"unchanged_files":["tests/checks_test.lua"],"checks":["c"]}
+JSON
+accept unchanged-files "$TMP/unchanged.json"
+
+# Every unchanged_files entry is a non-empty string: a number is drift on the
+# schema and the error must name the field.
+cat >"$TMP/unchanged-nonstring.json" <<'JSON'
+{"id":"T-20261114-a3f2","title":"x","status":"draft","files":["f"],"unchanged_files":["ok",42]}
+JSON
+reject unchanged-files-nonstring "$TMP/unchanged-nonstring.json" "unchanged_files"
+
 # An id that does not match the pattern is refused.
 cat >"$TMP/bad-id.json" <<'JSON'
 {"id":"bad","title":"x","status":"draft"}

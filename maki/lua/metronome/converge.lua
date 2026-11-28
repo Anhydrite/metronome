@@ -62,28 +62,47 @@ end
 
 -- Comparison -----------------------------------------------------------------
 
-function M.compare(declared, changed)
+-- Compare the diff against the three lists a sheet can carry:
+--   * `declared` (files) must have changed;
+--   * `unchanged` (unchanged_files) must NOT have changed: a change there is a
+--     named violation, not merely an unexpected file;
+--   * any other changed file is an unexpected change (scope creep).
+-- `overlap` records files that sit in both lists: a sheet contradiction that
+-- analyze blocks on its own.
+function M.compare(declared, changed, unchanged)
   local want = normalize_list(declared)
+  local keep = normalize_list(unchanged)
   local got = normalize_list(changed)
 
-  local in_declared, in_changed = {}, {}
+  local in_declared, in_changed, in_unchanged = {}, {}, {}
   for _, path in ipairs(want) do
     in_declared[path] = true
   end
   for _, path in ipairs(got) do
     in_changed[path] = true
   end
+  for _, path in ipairs(keep) do
+    in_unchanged[path] = true
+  end
 
-  local missing, unexpected, touched = {}, {}, {}
+  local missing, unexpected, touched, violations, overlap = {}, {}, {}, {}, {}
   for _, path in ipairs(want) do
     if in_changed[path] then
       touched[#touched + 1] = path
     else
       missing[#missing + 1] = path
     end
+    if in_unchanged[path] then
+      overlap[#overlap + 1] = path
+    end
+  end
+  for _, path in ipairs(keep) do
+    if in_changed[path] then
+      violations[#violations + 1] = path
+    end
   end
   for _, path in ipairs(got) do
-    if not in_declared[path] then
+    if not in_declared[path] and not in_unchanged[path] then
       unexpected[#unexpected + 1] = path
     end
   end
@@ -92,13 +111,19 @@ function M.compare(declared, changed)
     missing = missing,
     unexpected = unexpected,
     touched = touched,
+    violations = violations,
+    overlap = overlap,
     declared = want,
+    unchanged = keep,
     changed = got,
   }
 end
 
 local function empty_comparison()
-  return { missing = {}, unexpected = {}, touched = {}, declared = {}, changed = {} }
+  return {
+    missing = {}, unexpected = {}, touched = {}, violations = {}, overlap = {},
+    declared = {}, unchanged = {}, changed = {},
+  }
 end
 
 -- Diff -----------------------------------------------------------------------
@@ -174,7 +199,27 @@ end
 
 -- Analysis -------------------------------------------------------------------
 
--- Compare the sheet's declared files to the branch diff.
+-- The resolution a missing change invites. A sheet can contradict itself: a
+-- file declared in `files` whose acceptance requires it to stay unchanged. The
+-- message must name that contradiction and the two ways out, so a retry does
+-- not push the implementer to invent an edit the task forbids.
+local MISSING_RESOLUTION =
+  "if the task requires it to stay unchanged, move it to unchanged_files; otherwise change it"
+
+-- Typed causes and their remedies. The runtime persists `diagnosis`, so a
+-- convergence failure never falls back to `unknown`.
+local CONVERGENCE_CAUSES = {
+  missing = {
+    cause = "convergence_missing_change",
+    remedy = "change the declared file, or move it to unchanged_files if the task requires it to stay unchanged.",
+  },
+  unexpected = {
+    cause = "convergence_unexpected_change",
+    remedy = "revert the change to the file that must not be modified or is out of scope, or declare it in the sheet.",
+  },
+}
+
+-- Compare the sheet's declared files and unchanged files to the branch diff.
 --
 -- A task that declares nothing has nothing to compare: a sheet without files is
 -- a qualification problem, not a convergence one, so it passes here.
@@ -183,7 +228,8 @@ function M.analyze(task, worktree, base, opts)
   task = type(task) == "table" and task or {}
 
   local declared = type(task.files) == "table" and task.files or {}
-  if #normalize_list(declared) == 0 then
+  local unchanged = type(task.unchanged_files) == "table" and task.unchanged_files or {}
+  if #normalize_list(declared) == 0 and #normalize_list(unchanged) == 0 then
     return { ok = true, findings = {}, comparison = empty_comparison(), stat = "" }
   end
 
@@ -197,13 +243,21 @@ function M.analyze(task, worktree, base, opts)
     return nil, serr
   end
 
-  local comparison = M.compare(declared, changed)
+  local comparison = M.compare(declared, changed, unchanged)
   local findings = {}
   for _, path in ipairs(comparison.missing) do
     findings[#findings + 1] = {
       severity = "blocking",
       rule = "missing_file",
-      message = "declared file " .. path .. " was not changed",
+      message = "declared file " .. path .. " was not changed; " .. MISSING_RESOLUTION,
+      file = path,
+    }
+  end
+  for _, path in ipairs(comparison.violations) do
+    findings[#findings + 1] = {
+      severity = "blocking",
+      rule = "unchanged_file",
+      message = "file " .. path .. " is declared as a file that must not be modified",
       file = path,
     }
   end
@@ -215,12 +269,29 @@ function M.analyze(task, worktree, base, opts)
       file = path,
     }
   end
+  for _, path in ipairs(comparison.overlap) do
+    findings[#findings + 1] = {
+      severity = "blocking",
+      rule = "contradictory_file",
+      message = "file " .. path .. " is declared in both files and unchanged_files",
+      file = path,
+    }
+  end
+
+  local cause = nil
+  if #comparison.missing > 0 then
+    cause = CONVERGENCE_CAUSES.missing
+  elseif #comparison.violations > 0 or #comparison.unexpected > 0 or #comparison.overlap > 0 then
+    cause = CONVERGENCE_CAUSES.unexpected
+  end
 
   return {
     ok = #findings == 0,
     findings = findings,
     comparison = comparison,
     stat = stat,
+    cause = cause and cause.cause or nil,
+    remedy = cause and cause.remedy or nil,
   }
 end
 
@@ -263,10 +334,16 @@ function M.prompt(task, sheet, analysis, opts)
   line("")
   bullets(out, comparison.declared or {}, function(path) return path end, "- (none declared)")
   line("")
+  line("## Unchanged (must not be modified)")
+  line("")
+  bullets(out, comparison.unchanged or {}, function(path)
+    return "file " .. path .. " must not be modified"
+  end, "- (none)")
+  line("")
   line("## Missing (declared but unchanged)")
   line("")
   bullets(out, comparison.missing or {}, function(path)
-    return "declared file " .. path .. " was not changed"
+    return "declared file " .. path .. " was not changed; " .. MISSING_RESOLUTION
   end, "- (none)")
   line("")
   line("## Unexpected (changed but not declared)")
@@ -286,7 +363,8 @@ function M.prompt(task, sheet, analysis, opts)
   line("")
   line("## What to do")
   line("")
-  line("- Add the missing changes, or explain in your report why the file needs none.")
+  line("- Add the missing changes, or move the file to `unchanged_files` if the task requires it to stay unchanged.")
+  line("- Revert any change to a file listed as unchanged: those files must not be modified.")
   line("- Revert the unexpected changes, or stop and report why they are necessary.")
   line("- Stay inside the declared files: do not widen the scope on your own.")
   line("- Commit with a conventional message that says what changed and why.")
@@ -354,6 +432,46 @@ end
 
 -- Run ------------------------------------------------------------------------
 
+-- The typed diagnosis a failed convergence hands to the runtime. It always has
+-- a known cause and a remedy: never `unknown`.
+local function diagnosis_for(analysis)
+  if type(analysis) ~= "table" or analysis.ok then
+    return nil
+  end
+  local first = type(analysis.findings) == "table" and analysis.findings[1] or nil
+  local detail = first and (first.message or first.kind) or "diff does not match the sheet"
+  local cause = analysis.cause or CONVERGENCE_CAUSES.unexpected.cause
+  local remedy = analysis.remedy or CONVERGENCE_CAUSES.unexpected.remedy
+  return {
+    cause = cause,
+    message = detail,
+    remedy = remedy,
+    transient = true,
+    retryable = true,
+    remediable = true,
+  }
+end
+
+local function failed(analysis, extra)
+  local result = {
+    ok = false,
+    findings = analysis.findings,
+    comparison = analysis.comparison,
+    stat = analysis.stat,
+  }
+  local diagnosis = diagnosis_for(analysis)
+  if diagnosis then
+    result.cause = diagnosis.cause
+    result.remedy = diagnosis.remedy
+    result.diagnosis = diagnosis
+    result.error = "convergence failed: " .. tostring(diagnosis.message)
+  end
+  for key, value in pairs(extra or {}) do
+    result[key] = value
+  end
+  return result
+end
+
 local function run_impl(opts)
   local task = type(opts.task) == "table" and opts.task or {}
   local worktree = opts.worktree
@@ -371,12 +489,7 @@ local function run_impl(opts)
 
   -- Without a runner this is the dry run: report the findings and stop.
   if type(opts.runner) ~= "function" then
-    return {
-      ok = false,
-      findings = analysis.findings,
-      comparison = analysis.comparison,
-      stat = analysis.stat,
-    }
+    return failed(analysis)
   end
 
   local sheet = read_sheet(task, opts)
@@ -461,24 +574,26 @@ local function run_impl(opts)
     }
   end
 
-  -- A failed convergence must carry a reason. Without it the caller falls
-  -- back to "task failed" and the user never learns which file was missing or
-  -- out of scope.
-  local err = nil
-  if not after.ok then
-    local first = type(after.findings) == "table" and after.findings[1] or nil
-    local detail = first and (first.message or first.kind) or "diff does not match the sheet"
-    err = "convergence failed: " .. tostring(detail)
+  -- A failed convergence must carry a reason and a typed diagnosis. Without
+  -- them the caller falls back to "task failed"/"unknown" and the user never
+  -- learns which file was missing or out of scope.
+  if after.ok then
+    return {
+      ok = true,
+      findings = after.findings,
+      comparison = after.comparison,
+      stat = after.stat,
+      run = run,
+      sha = sha,
+    }
   end
-  return {
-    ok = after.ok,
-    error = err,
-    findings = after.findings,
-    comparison = after.comparison,
-    stat = after.stat,
+  local first = type(after.findings) == "table" and after.findings[1] or nil
+  local detail = first and (first.message or first.kind) or "diff does not match the sheet"
+  return failed(after, {
+    error = "convergence failed: " .. tostring(detail),
     run = run,
     sha = sha,
-  }
+  })
 end
 
 -- A turn is a chain of injected calls; any one of them could raise. The
@@ -541,6 +656,9 @@ function M.gate(state, root, opts)
     at = opts.now or now_iso(),
     task_id = task_id,
     ok = result.ok,
+    cause = result.cause,
+    remedy = result.remedy,
+    diagnosis = result.diagnosis,
     findings = result.findings or {},
     comparison = result.comparison or empty_comparison(),
     stat = result.stat or "",

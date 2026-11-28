@@ -84,6 +84,18 @@ local function dedupe_sorted(list)
   return out
 end
 
+local function unique_ordered(list)
+  local seen = {}
+  local out = {}
+  for _, item in ipairs(list) do
+    if not seen[item] then
+      seen[item] = true
+      out[#out + 1] = item
+    end
+  end
+  return out
+end
+
 local function intersection(a, b)
   local set = {}
   for _, item in ipairs(a) do
@@ -292,6 +304,7 @@ function M.analyze(tasks, opts)
   local ids = {}
   local titles = {}
   local filesets = {}
+  local unchangedsets = {}
   local checksets = {}
   local keys = {}
   local dep_map = {}
@@ -305,6 +318,7 @@ function M.analyze(tasks, opts)
     id_set[id] = true
     titles[i] = M.normalize_title(task.title)
     filesets[i] = dedupe_sorted(string_list(task.files))
+    unchangedsets[i] = dedupe_sorted(string_list(task.unchanged_files))
     checksets[i] = string_list(task.checks)
     keys[i] = table.concat(filesets[i], ",")
     dep_map[id] = string_list(task.depends_on)
@@ -536,6 +550,25 @@ function M.analyze(tasks, opts)
           end
         end
       end
+    end
+  end
+
+  -- file_in_both_lists: the sheet contradicts itself. `files` is what the
+  -- branch must change; `unchanged_files` is what it must leave alone. A path
+  -- in both lists can never satisfy the contract: converge either reports a
+  -- missing change or an unexpected one. Report every duplicated path
+  -- separately so the operator sees each contradiction by name.
+  for i = 1, #ids do
+    for _, file in ipairs(intersection(filesets[i], unchangedsets[i])) do
+      findings[#findings + 1] = {
+        severity = "blocking",
+        rule = "file_in_both_lists",
+        message = string.format(
+          "task %s declares %s in both files and unchanged_files; a file can only be declared in one of the two lists",
+          ids[i], file
+        ),
+        tasks = { ids[i] },
+      }
     end
   end
 
@@ -1111,6 +1144,10 @@ local function input_fingerprint(tasks, tasks_dir, extra)
       tostring(task.title or ""),
       tostring(task.base_ref or ""),
       table.concat(dedupe_sorted(string_list(task.files)), ","),
+      -- `unchanged_files` decides whether `file_in_both_lists` fires: a sheet
+      -- that gains or alters an entry without touching files/acceptance/sheet
+      -- text must miss the cache, not replay a now-stale clean finding list.
+      table.concat(dedupe_sorted(string_list(task.unchanged_files)), ","),
       table.concat(string_list(task.checks), "\1"),
       table.concat(string_list(task.acceptance), "\1"),
       table.concat(dedupe_sorted(string_list(task.depends_on)), ","),
@@ -1160,6 +1197,115 @@ local function unresolved_dependency(task, known_ids)
     end
   end
   return nil
+end
+
+-- True when `line` names `path` as a whole token: the match must not be glued
+-- to a path character on either side, or `src/a.lua` would match inside
+-- `src/a.lua.bak` or `tests/src/a.lua`. The basename is deliberately not
+-- accepted: `tests/a.lua` must not stand in for `src/a.lua`.
+local function line_names_path(line, path)
+  local plain = path:match("^%s*(.-)%s*$") or path
+  if plain == "" then
+    return false
+  end
+  local start = 1
+  while true do
+    local first, last = line:find(plain, start, true)
+    if not first then
+      return false
+    end
+    local before = first > 1 and line:sub(first - 1, first - 1) or nil
+    local after = last < #line and line:sub(last + 1, last + 1) or nil
+    if not (before and before:match("[%w_./%-]"))
+      and not (after and after:match("[%w_./%-]")) then
+      return true
+    end
+    start = first + 1
+  end
+end
+
+-- True when one acceptance line names `path` and declares it unchanged. The
+-- match is deterministic on purpose: only the words "unchanged" or "not
+-- modified" on the same line as the exact path let the gate move a
+-- contradictory entry; any other wording stays ambiguous and blocks.
+local function acceptance_marks_unchanged(acceptance, path)
+  local wanted = path:lower()
+  for _, line in ipairs(string_list(acceptance)) do
+    local lower = line:lower()
+    if line_names_path(lower, wanted)
+      and (lower:find("unchanged", 1, true) ~= nil
+        or lower:find("not modified", 1, true) ~= nil) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Move the unambiguous half of a `files` / `unchanged_files` contradiction.
+-- Returns a description of the move when the task was patched, nil when there
+-- is nothing certain to do, or (nil, err) on a state failure. The patch is a
+-- single `field` event carrying both lists, so the journal names the old and
+-- the new one; the overlap is gone afterwards, which makes it idempotent.
+local function relocate_contradictions(state, root, task)
+  local files = unique_ordered(string_list(task.files))
+  local unchanged = unique_ordered(string_list(task.unchanged_files))
+  local overlap = intersection(files, unchanged)
+  if #overlap == 0 then
+    return nil
+  end
+
+  local move = {}
+  for _, path in ipairs(overlap) do
+    if acceptance_marks_unchanged(task.acceptance, path) then
+      move[#move + 1] = path
+    end
+  end
+  if #move == 0 then
+    return nil
+  end
+
+  local move_set = {}
+  for _, path in ipairs(move) do
+    move_set[path] = true
+  end
+  local new_files = {}
+  for _, path in ipairs(files) do
+    if not move_set[path] then
+      new_files[#new_files + 1] = path
+    end
+  end
+  -- Moving the last changed file would leave the sheet with nothing to change:
+  -- that is an empty_files problem, not an unambiguous relocation.
+  if #new_files == 0 then
+    return nil
+  end
+
+  local new_unchanged = unique_ordered(unchanged)
+  for _, path in ipairs(move) do
+    new_unchanged[#new_unchanged + 1] = path
+  end
+  new_unchanged = unique_ordered(new_unchanged)
+
+  local wrote_ok, wrote, write_err = pcall(state.set_fields, root, task.id, {
+    files = new_files,
+    unchanged_files = new_unchanged,
+  })
+  if not wrote_ok then
+    return nil, "cannot relocate contradictory files of " .. tostring(task.id)
+      .. ": " .. tostring(wrote)
+  end
+  if not wrote then
+    return nil, write_err
+  end
+
+  task.files = new_files
+  task.unchanged_files = new_unchanged
+  return {
+    id = task.id,
+    files = move,
+    from = "files",
+    to = "unchanged_files",
+  }
 end
 
 -- The `qualifying -> ready` gate, decided per task.
@@ -1229,7 +1375,7 @@ function M.gate(state, root, opts)
 
   if #selected == 0 then
     return { ok = true, verdict = "ok", findings = {}, tasks = {}, quarantined = {},
-      blocked = {}, demoted = {} }
+      blocked = {}, demoted = {}, relocated = {} }
   end
 
   local selected_by_id = {}
@@ -1240,6 +1386,27 @@ function M.gate(state, root, opts)
     selected_by_id[id] = task
   end
   table.sort(selected_ids)
+
+  -- Auto-resolve the contradictions the acceptance makes unambiguous before
+  -- the analyzer sees them. A path the acceptance explicitly calls changed is
+  -- contradicted; a path it explicitly calls unchanged belongs in
+  -- `unchanged_files`. Everything else is left for `file_in_both_lists` to
+  -- block with the contradiction and its resolution named.
+  local relocated = {}
+  if type(state.set_fields) == "function" then
+    for _, id in ipairs(selected_ids) do
+      local task = selected_by_id[id]
+      if all[id] ~= nil and type(task) == "table" then
+        local moved, move_err = relocate_contradictions(state, root, task)
+        if move_err then
+          return nil, move_err
+        end
+        if moved then
+          relocated[#relocated + 1] = moved
+        end
+      end
+    end
+  end
 
   -- Everything outside the sheets that can change a finding: the known ids, the
   -- declared files' existence, and the semantic prompt's intention/repo/ref.
@@ -1540,6 +1707,7 @@ function M.gate(state, root, opts)
     quarantined = quarantined,
     blocked = blocked,
     demoted = demoted,
+    relocated = relocated,
     cached = cache_hit,
   }
 end

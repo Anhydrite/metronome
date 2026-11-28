@@ -278,6 +278,42 @@ return function()
   eq(detailed and detailed.tasks[1].intent, "detail of the work", "intent keeps the qualifier's detail")
   eq(detailed and detailed.tasks[1].origin, "the ask", "origin stays the user's ask")
 
+  -- unchanged_files: the optional counterpart of files ---------------------
+  --
+  -- A file the acceptance requires to stay untouched must travel in
+  -- unchanged_files, not files: converge blocks a declared file that the
+  -- branch does not modify, so normalize must carry the field verbatim.
+
+  local kept_unchanged = q.normalize({
+    tasks = {
+      { title = "keep", files = { "a.lua" }, unchanged_files = { "  b.lua  " }, checks = { "c" } },
+    },
+  })
+  eq(kept_unchanged and kept_unchanged.tasks[1].unchanged_files[1], "b.lua",
+    "unchanged_files is kept and trimmed")
+
+  local empty_unchanged = q.normalize({
+    tasks = { { title = "t", files = { "a" }, checks = { "c" }, unchanged_files = {} } },
+  })
+  eq(empty_unchanged and empty_unchanged.tasks[1].unchanged_files, nil,
+    "an empty unchanged_files list is omitted, never stored as {}")
+
+  local not_array, not_array_err = q.normalize({
+    tasks = { { title = "t", files = { "a" }, checks = { "c" }, unchanged_files = "b.lua" } },
+  })
+  eq(not_array, nil, "a non-array unchanged_files returns nil")
+  eq(not_array_err ~= nil
+    and not_array_err:find("task 1: unchanged_files must be an array of non-empty strings", 1, true) ~= nil,
+    true, "a non-array unchanged_files names the task and the field")
+
+  local not_string, not_string_err = q.normalize({
+    tasks = { { title = "t", files = { "a" }, checks = { "c" }, unchanged_files = { "ok", 42 } } },
+  })
+  eq(not_string, nil, "a non-string unchanged_files element returns nil")
+  eq(not_string_err ~= nil
+    and not_string_err:find("task 1: unchanged_files must be an array of non-empty strings", 1, true) ~= nil,
+    true, "a non-string unchanged_files element names the task and the field")
+
   local notasks, notaskserr = q.normalize({ tasks = {} })
   eq(notasks, nil, "empty tasks returns nil")
   eq(notaskserr ~= nil, true, "empty tasks explains itself")
@@ -364,6 +400,7 @@ return function()
         files = { "src/app.js" },
         checks = { "npm test" },
         acceptance = { "the first task works" },
+        unchanged_files = { "tests/app_test.js" },
         questions = { { id = "q1", text = "Which auth?" } },
       },
       {
@@ -419,6 +456,15 @@ return function()
   -- The initial sheet is exactly what the one renderer produces from the
   -- persisted projection, which is what makes a later rewrite byte-identical.
   eq(sheet1, q.sheet_markdown(loaded.tasks[id1]), "the initial sheet comes from sheet_markdown")
+  eq(
+    loaded.tasks[id1] and loaded.tasks[id1].unchanged_files and loaded.tasks[id1].unchanged_files[1],
+    "tests/app_test.js",
+    "apply persists unchanged_files on the record"
+  )
+  has(sheet1 or "", "- Unchanged (must not be modified): tests/app_test.js",
+    "the initial sheet renders unchanged_files")
+  eq(loaded.tasks[id2] and loaded.tasks[id2].unchanged_files, nil,
+    "a task without unchanged_files gets no key")
 
   -- sheet_markdown renders an answered question under its question line -----
 
@@ -444,6 +490,28 @@ return function()
   has(answered_sheet, "- q2: Which database?", "an unanswered question is rendered alone")
   has(answered_sheet, "  - Réponse (unknown): eu-west",
     "a missing answered_at gets a stable fallback instead of dropping the answer")
+
+  -- sheet_markdown renders unchanged_files right next to Files -------------
+
+  local unchanged_sheet = q.sheet_markdown({
+    id = "T-20261123-0002",
+    title = "Keeps a test untouched",
+    files = { "checks.lua" },
+    unchanged_files = { "tests/checks_test.lua" },
+    checks = { "c" },
+  })
+  has(unchanged_sheet, "- Files: checks.lua", "the sheet keeps the Files line")
+  has(unchanged_sheet, "- Unchanged (must not be modified): tests/checks_test.lua",
+    "the sheet renders unchanged_files next to Files")
+
+  local plain_sheet = q.sheet_markdown({
+    id = "T-20261123-0003",
+    title = "Plain",
+    files = { "a" },
+    checks = { "c" },
+  })
+  eq(plain_sheet:find("Unchanged", 1, true), nil,
+    "an empty unchanged_files list renders no Unchanged line")
 
   -- apply then answer: the rewrite goes through sheet_markdown too ---------
 
@@ -630,6 +698,8 @@ return function()
   for _, c in ipairs(epic_task and epic_task.checks or {}) do epic_checks[c] = true end
   eq(epic_checks["npm test"], true, "the epic checks are the union of the subtask checks")
   eq(epic_checks["npm run lint"], true, "the epic checks include every subtask check")
+  eq(epic_task and epic_task.unchanged_files and epic_task.unchanged_files[1], "tests/app_test.js",
+    "the epic carries the union of the subtask unchanged_files")
 
   local epic_sheet = maki.fs.read(maki.fs.joinpath(epic_root, "tasks", tostring(epic_task and epic_task.id) .. ".md"))
   eq(type(epic_sheet), "string", "the epic has a sheet")
