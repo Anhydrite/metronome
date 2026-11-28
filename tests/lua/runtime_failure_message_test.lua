@@ -502,9 +502,11 @@ return function()
     eq(reason:find("no error details", 1, true), nil,
       "the red-verify reason is not the generic text")
 
-    -- `recover.describe` bounds the journaled line to one 160-char message, so
-    -- a deep state root can clip the tail of the path there. The persisted
-    -- typed failure is where the full, openable path survives.
+    -- `recover.describe` bounds the journaled line to one 160-char message, and
+    -- this root is deep enough that the path would be clipped. The runtime
+    -- appends a clipped path whole, so the reason a human opens names a file
+    -- they can actually read -- not a prefix that cannot be opened.
+    has(reason, cited, "the journaled reason names the full, openable report path")
     has(tasks.T1.failure and tasks.T1.failure.message, cited,
       "the persisted failure message names the full report path")
     has(tasks.T1.failure and tasks.T1.failure.remedy, cited,

@@ -954,19 +954,41 @@ function M.new(deps)
 
   -- The failure a red verdict returns. The error keeps the "checks failed"
   -- wording `recover` classifies as `checks_failed` and cites the report's real
-  -- path; the diagnosis carries the same path in its remedy, so
+  -- path; the diagnosis carries the same path in its message and its remedy, so
   -- `recover.describe` names a file that exists instead of the generic "read
-  -- the checks report" sentence. When the write itself failed, no path is
-  -- cited: the message says the report could not be written.
-  local function red_checks_failure(kind, result, report_path, report_err)
+  -- the checks report" sentence.
+  --
+  -- `describe` bounds its message at 160 chars, and a deep state root can push
+  -- the path past that bound: the diagnosis message therefore puts the path
+  -- right after a short head ("checks failed; report: <path>"), so as much of
+  -- it as possible survives the journal's rendering (see `describe_failure`,
+  -- which appends a clipped path whole). When the write itself failed, no path
+  -- is cited: the message says so and the remedy points at the journal and the
+  -- run transcript instead of a report that was never written.
+  local function red_checks_failure(kind, result, report_path, report_err, where)
     local cause = type(result) == "table" and is_non_empty(result.error) and result.error or nil
     if cause == kind or cause == "checks failed" then
       cause = nil
     end
     local head = kind .. (cause and (" (" .. cause .. ")") or "")
     if not is_non_empty(report_path) then
+      where = type(where) == "table" and where or {}
+      local error_text = head .. "; the checks report could not be written: " .. tostring(report_err)
       return {
-        error = head .. "; the checks report could not be written: " .. tostring(report_err),
+        error = error_text,
+        diagnosis = {
+          cause = "checks_failed",
+          message = error_text,
+          -- The journal and the transcript come first: `describe` caps the
+          -- remedy at 160 chars, and those are the artefacts that still exist.
+          remedy = "the checks report could not be written; read the journal at "
+            .. tostring(where.journal or "the state journal")
+            .. " and the run transcript under " .. tostring(where.runs or "the runs directory")
+            .. " instead, then fix the failing checks (" .. tostring(report_err) .. ").",
+          transient = false,
+          retryable = false,
+          remediable = true,
+        },
       }
     end
     local error_text = head .. ": read the checks report at " .. report_path
@@ -975,7 +997,9 @@ function M.new(deps)
       checks_report = report_path,
       diagnosis = {
         cause = "checks_failed",
-        message = error_text,
+        -- The short head keeps the path as early as `describe` allows.
+        message = kind .. "; report: " .. report_path,
+        checks_report = report_path,
         remedy = "read the checks report at " .. report_path
           .. " and fix the failing checks; the last checkpoint is still available.",
         transient = false,
@@ -1434,7 +1458,10 @@ function M.new(deps)
         -- The epic has no verify phase, so the report the deploy guard and the
         -- operator read is written here, before the failure can cite it.
         local report_path, report_err = write_checks_report(paths.root, task_id, cres)
-        local fields = red_checks_failure("post-merge checks failed", cres, report_path, report_err)
+        local fields = red_checks_failure("post-merge checks failed", cres, report_path, report_err, {
+          journal = fs.joinpath(paths.root, "state.jsonl"),
+          runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+        })
         return {
           ok = false,
           error = fields.error,
@@ -1728,7 +1755,10 @@ function M.new(deps)
         local result = type(verified) == "table" and verified
           or { ok = false, error = "checks failed" }
         local report_path, report_err = write_checks_report(paths.root, task_id, result)
-        local fields = red_checks_failure("checks failed", result, report_path, report_err)
+        local fields = red_checks_failure("checks failed", result, report_path, report_err, {
+          journal = fs.joinpath(paths.root, "state.jsonl"),
+          runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+        })
         return nil, {
           ok = false,
           phase = "verify",
@@ -2349,6 +2379,19 @@ function M.new(deps)
     return text
   end
 
+  -- `recover.describe` caps its message and remedy at 160 chars each, and a
+  -- deep state root can push a report path past that bound. The journaled
+  -- reason is what a human opens later, so when the rendered line lost the
+  -- path, append it whole: a reason that cites a clipped path is a dead end,
+  -- the very defect this report exists to remove.
+  local function reason_with_report(line, failure)
+    local report = type(failure) == "table" and failure.checks_report or nil
+    if is_non_empty(report) and not line:find(report, 1, true) then
+      line = line .. " — report: " .. report
+    end
+    return line
+  end
+
   -- One line that names the cause, the remedy and what happens next, so a log
   -- line or a notification is actionable without reading the transcript.
   -- `recover.describe` is the authority: it normalises the message and bounds
@@ -2371,7 +2414,7 @@ function M.new(deps)
             line = line .. " — effective: " .. effective
           end
         end
-        return line
+        return reason_with_report(line, failure)
       end
     end
     local action
@@ -2390,13 +2433,13 @@ function M.new(deps)
     if remedy == "" then
       remedy = "inspect the transcript"
     end
-    return string.format("%s: %s — remedy: %s — %s (attempt %s/%s)",
+    return reason_with_report(string.format("%s: %s — remedy: %s — %s (attempt %s/%s)",
       tostring(failure.cause or "unknown"),
       message,
       remedy,
       action,
       tostring(failure.attempts or 0),
-      tostring(decision.max_attempts or "?"))
+      tostring(decision.max_attempts or "?")), failure)
   end
 
   -- A step may hand back its own diagnosis: a fetch failure is a network or
@@ -2410,6 +2453,11 @@ function M.new(deps)
     failure.cause = diagnosis.cause or failure.cause
     failure.message = diagnosis.message or failure.message
     failure.remedy = diagnosis.remedy or failure.remedy
+    -- A diagnosis may cite an artefact the failure wrote (the checks report).
+    -- Carried on the record so the journaled reason can name its real path.
+    if is_non_empty(diagnosis.checks_report) then
+      failure.checks_report = diagnosis.checks_report
+    end
     failure.transient = diagnosis.transient == true
     failure.retryable = diagnosis.retryable == true
     failure.remediable = diagnosis.remediable ~= false

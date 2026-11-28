@@ -347,6 +347,19 @@ return function()
     has(result and result.error, "EACCES", "the failure names the write error")
     eq(maki.fs.read(maki.fs.joinpath(rt_root, "checks", broken_id .. ".json")), nil,
       "no report is left behind when the write fails")
+
+    -- The remedy must not send the operator to a report this branch just said
+    -- it could not write: it points at the artefacts that still exist.
+    local failure = tasks[broken_id].failure
+    eq(type(failure), "table", "the write failure persists a typed failure")
+    local rendered = recover_mod.describe(failure)
+    has(rendered, "could not be written", "the remedy says the report could not be written")
+    has(rendered, maki.fs.joinpath(rt_root, "state.jsonl"),
+      "the remedy points at the journal instead")
+    eq(rendered:find("read the checks report at", 1, true), nil,
+      "the remedy never sends the operator to a report that was not written")
+    eq(rendered:find("read the checks report and fix the code", 1, true), nil,
+      "the remedy is not the generic sentence")
   end
 
   -- (b) A red post-merge epic check writes its report too --------------------
