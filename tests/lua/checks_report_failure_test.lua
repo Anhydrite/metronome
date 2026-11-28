@@ -415,5 +415,73 @@ return function()
       "recover.describe renders the epic report path")
   end
 
+  -- (c) The same on a first-time epic merge whose base lands red --------------
+  --
+  -- `merge.run` runs the post-merge checks itself and returns the red result
+  -- without a conflict to reconcile; the epic runtime used to hand that result
+  -- straight back, so no report was written and the cited path did not exist.
+  do
+    local fresh_id = "T-20261128-epicfresh"
+    local tasks = {
+      [fresh_id] = {
+        id = fresh_id,
+        kind = "epic",
+        status = "ready",
+        title = "epic",
+        branch = "metronome/epic/fresh",
+        base_ref = "main",
+        checks = { "false" },
+      },
+    }
+    local state = fake_state(tasks)
+    local red_checks = {
+      ok = false,
+      ran = 1,
+      results = { { command = "false", code = 3, ok = false, stdout = "", stderr = "red" } },
+      failed = { { command = "false", code = 3, ok = false, stdout = "", stderr = "red" } },
+    }
+    local env = {
+      state = state,
+      task_id = fresh_id,
+      checks = { verify = function() return { ok = true } end, write_report = checks.write_report },
+      merge = {
+        run = function()
+          -- `merge.run` runs the checks and fails the task with a bare reason;
+          -- the runtime must add the report path to the failure it records.
+          state.transition(rt_root, fresh_id, "failed", { phase = "merge" })
+          return {
+            ok = false,
+            error = "post-merge checks failed",
+            checks = red_checks,
+            merge = { method = "squash" },
+          }
+        end,
+      },
+    }
+    local result = drive(env)
+    eq(type(result), "table", "a red first-time epic merge returns a result")
+
+    local cited = maki.fs.joinpath(rt_root, "checks", fresh_id .. ".json")
+    eq(result and result.ok, false, "a red first-time epic merge fails the epic")
+    eq(result and result.checks_report, cited,
+      "the first-time epic failure carries the report path")
+    eq(maki.fs.read(cited) ~= nil, true, "the first-time epic report exists at the cited path")
+    has(result and result.error, "post-merge checks failed",
+      "the first-time epic failure says what happened")
+    has(result and result.error, "read the checks report at " .. cited,
+      "the first-time epic failure cites the report's real path")
+
+    local decoded_ok, decoded = pcall(maki.json.decode, maki.fs.read(cited))
+    eq(decoded_ok, true, "the first-time epic report is valid JSON")
+    eq(decoded and decoded.ok, false, "the first-time epic report records ok=false")
+    eq(decoded and decoded.path, cited, "the first-time epic report cites its own path")
+    eq(decoded and decoded.results and decoded.results[1] and decoded.results[1].code, 3,
+      "the first-time epic report keeps the non-zero exit code")
+
+    has(journal_reason(state), cited, "the first-time epic journaled reason contains the report path")
+    has(recover_mod.describe(tasks[fresh_id].failure), cited,
+      "recover.describe renders the first-time epic report path")
+  end
+
   rmtree(rt_root)
 end

@@ -1203,6 +1203,31 @@ function M.new(deps)
               epic = true,
             }
           end
+          -- A first-time epic merge whose post-merge checks are red lands here:
+          -- `merge.run` ran the checks and handed back the red result without a
+          -- conflict to reconcile. The epic has no verify phase, so this is the
+          -- only place the report can be written, and it must happen before
+          -- the failure can cite it. `merge.fail_task` has already moved the
+          -- task to failed with a bare reason; the runtime re-synthesizes that
+          -- reason from the diagnosis, so it names the same path.
+          if merged.error == "post-merge checks failed" and type(merged.checks) == "table" then
+            local report_path, report_err = write_checks_report(paths.root, task_id, merged.checks)
+            local fields = red_checks_failure("post-merge checks failed", merged.checks,
+              report_path, report_err, {
+                journal = fs.joinpath(paths.root, "state.jsonl"),
+                runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+              })
+            return {
+              ok = false,
+              error = fields.error,
+              rebase = merged.rebase,
+              merge = merged.merge,
+              branch_cleanup = merged.branch_cleanup,
+              checks = merged.checks,
+              checks_report = fields.checks_report,
+              diagnosis = fields.diagnosis,
+            }
+          end
           return merged
         end
 
