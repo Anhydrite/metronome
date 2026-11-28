@@ -1,0 +1,185 @@
+{
+  "base": "HEAD",
+  "tasks": [
+    {
+      "id": "T01",
+      "branch": "stress16/T01",
+      "marker": "METRONOME_STRESS_T01",
+      "markers": ["METRONOME_STRESS_T01"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T01 shared a line"],
+        "exclusive/T01.txt": ["METRONOME_STRESS_T01 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T02",
+      "branch": "stress16/T02",
+      "marker": "METRONOME_STRESS_T02",
+      "markers": ["METRONOME_STRESS_T02"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T02 shared a line"],
+        "exclusive/T02.txt": ["METRONOME_STRESS_T02 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T03",
+      "branch": "stress16/T03",
+      "marker": "METRONOME_STRESS_T03",
+      "markers": ["METRONOME_STRESS_T03"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T03 shared a line"],
+        "exclusive/T03.txt": ["METRONOME_STRESS_T03 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T04",
+      "branch": "stress16/T04",
+      "marker": "METRONOME_STRESS_T04",
+      "markers": ["METRONOME_STRESS_T04"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T04 shared a line"],
+        "exclusive/T04.txt": ["METRONOME_STRESS_T04 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T05",
+      "branch": "stress16/T05",
+      "marker": "METRONOME_STRESS_T05",
+      "markers": ["METRONOME_STRESS_T05"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T05 shared a line"],
+        "shared/b.txt": ["METRONOME_STRESS_T05 shared b line"],
+        "exclusive/T05.txt": ["METRONOME_STRESS_T05 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T06",
+      "branch": "stress16/T06",
+      "marker": "METRONOME_STRESS_T06",
+      "markers": ["METRONOME_STRESS_T06"],
+      "files": {
+        "shared/a.txt": ["METRONOME_STRESS_T06 shared a line"],
+        "shared/b.txt": ["METRONOME_STRESS_T06 shared b line"],
+        "exclusive/T06.txt": ["METRONOME_STRESS_T06 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T07",
+      "branch": "stress16/T07",
+      "marker": "METRONOME_STRESS_T07",
+      "markers": ["METRONOME_STRESS_T07"],
+      "files": {
+        "shared/b.txt": ["METRONOME_STRESS_T07 shared b line"],
+        "exclusive/T07.txt": ["METRONOME_STRESS_T07 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T08",
+      "branch": "stress16/T08",
+      "marker": "METRONOME_STRESS_T08",
+      "markers": ["METRONOME_STRESS_T08"],
+      "files": {
+        "shared/b.txt": ["METRONOME_STRESS_T08 shared b line"],
+        "exclusive/T08.txt": ["METRONOME_STRESS_T08 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T09",
+      "branch": "stress16/T09",
+      "marker": "METRONOME_STRESS_T09",
+      "markers": ["METRONOME_STRESS_T09"],
+      "files": {
+        "shared/b.txt": ["METRONOME_STRESS_T09 shared b line"],
+        "exclusive/T09.txt": ["METRONOME_STRESS_T09 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T10",
+      "branch": "stress16/T10",
+      "marker": "METRONOME_STRESS_T10",
+      "markers": ["METRONOME_STRESS_T10"],
+      "files": {
+        "shared/b.txt": ["METRONOME_STRESS_T10 shared b line"],
+        "shared/c.txt": ["METRONOME_STRESS_T10 shared c line"],
+        "exclusive/T10.txt": ["METRONOME_STRESS_T10 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T11",
+      "branch": "stress16/T11",
+      "marker": "METRONOME_STRESS_T11",
+      "markers": ["METRONOME_STRESS_T11"],
+      "files": {
+        "shared/b.txt": ["METRONOME_STRESS_T11 shared b line"],
+        "shared/c.txt": ["METRONOME_STRESS_T11 shared c line"],
+        "exclusive/T11.txt": ["METRONOME_STRESS_T11 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T12",
+      "branch": "stress16/T12",
+      "marker": "METRONOME_STRESS_T12",
+      "markers": ["METRONOME_STRESS_T12"],
+      "files": {
+        "shared/c.txt": ["METRONOME_STRESS_T12 shared c line"],
+        "exclusive/T12.txt": ["METRONOME_STRESS_T12 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T13",
+      "branch": "stress16/T13",
+      "marker": "METRONOME_STRESS_T13",
+      "markers": ["METRONOME_STRESS_T13"],
+      "files": {
+        "shared/c.txt": ["METRONOME_STRESS_T13 shared c line"],
+        "exclusive/T13.txt": ["METRONOME_STRESS_T13 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T14",
+      "branch": "stress16/T14",
+      "marker": "METRONOME_STRESS_T14",
+      "markers": ["METRONOME_STRESS_T14"],
+      "files": {
+        "shared/c.txt": ["METRONOME_STRESS_T14 shared c line"],
+        "exclusive/T14.txt": ["METRONOME_STRESS_T14 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T15",
+      "branch": "stress16/T15",
+      "marker": "METRONOME_STRESS_T15",
+      "markers": ["METRONOME_STRESS_T15"],
+      "files": {
+        "shared/c.txt": ["METRONOME_STRESS_T15 shared c line"],
+        "exclusive/T15.txt": ["METRONOME_STRESS_T15 exclusive line"]
+      },
+      "deletes": []
+    },
+    {
+      "id": "T16",
+      "branch": "stress16/T16",
+      "marker": "METRONOME_STRESS_T16",
+      "markers": ["METRONOME_STRESS_T16"],
+      "files": {
+        "shared/c.txt": ["METRONOME_STRESS_T16 shared c line"],
+        "exclusive/T16.txt": ["METRONOME_STRESS_T16 exclusive line"]
+      },
+      "deletes": []
+    }
+  ]
+}

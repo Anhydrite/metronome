@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# Contract check for the 16-task loss stress scenario (T-20261128-0009).
+#
+# `tests/stress16/plan.json` is the shared data contract between the loss
+# verifier (`tests/loss_verify.py`) and the real-run driver. This script proves
+# the contract is sound AND that a mutated plan is refused:
+#
+#   1. the delivered plan satisfies the contract:
+#        - exactly 16 tasks, ids T01..T16, all distinct;
+#        - one non-empty marker per task, `METRONOME_STRESS_<id>`, all distinct;
+#        - every added line of every file carries its task's marker;
+#        - every task owns `exclusive/<id>.txt` and no two share one;
+#        - at least 3 shared files are each touched by >= 3 different tasks.
+#   2. `loss_verify.py` accepts the plan against a throwaway fixture tree that
+#      materialises the base, one branch per task and the union as the final ref
+#      (`markers` and `check` both PASS).
+#   3. three mutated plans are refused:
+#        - a marker erased from every line of a task (the verifier also refuses
+#          a fixture built from it, proving the integration is really wired);
+#        - a duplicated task id;
+#        - a task with zero files.
+#
+# Everything runs in `mktemp -d`. No protected path (review-rules.md, AGENTS.md,
+# .metronome/, config.toml, deploy.md) is read for writing or modified.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PLAN="$ROOT/tests/stress16/plan.json"
+VERIFY="$ROOT/tests/loss_verify.py"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+OUTPUT=""
+RC=0
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+[[ -f "$PLAN" ]] || fail "plan missing at $PLAN"
+[[ -f "$VERIFY" ]] || fail "verifier missing at $VERIFY"
+command -v python3 >/dev/null || fail "python3 is required"
+
+run_verify() {
+  set +e
+  OUTPUT="$(python3 "$VERIFY" "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+
+expect_pass() {
+  local label="$1"
+  shift
+  run_verify "$@"
+  [[ $RC -eq 0 ]] || fail "$label: expected exit 0, got $RC; output: $OUTPUT"
+  grep -qx 'PASS' <<<"$OUTPUT" || fail "$label: expected PASS line; output: $OUTPUT"
+}
+
+expect_loss() {
+  local label="$1"
+  local pattern="$2"
+  shift 2
+  run_verify "$@"
+  [[ $RC -eq 1 ]] || fail "$label: expected exit 1, got $RC; output: $OUTPUT"
+  grep -Eq "$pattern" <<<"$OUTPUT" ||
+    fail "$label: no line matching /$pattern/; output: $OUTPUT"
+  local line
+  local shape='^LOSS task=[^ ]+ file=[^ ]+ hunk=[^ ]+:[^ ]+ reason=(absent|overwritten|file-deleted)$'
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ $shape ]] ||
+      fail "$label: malformed LOSS line: $line"
+  done <<<"$(grep '^LOSS ' <<<"$OUTPUT" || true)"
+}
+
+# ---------------------------------------------------------------------------
+# Contract validator (shared by the delivered plan and the mutations)
+# ---------------------------------------------------------------------------
+cat >"$TMP/validate.py" <<'PY'
+import json
+import sys
+from collections import defaultdict
+
+
+def die(msg: str) -> None:
+    print(f"plan contract violated: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        plan = json.load(fh)
+except (OSError, ValueError) as exc:
+    die(f"unreadable plan: {exc}")
+
+tasks = plan.get("tasks")
+if not isinstance(tasks, list):
+    die("no tasks list")
+if len(tasks) != 16:
+    die(f"expected exactly 16 tasks, got {len(tasks)}")
+
+expected_ids = {f"T{i:02d}" for i in range(1, 17)}
+ids: list[str] = []
+markers: list[str] = []
+exclusive_paths: list[str] = []
+touches: dict[str, set[str]] = defaultdict(set)
+
+for task in tasks:
+    tid = task.get("id")
+    if not isinstance(tid, str) or not tid:
+        die("task without a non-empty id")
+    ids.append(tid)
+    if not isinstance(task.get("branch"), str) or not task.get("branch"):
+        die(f"{tid}: missing branch")
+
+    marker = task.get("marker")
+    if not isinstance(marker, str) or not marker:
+        die(f"{tid}: missing non-empty marker")
+    if marker != f"METRONOME_STRESS_{tid}":
+        die(f"{tid}: marker {marker!r} must be METRONOME_STRESS_{tid}")
+    markers.append(marker)
+
+    declared = task.get("markers")
+    if not isinstance(declared, list) or marker not in declared:
+        die(f"{tid}: markers list must include {marker}")
+
+    files = task.get("files")
+    if not isinstance(files, dict) or not files:
+        die(f"{tid}: task declares no files")
+    for path, lines in files.items():
+        if not isinstance(lines, list) or not lines:
+            die(f"{tid}: file {path} has no lines")
+        for line in lines:
+            if not isinstance(line, str) or not line:
+                die(f"{tid}: empty line in {path}")
+            if marker not in line:
+                die(f"{tid}: line without marker in {path}: {line!r}")
+        if path.startswith("exclusive/"):
+            exclusive_paths.append(path)
+        else:
+            touches[path].add(tid)
+
+    own_exclusive = f"exclusive/{tid}.txt"
+    if own_exclusive not in files:
+        die(f"{tid}: missing exclusive file {own_exclusive}")
+
+    deletes = task.get("deletes", [])
+    if not isinstance(deletes, list):
+        die(f"{tid}: deletes must be a list")
+
+if len(set(ids)) != len(ids):
+    die(f"duplicate ids: {sorted(ids)}")
+if set(ids) != expected_ids:
+    die(f"ids must be T01..T16, got {sorted(ids)}")
+if len(set(markers)) != len(markers):
+    die("duplicate markers")
+if len(exclusive_paths) != len(set(exclusive_paths)):
+    die("two tasks share the same exclusive file")
+
+shared = {p: ts for p, ts in touches.items() if len(ts) >= 3}
+if len(shared) < 3:
+    die(
+        "need at least 3 shared files touched by >= 3 different tasks, "
+        f"got {len(shared)}: {sorted(shared)}"
+    )
+
+print(f"contract OK: {len(tasks)} tasks, {len(shared)} shared files")
+PY
+
+# ---------------------------------------------------------------------------
+# Fixture builder: materialise base + one branch per task + the union as final.
+# Prints the base commit sha so the verifier can be pinned to it.
+# ---------------------------------------------------------------------------
+cat >"$TMP/fixture.py" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+plan_path, repo = sys.argv[1], sys.argv[2]
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        ["git", "-C", repo, *args], capture_output=True, text=True
+    )
+    if check and proc.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)}: {proc.stderr.strip()}")
+    return proc
+
+
+def write(path: str, lines: list[str], append: bool) -> None:
+    full = os.path.join(repo, path)
+    parent = os.path.dirname(full)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    mode = "a" if append and os.path.exists(full) else "w"
+    with open(full, mode, encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def apply_task(task: dict) -> None:
+    for path, lines in task["files"].items():
+        write(path, lines, append=True)
+    for path in task.get("deletes", []):
+        full = os.path.join(repo, path)
+        if os.path.exists(full):
+            os.remove(full)
+
+
+with open(plan_path, encoding="utf-8") as fh:
+    plan = json.load(fh)
+
+os.makedirs(repo, exist_ok=False)
+git("init", "-q")
+git("config", "user.email", "stress16@example.invalid")
+git("config", "user.name", "Stress16 Fixture")
+git("config", "commit.gpgsign", "false")
+
+# Base holds every non-exclusive path with a shared starting line.
+base_paths = sorted(
+    {
+        path
+        for task in plan["tasks"]
+        for path in task["files"]
+        if not path.startswith("exclusive/")
+    }
+    | {path for task in plan["tasks"] for path in task.get("deletes", [])}
+)
+for path in base_paths:
+    write(path, [f"base {path}"], append=False)
+git("add", "-A")
+git("commit", "-q", "-m", "base")
+base = git("rev-parse", "HEAD").stdout.strip()
+
+for task in plan["tasks"]:
+    git("checkout", "-q", "-B", task["branch"], base)
+    apply_task(task)
+    git("add", "-A")
+    git("commit", "-q", "-m", task["id"])
+
+git("checkout", "-q", "-B", "final", base)
+for task in plan["tasks"]:
+    apply_task(task)
+git("add", "-A")
+git("commit", "-q", "-m", "final union")
+
+print(base)
+PY
+
+# ---------------------------------------------------------------------------
+# 1. The delivered plan satisfies the contract.
+# ---------------------------------------------------------------------------
+python3 "$TMP/validate.py" "$PLAN" || fail "delivered plan rejected"
+
+# ---------------------------------------------------------------------------
+# 2. The verifier accepts the plan against a correct union fixture.
+# ---------------------------------------------------------------------------
+FIXTURE="$TMP/fixture"
+BASE_REF="$(python3 "$TMP/fixture.py" "$PLAN" "$FIXTURE")"
+[[ -n "$BASE_REF" ]] || fail "fixture builder printed no base sha"
+
+expect_pass "well-formed plan (markers)" \
+  markers --plan "$PLAN" --repo "$FIXTURE" --base "$BASE_REF" --final final
+expect_pass "well-formed plan (check)" \
+  check --plan "$PLAN" --repo "$FIXTURE" --base "$BASE_REF" --final final
+
+# ---------------------------------------------------------------------------
+# 3. Mutations must be refused.
+# ---------------------------------------------------------------------------
+MUT_MARKER="$TMP/mut-marker.json"
+MUT_DUP_ID="$TMP/mut-dup-id.json"
+MUT_NO_FILES="$TMP/mut-no-files.json"
+
+python3 - "$PLAN" "$MUT_MARKER" "$MUT_DUP_ID" "$MUT_NO_FILES" <<'PY'
+import copy
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    plan = json.load(fh)
+
+# (a) Erase the marker from every added line of T03, keeping it declared: the
+# contract must reject it, and a fixture built from it must lose the marker.
+erased = copy.deepcopy(plan)
+task = erased["tasks"][2]
+task["files"] = {
+    path: [line.replace(task["marker"], "LOST_MARKER") for line in lines]
+    for path, lines in task["files"].items()
+}
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(erased, fh, indent=2)
+
+# (b) Duplicate the id of T01 onto T02 (and its marker, to isolate the id).
+dup = copy.deepcopy(plan)
+dup["tasks"][1]["id"] = dup["tasks"][0]["id"]
+dup["tasks"][1]["marker"] = dup["tasks"][0]["marker"]
+dup["tasks"][1]["markers"] = [dup["tasks"][0]["marker"]]
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump(dup, fh, indent=2)
+
+# (c) A task that declares no file at all.
+empty = copy.deepcopy(plan)
+empty["tasks"][2]["files"] = {}
+with open(sys.argv[4], "w", encoding="utf-8") as fh:
+    json.dump(empty, fh, indent=2)
+PY
+
+expect_refused() {
+  local label="$1"
+  local plan_file="$2"
+  set +e
+  local out
+  out="$(python3 "$TMP/validate.py" "$plan_file" 2>&1)"
+  local rc=$?
+  set -e
+  [[ $rc -ne 0 ]] || fail "$label: contract accepted the mutated plan; output: $out"
+  [[ $out == *"plan contract violated"* ]] ||
+    fail "$label: mutated plan rejected without a reason; output: $out"
+}
+
+expect_refused "erased marker" "$MUT_MARKER"
+expect_refused "duplicate id" "$MUT_DUP_ID"
+expect_refused "task without files" "$MUT_NO_FILES"
+
+# The verifier itself must refuse the marker-erasure loss, proving the wiring.
+FIXTURE_LOSS="$TMP/fixture-marker-loss"
+BASE_LOSS="$(python3 "$TMP/fixture.py" "$MUT_MARKER" "$FIXTURE_LOSS")"
+expect_loss "erased marker (verifier)" '^LOSS task=T03 ' \
+  markers --plan "$MUT_MARKER" --repo "$FIXTURE_LOSS" --base "$BASE_LOSS" --final final
+
+echo "PASS: 16-task stress plan contract holds and mutations are refused"
