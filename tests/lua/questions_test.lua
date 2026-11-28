@@ -336,6 +336,138 @@ return function()
   eq(after_list.tasks["T-20261114-cccc"].questions[1].answer, "redis", "the list form stores the answer")
   eq(after_list.tasks["T-20261114-cccc"].status, "qualifying", "the list form moves the task to qualifying")
 
+  -- named_paths ------------------------------------------------------------
+
+  eq(table.concat(questions.named_paths("see `docs/configuration.md`, then schemas/config.schema.json"), ","),
+    "docs/configuration.md,schemas/config.schema.json",
+    "named_paths accepts a backticked path and a comma-terminated one, sorted")
+  eq(table.concat(questions.named_paths("./src/a.lua and src\\b.lua"), ","),
+    "src/a.lua,src/b.lua",
+    "named_paths normalizes ./ and backslashes like converge.normalize_path")
+  eq(#questions.named_paths("v1.2, https://exemple/x.y, /etc/passwd, ../hors.lua, --flag/x"), 0,
+    "named_paths rejects an extensionless token, a URL, an absolute path, a parent path and a flag path")
+  eq(#questions.named_paths("une phrase en français, sans chemin"), 0,
+    "named_paths finds nothing in prose")
+  eq(#questions.named_paths(nil), 0, "named_paths on nil is empty")
+
+  -- answer: a constraining reply widens files ---------------------------------
+
+  local wide_id = "T-20261114-wide"
+  state.create(root, {
+    id = wide_id,
+    title = "Widened task",
+    status = "awaiting_answers",
+    created_at = "2026-11-14T00:00:06Z",
+    files = { "./maki/lua/metronome/runtime.lua", "tests/lua/runtime_scheduler_test.lua" },
+    questions = { { id = "q1", text = "Which files should change?" } },
+  })
+  local constrained = "Ajoutez `schemas/config.schema.json`, maki/lua/metronome/config.lua, "
+    .. "templates/config.toml et ./docs/configuration.md."
+  local log_path = maki.fs.joinpath(root, "runtime.log")
+
+  local wide_answer, wide_err = questions.answer(
+    state, root, { [wide_id .. "/q1"] = constrained },
+    answer_opts({ now = "2026-11-14T12:20:00Z" })
+  )
+  eq(wide_err, nil, "the widening answer has no error")
+  local named_four = {
+    "docs/configuration.md",
+    "maki/lua/metronome/config.lua",
+    "schemas/config.schema.json",
+    "templates/config.toml",
+  }
+  eq(table.concat(wide_answer and wide_answer.widened[wide_id] or {}, ","),
+    table.concat(named_four, ","),
+    "answer reports the paths it added per task")
+  local wide_after = state.load(root).tasks[wide_id]
+  eq(table.concat(wide_after.files, ","),
+    "maki/lua/metronome/runtime.lua,tests/lua/runtime_scheduler_test.lua,"
+      .. table.concat(named_four, ","),
+    "files keeps the declared order and appends the named paths, deduped and normalized")
+  eq(wide_after.questions[1].answer, constrained, "the answer text is stored verbatim")
+  eq(wide_after.questions[1].text, "Which files should change?", "the question text is untouched")
+  eq(wide_after.status, "qualifying", "the answered task moves to qualifying")
+
+  local wide_sheet = maki.fs.read(sheet_path(wide_id))
+  for _, path in ipairs(named_four) do
+    has(wide_sheet or "", path, "the re-rendered sheet lists " .. path)
+  end
+
+  local wide_note = nil
+  for _, text in ipairs(wide_after.notes or {}) do
+    if type(text) == "string" and text:sub(1, #"files_widened:") == "files_widened:" then
+      wide_note = text
+    end
+  end
+  has(wide_note or "", "q1", "the files_widened note names the question id")
+  for _, path in ipairs(named_four) do
+    has(wide_note or "", path, "the files_widened note names " .. path)
+  end
+
+  local log_after = maki.fs.read(log_path) or ""
+  has(log_after, "files_widened task=" .. wide_id .. " question=q1 files=",
+    "runtime.log records the widening once, naming task and question")
+  for _, path in ipairs(named_four) do
+    has(log_after, path, "runtime.log names " .. path)
+  end
+  eq(log_after:find("%[%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ%] files_widened", 1) ~= nil, true,
+    "runtime.log line is timestamped with an iso8601 stamp")
+
+  -- answer: a prose reply without a path adds nothing ------------------------
+
+  local prose_id = "T-20261114-pros"
+  state.create(root, {
+    id = prose_id,
+    title = "Prose task",
+    status = "awaiting_answers",
+    created_at = "2026-11-14T00:00:07Z",
+    files = { "src/keep.lua" },
+    questions = { { id = "q1", text = "Anything else?" } },
+  })
+  local prose_answer, prose_err = questions.answer(
+    state, root, {
+      [prose_id .. "/q1"] = "Utilisez la v1.2 de https://exemple/x.y, pas /etc/passwd, "
+        .. "ni ../hors.lua, ni --flag/x, et rien d'autre.",
+    },
+    answer_opts({ now = "2026-11-14T12:21:00Z" })
+  )
+  eq(prose_err, nil, "the prose answer has no error")
+  eq(prose_answer and prose_answer.widened[prose_id], nil,
+    "a prose answer reports no widening")
+  local prose_after = state.load(root).tasks[prose_id]
+  eq(table.concat(prose_after.files, ","), "src/keep.lua", "a prose answer keeps files unchanged")
+  eq(maki.fs.read(log_path), log_after, "a prose answer writes no runtime.log line")
+  local prose_note = nil
+  for _, text in ipairs(prose_after.notes or {}) do
+    if type(text) == "string" and text:sub(1, #"files_widened:") == "files_widened:" then
+      prose_note = text
+    end
+  end
+  eq(prose_note, nil, "a prose answer writes no files_widened note")
+
+  -- answer: re-naming a declared file changes nothing -----------------------
+
+  local same_id = "T-20261114-same"
+  state.create(root, {
+    id = same_id,
+    title = "Same file task",
+    status = "awaiting_answers",
+    created_at = "2026-11-14T00:00:08Z",
+    files = { "src/a.lua", "src/b.lua" },
+    questions = { { id = "q1", text = "Which file?" } },
+  })
+  local same_answer, same_err = questions.answer(
+    state, root, { [same_id .. "/q1"] = "Touchez `src/b.lua` uniquement." },
+    answer_opts({ now = "2026-11-14T12:22:00Z" })
+  )
+  eq(same_err, nil, "the same-file answer has no error")
+  eq(same_answer and same_answer.widened[same_id], nil,
+    "re-naming a declared file reports no widening")
+  local same_after = state.load(root).tasks[same_id]
+  eq(table.concat(same_after.files, ","), "src/a.lua,src/b.lua",
+    "re-naming a declared file neither adds nor reorders")
+  eq(maki.fs.read(log_path), log_after, "re-naming a declared file writes no runtime.log line")
+
   -- a failing sheet write is an error, not a silent success ----------------
 
   local e = state.create(root, {
