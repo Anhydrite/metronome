@@ -672,6 +672,74 @@ end
 
 -- Run ------------------------------------------------------------------------
 
+-- A red merged base must be attributed to the task whose merge reddened it,
+-- with the cause: which declared check failed, its status and the first line it
+-- printed. `error` stays the stable summary the failure policy knows
+-- ("post-merge checks failed"); the cause travels beside it and in the journal.
+local MAX_CAUSE_CHARS = 240
+
+-- The first non-empty line of a check's output, trimmed and bounded. stderr is
+-- preferred: a check that fails with a message almost always writes it there.
+local function first_output_line(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  for _, text in ipairs({ entry.stderr, entry.stdout }) do
+    if is_non_empty(text) then
+      for line in tostring(text):gmatch("[^\n]+") do
+        if is_non_empty(line) then
+          local trimmed = trim(line)
+          if #trimmed > MAX_CAUSE_CHARS then
+            trimmed = trimmed:sub(1, MAX_CAUSE_CHARS) .. "..."
+          end
+          return trimmed
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- Name the failing check(s) on the merged base. The first failure is the one
+-- that explains the verdict; the count tells whether more than one was red.
+local function merge_check_failure(result, upstream, base_sha)
+  result = type(result) == "table" and result or {}
+  local failed = type(result.failed) == "table" and result.failed or {}
+  local entry = failed[1]
+  local command = type(entry) == "table" and is_non_empty(entry.command)
+    and entry.command or "unknown check"
+  local status
+  if type(entry) == "table" and entry.timed_out then
+    status = "timed out"
+  elseif type(entry) == "table" and entry.code ~= nil then
+    status = "exit " .. tostring(entry.code)
+  else
+    status = "failed"
+  end
+  local detail = first_output_line(entry)
+
+  local on = is_non_empty(upstream) and upstream or "the merged base"
+  if is_non_empty(base_sha) then
+    on = string.format("%s (%s)", on, base_sha)
+  end
+  local message = string.format("post-merge checks failed on %s: `%s` %s",
+    on, command, status)
+  if detail then
+    message = message .. ": " .. detail
+  end
+
+  return {
+    message = message,
+    command = command,
+    code = type(entry) == "table" and entry.code or nil,
+    timed_out = type(entry) == "table" and entry.timed_out or nil,
+    detail = detail,
+    base = upstream,
+    base_sha = base_sha,
+    failed = #failed,
+  }
+end
+
 -- Move the task to failed, recording why first. The note is appended before the
 -- transition so the reason survives even if the move itself is refused.
 local function fail_task(state, root, id, err)
@@ -773,6 +841,12 @@ local function run_impl(opts)
     or (is_non_empty(task.base_ref) and task.base_ref or "main")
   local remote = is_non_empty(opts.remote) and opts.remote or "origin"
 
+  -- The head the branch held before the rebase. It is only a fallback: the
+  -- publish decision below compares HEAD to the branch's remote-tracking ref,
+  -- because that comparison survives a retry (see the publish block).
+  local head_before_rebase = type(git.head_sha) == "function"
+    and git.head_sha(worktree) or nil
+
   -- Rebase onto the fresh base.
   local rebase, rerr, rinfo = M.rebase({
     git = git,
@@ -853,6 +927,117 @@ local function run_impl(opts)
       rebase = rebase,
       conflict = rinfo and rinfo.conflict or nil,
     }
+  end
+
+  -- Publish the rebased branch before asking GitHub to merge it -------------
+  --
+  -- The rebase rewrote the commits, but GitHub merges the branch IT holds: a
+  -- local rebase that is never pushed leaves the PR on the very tip the rebase
+  -- just replaced. Concurrent tasks make that the normal case, not the corner
+  -- one -- another merge lands between this branch's cut and this merge -- and
+  -- the consequences are both bad: on a base that requires an up-to-date branch
+  -- (the usual protection once several PRs race) `gh` simply refuses the merge,
+  -- and on any base the merge lands work that was never rebased onto the fresh
+  -- base the checks were just run against.
+  --
+  -- So a branch whose remote is behind its local head is republished, with the
+  -- same lease the rest of the pipeline uses for every rewritten branch: a
+  -- concurrent push is refused rather than silently overwritten. A branch whose
+  -- remote already holds this head publishes nothing, so a merge never creates
+  -- or moves a remote branch for nothing.
+  --
+  -- The requirement is read from what the REMOTE holds (`origin/<branch>`), not
+  -- from whether the rebase in this one call moved the head. The two differ
+  -- exactly when it matters: after a failed push the local branch is already
+  -- rebased while `origin/<branch>` still points at the old tip, and the retry's
+  -- rebase is a no-op. Keying on the remote is the only comparison that still
+  -- says "publish me" on that retry, so the retry can recover instead of looping
+  -- on the stale tip `gh` refuses.
+  local rebase_publish = nil
+  if type(rebase) == "table" and not rebase.skipped then
+    local branch = is_non_empty(task.branch) and task.branch
+      or (is_non_empty(opts.branch) and opts.branch or nil)
+    local head_sha = type(git.head_sha) == "function" and git.head_sha(worktree) or nil
+    if not is_non_empty(head_sha) and is_non_empty(rebase.sha) then
+      head_sha = rebase.sha
+    end
+    local remote_sha = nil
+    if is_non_empty(branch) and type(git.rev_parse) == "function" then
+      -- nil means the remote does not hold the branch yet: it has to be
+      -- published all the same.
+      remote_sha = git.rev_parse(worktree, remote .. "/" .. branch)
+    end
+    local needs_publish
+    if is_non_empty(branch) and type(git.rev_parse) == "function" then
+      needs_publish = is_non_empty(head_sha) and head_sha ~= remote_sha
+    else
+      -- Without a remote-tracking ref to read, fall back to "this rebase moved
+      -- the head" -- weaker, but it never publishes a no-op rebase.
+      needs_publish = is_non_empty(rebase.sha) and rebase.sha ~= head_before_rebase
+    end
+
+    if needs_publish then
+      local perr
+      if not branch then
+        perr = "the branch is behind its remote but no branch name is known to publish it"
+      elseif type(git.push) ~= "function" then
+        perr = "the branch " .. branch .. " is behind its remote but the git module cannot push it"
+      end
+      if perr then
+        fail_task(state, root, id, perr)
+        return { ok = false, error = perr, rebase = rebase }
+      end
+
+      local pushed, push_err, push_diag = git.push(worktree, branch, {
+        remote = remote,
+        force = true,
+      })
+      if not pushed then
+        -- The merge would run on the stale tip, so this turn cannot succeed --
+        -- but it is not a broken task. The local branch is already rebased and
+        -- `origin/<branch>` still holds the old tip, so the next attempt
+        -- republishes (the decision above reads the remote) and the merge
+        -- proceeds. Journaling a permanent "merge failed" here would outlive
+        -- that retry and condemn a task that merges on the next turn, so the
+        -- typed git diagnosis travels in the result instead and the failure
+        -- policy owns the retry.
+        local message = string.format("cannot publish the rebased branch %s: %s",
+          branch, tostring(push_err))
+        local diag = type(push_diag) == "table" and push_diag or nil
+        local cause = (diag and diag.cause) or "git_error"
+        -- `git.classify` files a `push_rejected` as non-transient because it
+        -- judges a bare replay of the same push, which stays refused. That is
+        -- not what the next attempt does: it refetches, rebases and
+        -- republishes, and the branch is already rebased locally, so a
+        -- rejected tip (or a ref lost to a racing git process) is exactly the
+        -- case that repairs itself. Typing it permanent here would hand it to
+        -- the recovery policy as `human` again: the task would be written
+        -- `failed` and paged to an operator even though the retry merges it.
+        -- The two causes a retry cannot fix -- bad credentials and an
+        -- unreachable remote -- keep their permanent typing, and an
+        -- undiagnosed push stays conservative.
+        local repairable = diag ~= nil
+          and cause ~= "auth_failed"
+          and cause ~= "remote_missing"
+        local diagnosis = {
+          cause = cause,
+          message = message,
+          remedy = (diag and diag.hint)
+            or "retry: the branch is already rebased, so the next attempt republishes it.",
+          transient = repairable,
+          retryable = repairable,
+          remediable = true,
+        }
+        return {
+          ok = false,
+          error = message,
+          rebase = rebase,
+          push = push_diag,
+          diagnosis = diagnosis,
+        }
+      end
+      rebase_publish = { ok = true, branch = branch, sha = head_sha }
+    end
   end
 
   -- Merge the PR.
@@ -998,10 +1183,20 @@ local function run_impl(opts)
     end
     checks_result = cres
     if cres.ok == false then
-      fail_task(state, root, id, "post-merge checks failed")
+      -- Attribute the red base to THIS task and name the cause, so the journal
+      -- says which check reddened the merged base instead of a mute
+      -- "checks failed". `error` stays the stable summary; the detail is
+      -- returned as `check_failure` and written to the task's note.
+      local merged_base = remote .. "/" .. base
+      local merged_base_sha = type(git.rev_parse) == "function"
+        and git.rev_parse(opts.repo, merged_base) or nil
+      local failure = merge_check_failure(cres, merged_base,
+        is_non_empty(merged_base_sha) and merged_base_sha or nil)
+      fail_task(state, root, id, failure.message)
       return {
         ok = false,
         error = "post-merge checks failed",
+        check_failure = failure,
         rebase = rebase,
         merge = merged,
         checks = cres,
@@ -1030,6 +1225,7 @@ local function run_impl(opts)
         merge = merged,
         checks = checks_result,
         branch_cleanup = branch_cleanup,
+        publish = rebase_publish,
       }
     end
     return {
@@ -1038,6 +1234,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
   if type(state.set_deploy_pending) ~= "function" then
@@ -1048,6 +1245,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
   local perr
@@ -1060,6 +1258,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
 
@@ -1073,6 +1272,7 @@ local function run_impl(opts)
       checks = checks_result,
       branch_cleanup = branch_cleanup,
       deploy_pending = pending,
+      publish = rebase_publish,
     }
   end
 
@@ -1083,6 +1283,7 @@ local function run_impl(opts)
     checks = checks_result,
     branch_cleanup = branch_cleanup,
     deploy_pending = pending,
+    publish = rebase_publish,
   }
 end
 
