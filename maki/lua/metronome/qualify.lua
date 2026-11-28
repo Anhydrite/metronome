@@ -618,6 +618,24 @@ local function optional_strings(value)
   return out
 end
 
+-- A JSON object decodes as a table whose keys are strings. `ipairs` yields
+-- nothing on it, so optional_strings would silently return an empty list and a
+-- mistyped declaration would be dropped instead of repaired. may_change uses
+-- this stricter array check so a non-array is an explicit, repairable error.
+local function is_array(value)
+  if type(value) ~= "table" then
+    return false
+  end
+  local count = 0
+  for key in pairs(value) do
+    if type(key) ~= "number" then
+      return false
+    end
+    count = count + 1
+  end
+  return count == #value
+end
+
 -- Normalize one answer into the shape state.lua stores.
 --
 -- The cap is applied once, over the whole answer, in task order then
@@ -702,6 +720,12 @@ function M.normalize(parsed, opts)
     -- Files the task MAY touch as a repercussion (the module's existing test
     -- suite, a direct consumer). Same shape as unchanged_files, and omitted
     -- when empty so an empty list never encodes as `{}` instead of `[]`.
+    -- Unlike the other optional lists it rejects a non-array outright: a
+    -- dropped declaration resurfaces later as an unexpected change instead of
+    -- a repair prompt that names the field.
+    if raw.may_change ~= nil and not is_array(raw.may_change) then
+      return nil, string.format("task %d: may_change must be an array of non-empty strings", i)
+    end
     local may_change = optional_strings(raw.may_change)
     if not may_change then
       return nil, string.format("task %d: may_change must be an array of non-empty strings", i)
@@ -1288,23 +1312,26 @@ function M.apply(state, root, result, opts)
     for _, value in ipairs(unchanged) do
       unchanged_set[value] = true
     end
-    -- may_change is the third list: the epic carries the union of what its
-    -- subtasks may touch, minus anything a subtask requires unchanged.
-    local may = {}
-    local may_set = {}
-    for _, value in ipairs(union("may_change")) do
+    -- A file belongs to at most one of the three lists, and a required change
+    -- wins: a file some subtask requires unchanged is not a file the epic must
+    -- change, and a file some subtask declares in `files` is never demoted to
+    -- the epic's may_change (that would label a required change optional and
+    -- stop convergence from reporting it as missing).
+    local files = {}
+    local files_set = {}
+    for _, value in ipairs(union("files")) do
       if not unchanged_set[value] then
-        may_set[value] = true
-        may[#may + 1] = value
+        files_set[value] = true
+        files[#files + 1] = value
       end
     end
-    -- A file belongs to at most one of the three lists: a file some subtask
-    -- requires unchanged, or may change as a repercussion, is not a file the
-    -- epic must change.
-    local files = {}
-    for _, value in ipairs(union("files")) do
-      if not unchanged_set[value] and not may_set[value] then
-        files[#files + 1] = value
+    -- may_change is the third list: the epic carries the union of what its
+    -- subtasks may touch, minus anything a subtask requires unchanged or
+    -- another subtask requires changing.
+    local may = {}
+    for _, value in ipairs(union("may_change")) do
+      if not unchanged_set[value] and not files_set[value] then
+        may[#may + 1] = value
       end
     end
     if #files > 0 then
