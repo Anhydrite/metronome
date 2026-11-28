@@ -109,10 +109,13 @@ M._default_tools = default_tools
 --
 --   * `session` / `sessions` are closed, each with pcall (a `close` that raises
 --     is reported, never propagated);
---   * `scan(opts)` returns the survivors somebody else found (checks.reap_group
---     yields `{ pid, command, task }` entries); by default nothing is scanned,
---     because a global joblist would kill another task's jobs, which is worse
---     than one orphan.
+--   * `scan(opts)` returns the survivors found after the session was closed.
+--     `runner.run` defaults to `M.scan_session_jobs`, which asks maki for the
+--     jobs of the session this run owned (`maki.fn.joblist(sid)`) and reports
+--     the ones still running. That filter is what makes the scan safe in a
+--     parallel pipeline: another task's jobs live in another session, and
+--     plugin/task jobs carry no session at all, so a 16-way run never blames a
+--     sibling's child for its own leak. A bare global process scan would.
 --
 -- Returns `{ ok, closed, survivors }` where every survivor is named by pid,
 -- command and task, plus the class that found it (`kind`).
@@ -136,6 +139,121 @@ end
 
 local function no_survivors()
   return {}
+end
+
+-- Still running, whatever shape the row takes: maki documents `status` as
+-- "running" or "exited", and a hand-made row in a test may only carry
+-- `running`/`exited`.
+local function is_running(row)
+  if type(row) ~= "table" then
+    return false
+  end
+  if row.status ~= nil then
+    return row.status == "running"
+  end
+  if row.running ~= nil then
+    return row.running == true
+  end
+  if row.exited ~= nil then
+    return row.exited == false
+  end
+  return false
+end
+
+-- The session ids a run can be attributed to: the one its ctx names (a
+-- background ctx is `{ session = sid }`) and the one the opened session reports
+-- (`id()` or an `id` field). Only non-empty ids are kept: an empty filter would
+-- list every job this plugin can see, including a sibling task's.
+local function session_ids_of(ctx, sessions)
+  local ids, seen = {}, {}
+  local function add(value)
+    local id = value
+    if type(id) == "function" then
+      local ok, got = pcall(id)
+      id = ok and got or nil
+    end
+    if type(id) == "table" then
+      id = id.id
+    end
+    if type(id) == "number" then
+      id = tostring(id)
+    end
+    if type(id) == "string" and id ~= "" and not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+
+  if type(ctx) == "table" then
+    add(ctx.session)
+    add(ctx.session_id)
+  end
+  for i = 1, #(sessions or {}) do
+    local session = sessions[i]
+    if type(session) == "table" then
+      add(session.id)
+      add(session.session_id)
+    end
+  end
+  return ids
+end
+
+-- Default survivor scan: the jobs of this run's own session that are still
+-- running once it is closed. Each one is named (pid, command, task) before it
+-- is stopped, so the report survives the kill, and `run` fails: a job alive
+-- after its session closed is exactly the orphan that sixteen parallel tasks
+-- would otherwise multiply.
+--
+-- `opts.joblist` / `opts.jobstop` are injectable, so the policy is testable
+-- without maki. A host without `joblist` reports nothing rather than guessing:
+-- an unscoped process scan would name another task's child.
+function M.scan_session_jobs(opts)
+  opts = type(opts) == "table" and opts or {}
+  local list = {}
+  local joblist = opts.joblist
+  if type(joblist) ~= "function" then
+    joblist = maki and maki.fn and maki.fn.joblist or nil
+  end
+  if type(joblist) ~= "function" then
+    return list
+  end
+
+  local stop = opts.jobstop
+  if type(stop) ~= "function" then
+    stop = maki and maki.fn and maki.fn.jobstop or nil
+  end
+
+  local ids = opts.session_ids or {}
+  if #ids == 0 and maki.session and type(maki.session.current) == "function" then
+    local ok_cur, current = pcall(maki.session.current)
+    if ok_cur and current ~= nil and current ~= "" then
+      ids = { current }
+    end
+  end
+
+  local seen = {}
+  for i = 1, #ids do
+    local ok, jobs = pcall(joblist, ids[i])
+    if ok and type(jobs) == "table" then
+      for _, row in ipairs(jobs) do
+        local id = type(row) == "table" and row.id or nil
+        if id ~= nil and not seen[id] and is_running(row) then
+          seen[id] = true
+          list[#list + 1] = {
+            kind = "job",
+            pid = tonumber(row.pid),
+            command = row.command or row.name or ("job " .. tostring(id)),
+            task = row.task or opts.task_id,
+          }
+          -- Name first, stop after: the report must not depend on the kill.
+          if type(stop) == "function" then
+            pcall(stop, id)
+          end
+        end
+      end
+    end
+  end
+  return list
 end
 
 function M.reap(opts)
@@ -248,6 +366,9 @@ function M.run(opts)
 
   local survivors = {}
   local sessions_closed = 0
+  -- Every session this run opened, kept so the end-of-run scan can be scoped to
+  -- the jobs it owned -- and only those.
+  local owned_sessions = {}
 
   -- Close the session of one attempt and remember what refused to close.
   local function reap_session(session)
@@ -262,9 +383,17 @@ function M.run(opts)
   end
 
   -- The single exit of every path: scan for what outlived the run, attach the
-  -- draining report, and never let a green run hide an orphan.
+  -- draining report, and never let a green run hide an orphan. The default
+  -- scan is the run's own sessions, so production detects survivors instead of
+  -- only tests injecting one.
   local function finish(fields)
-    local scanned = M.reap({ task_id = task_id, scan = opts.scan_survivors })
+    local scanned = M.reap({
+      task_id = task_id,
+      scan = opts.scan_survivors or M.scan_session_jobs,
+      session_ids = session_ids_of(opts.ctx, owned_sessions),
+      joblist = opts.joblist,
+      jobstop = opts.jobstop,
+    })
     for i = 1, #scanned.survivors do
       survivors[#survivors + 1] = scanned.survivors[i]
     end
@@ -338,6 +467,8 @@ function M.run(opts)
         fatal = true,
       })
     end
+
+    owned_sessions[#owned_sessions + 1] = session
 
     -- A prompt that raises is an error like any other, not a leaked session:
     -- the exception is caught so the session is closed and drained below.

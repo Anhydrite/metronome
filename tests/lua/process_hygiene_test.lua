@@ -81,6 +81,53 @@ return function()
   eq(type(timed_child), "number", "the timed out check forked a child")
   eq(wait_gone(timed_child), true, "the forked child is dead after the timeout")
 
+  -- An escapee that left the process group is still named and killed --------
+  --
+  -- `setsid sleep 30 &` puts the child in a session of its own: it leaves the
+  -- check's process group and keeps only its parent. Killing the group first
+  -- would reparent it to init, so the ppid walk -- the only handle left -- must
+  -- run before any signal is sent. If it did not, the child would leak while
+  -- the verdict claimed nothing survived.
+
+  if sh({ "setsid", "--wait", "true" }) == 0 then
+    local escapee = "setsid sleep 30 & echo $! > escaped-child.pid; sleep 30"
+    local escaped, eserr = checks.run({ escapee }, { worktree = work, timeout_ms = 400 })
+    eq(eserr, nil, "escapee run has no error: " .. tostring(eserr))
+    eq(escaped and escaped.results[1].isolation, "group",
+      "the check ran in its own process group")
+    eq(escaped and escaped.results[1].cause, "timeout", "the escapee result carries the timeout cause")
+    local escaped_child = read_pid("escaped-child.pid")
+    eq(type(escaped_child), "number", "the check started a child in its own session")
+    eq(wait_gone(escaped_child), true, "the escaped child is dead after the timeout")
+    local named_escapee = false
+    for _, entry in ipairs(escaped and escaped.results[1].reaped or {}) do
+      if entry.pid == escaped_child then
+        named_escapee = true
+      end
+    end
+    eq(named_escapee, true, "the escaped child is named among the reaped")
+    eq(escaped and #escaped.results[1].survivors, 0, "no escapee survives the drain")
+  end
+
+  -- Without a process group, the check still runs and is drained by parentage -
+  --
+  -- macOS has no `setsid`, busybox has no `--wait`. Refusing every check there
+  -- would turn the whole pipeline red, so the direct path runs the check and
+  -- drains its descendants through the ppid walk instead.
+
+  local direct = "sleep 30 & echo $! > direct-child.pid; sleep 30"
+  local direct_run, dderr = checks.run({ direct }, {
+    worktree = work,
+    timeout_ms = 400,
+    setsid = false,
+  })
+  eq(dderr, nil, "direct-mode run has no error: " .. tostring(dderr))
+  eq(direct_run and direct_run.results[1].isolation, "direct", "no group is used in direct mode")
+  eq(direct_run and direct_run.results[1].cause, "timeout", "the direct check still times out")
+  local direct_child = read_pid("direct-child.pid")
+  eq(type(direct_child), "number", "the direct check forked a child")
+  eq(wait_gone(direct_child), true, "the ppid walk drains a direct-mode child")
+
   -- A green check that leaves a background child is drained, not trusted ----
 
   local backgrounded = "sleep 30 >/dev/null 2>&1 & echo $! > left-child.pid"
@@ -202,6 +249,25 @@ return function()
   eq(type(maki.fs.read(ran_marker)), "string", "the first check did run")
   eq(maki.fs.read(skipped_marker), nil, "the skipped check started no child")
 
+  -- verify forwards a cancellation instead of calling it a red check --------
+  --
+  -- A stop is not a failed edit: the verdict keeps `cancelled`/`skipped` so the
+  -- caller can tell the two apart, and it must not roll the tree back -- here
+  -- no git module is injected, so a rollback attempt would surface as an error.
+
+  local cancelled_verdict, cverr = checks.verify({
+    checks = { "echo never" },
+    worktree = work,
+    is_cancelled = function() return true end,
+  })
+  eq(cverr, nil, "a cancelled verify has no error: " .. tostring(cverr))
+  eq(cancelled_verdict and cancelled_verdict.ok, false, "a cancelled verify is not ok")
+  eq(cancelled_verdict and cancelled_verdict.cancelled, true, "the verdict says cancelled")
+  eq(cancelled_verdict and cancelled_verdict.rolled_back, false, "a cancellation does not roll back")
+  eq(cancelled_verdict and #cancelled_verdict.failed, 0, "a cancellation is not a red check")
+  eq(cancelled_verdict and cancelled_verdict.skipped[1], "echo never",
+    "the verdict names the skipped command")
+
   -- runner.reap is testable with injected collaborators ---------------------
 
   local closed = 0
@@ -305,6 +371,57 @@ return function()
   has(survivor_run.error, "9999", "the error names the surviving pid")
   has(survivor_run.error, "sleep 99", "the error names the surviving command")
   has(survivor_run.error, "T-20261128-h5", "the error names the task")
+
+  -- runner.run scans for survivors by default, scoped to its own session -----
+  --
+  -- Without an injected scan the end of a run asks maki for the jobs of the
+  -- session it owned. A job still running there is named (pid, command, task)
+  -- and stopped; an exited one is not a survivor. Production therefore detects
+  -- an orphan instead of only a test that injects one.
+
+  local listed, stopped = {}, {}
+  local default_scan_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h7",
+    prompt = "do it",
+    ctx = { session = "sess-h7" },
+    open_session = function()
+      return {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    joblist = function(sid)
+      listed[#listed + 1] = sid
+      return {
+        { id = 7, pid = 4321, command = "sleep 77", status = "running", session = sid },
+        { id = 8, pid = 4322, command = "true", status = "exited", session = sid },
+      }
+    end,
+    jobstop = function(id) stopped[#stopped + 1] = id end,
+  })
+  eq(default_scan_run.ok, false, "a job alive after its session closed fails the run")
+  has(default_scan_run.error, "4321", "the default scan names the surviving pid")
+  has(default_scan_run.error, "sleep 77", "the default scan names the surviving command")
+  has(default_scan_run.error, "T-20261128-h7", "the default scan names the task")
+  eq(listed[1], "sess-h7", "the scan is scoped to the run's own session")
+  eq(stopped[1], 7, "the surviving job is stopped after being named")
+  eq(#stopped, 1, "an exited job is not a survivor")
+
+  local clean_scan = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h8",
+    prompt = "do it",
+    ctx = { session = "sess-h8" },
+    open_session = function()
+      return {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    joblist = function() return {} end,
+  })
+  eq(clean_scan.ok, true, "an empty session scan leaves a green run green")
 
   -- Cleanup -----------------------------------------------------------------
   --

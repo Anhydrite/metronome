@@ -167,11 +167,16 @@ end
 -- it records with `$$` is also the pgid to signal. The reaper is testable on
 -- its own (reap_group) and reports what it killed and what survived.
 --
--- There is no silent degraded mode: a job pid is not a process-group id, so
--- feeding it to `kill -- -<pid>` would either miss every descendant (the job
--- is not a group leader) or signal an unrelated group that happens to use that
--- number. Without `setsid --wait`, or when the leader file cannot be written,
--- the check is refused with an explicit error instead of being run unreapably.
+-- A job pid is not a process-group id, so feeding it to `kill -- -<pid>` would
+-- either miss every descendant (the job is not a group leader) or signal an
+-- unrelated group that happens to use that number. Where no group can be
+-- established -- no util-linux `setsid --wait` (macOS has no `setsid`, busybox
+-- has no `--wait`), or a leader file that cannot be written -- the check still
+-- runs, in `direct` mode: the job pid is stopped and the ppid walk drains its
+-- descendants. That is weaker than a group (a child that left both the parent
+-- and the group escapes it), but running checks at all beats making every task
+-- fail on a host without `setsid`. The mode is reported on each result
+-- (`isolation`) so a weaker drain is never mistaken for a complete one.
 
 local LEADER_PREFIX = 'printf "%s" "$$" > '
 local PID_DIR = "checks-pids"
@@ -180,15 +185,20 @@ local function sh_quote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
 end
 
-local setsid_supported = nil
+local setsid_supported = false
 
 -- Old util-linux releases have no `--wait`: without it the wrapper would exit
--- immediately and the check's exit code would be lost. Probe once and remember
--- the answer; `start` fails closed when the answer is no.
+-- immediately and the check's exit code would be lost. Only a positive answer
+-- is remembered: a probe that fails (no `setsid`, no `--wait`, a transient
+-- spawn error) is retried on the next check, so a host is never permanently
+-- branded by one unlucky probe -- `start` simply degrades to direct mode.
 local function supports_setsid(cwd)
-  if setsid_supported == nil then
-    local result = capture({ "setsid", "--wait", "true" }, cwd, 5000)
-    setsid_supported = result ~= nil and result.exit_code == 0
+  if setsid_supported then
+    return true
+  end
+  local result = capture({ "setsid", "--wait", "true" }, cwd, 5000)
+  if result ~= nil and result.exit_code == 0 then
+    setsid_supported = true
   end
   return setsid_supported
 end
@@ -235,35 +245,60 @@ local function leader_file(cwd, state_home)
   return fs.joinpath(dir, name)
 end
 
--- Start a check as its own process-group leader and record its pgid. Anything
--- that would make the group unnameable is refused here, before a single child
--- exists: an unreapable check is a leak waiting to happen.
-local function start(check, cwd, state_home)
-  if not supports_setsid(cwd) then
-    return nil, "cannot isolate a check in its own process group: `setsid --wait` is unavailable"
-  end
-  local leader_path, lerr = leader_file(cwd, state_home)
-  if not leader_path then
-    return nil, "cannot record a check's process group: " .. tostring(lerr)
+-- Start a check, isolated in its own process group when the host can do it.
+--
+-- Returns `(job, spec)`, `spec = { mode = "group", leader_path = ... }` or
+-- `{ mode = "direct" }`, and `(nil, error)` when nothing could be started.
+-- `opts.setsid` forces the decision (`true` = require a group, `false` = never
+-- use one); it exists so the direct path is testable, and so an operator can
+-- turn the wrapper off on a host where it misbehaves.
+local function start(check, cwd, state_home, opts)
+  opts = type(opts) == "table" and opts or {}
+  local prefix = env_prefix(check, state_home)
+
+  local isolated = opts.setsid == true
+    or (opts.setsid ~= false and supports_setsid(cwd))
+
+  if isolated then
+    local leader_path, lerr = leader_file(cwd, state_home)
+    if leader_path then
+      local argv = {}
+      for i = 1, #prefix do
+        argv[i] = prefix[i]
+      end
+      argv[#argv + 1] = "setsid"
+      argv[#argv + 1] = "--wait"
+      argv[#argv + 1] = "sh"
+      argv[#argv + 1] = "-c"
+      argv[#argv + 1] = LEADER_PREFIX .. sh_quote(leader_path) .. "; " .. check
+
+      local job, err = spawn(argv, cwd)
+      if not job then
+        pcall(fs.rm, leader_path)
+        return nil, "cannot start check: " .. tostring(err)
+      end
+      return job, { mode = "group", leader_path = leader_path }
+    end
+    -- No group id can be recorded: run the check anyway, drained by the ppid
+    -- walk. Refusing here would turn a full state directory into a red base.
+    if opts.setsid == true then
+      return nil, "cannot record a check's process group: " .. tostring(lerr)
+    end
   end
 
-  local prefix = env_prefix(check, state_home)
   local argv = {}
   for i = 1, #prefix do
     argv[i] = prefix[i]
   end
-  argv[#argv + 1] = "setsid"
-  argv[#argv + 1] = "--wait"
   argv[#argv + 1] = "sh"
   argv[#argv + 1] = "-c"
-  argv[#argv + 1] = LEADER_PREFIX .. sh_quote(leader_path) .. "; " .. check
+  argv[#argv + 1] = check
 
   local job, err = spawn(argv, cwd)
   if not job then
-    pcall(fs.rm, leader_path)
     return nil, "cannot start check: " .. tostring(err)
   end
-  return job, leader_path
+  return job, { mode = "direct" }
 end
 
 local function read_leader(path)
@@ -347,6 +382,23 @@ local function signal_pids(pids, signal, cwd)
     argv[#argv + 1] = tostring(pids[i])
   end
   capture(argv, cwd, 5000)
+end
+
+-- The pid of the process maki started for `job`. It is the group leader in
+-- group mode (modulo `setsid` forking), and the only handle direct mode has.
+local function job_pid(job)
+  if job == nil then
+    return nil
+  end
+  local ok, info = pcall(maki.fn.jobinfo, job)
+  if not ok or type(info) ~= "table" then
+    return nil
+  end
+  local pid = tonumber(info.pid)
+  if pid and pid > 1 then
+    return pid
+  end
+  return nil
 end
 
 local function pause(cwd)
@@ -537,6 +589,71 @@ function M.reap_tree(root, opts)
   return report
 end
 
+-- Drain everything a check started, in the only order that can name an
+-- escapee: the ppid walk runs BEFORE the group is signalled.
+--
+-- The group leader is the job itself, so killing the group first reparents to
+-- init every child that left it (a check doing `setsid sleep 30 &`); a walk
+-- started afterwards would find nothing and the escapee would be leaked while
+-- the verdict claimed nothing had survived. The walk therefore names -- and
+-- kills -- the descendants while the parentage still exists, then the group
+-- pass sweeps whatever stayed in the group.
+--
+-- Returns `{ mode, pgid, reaped, survivors }`, each entry `{ pid, command, task }`.
+local function drain(started, job, opts, timed_out)
+  opts = type(opts) == "table" and opts or {}
+  local graces = {
+    cwd = opts.worktree,
+    task_id = opts.task_id,
+    term_grace_ms = opts.term_grace_ms,
+    kill_grace_ms = opts.kill_grace_ms,
+  }
+  local report = { mode = started.mode, pgid = nil, reaped = {}, survivors = {} }
+
+  if started.mode == "group" then
+    report.pgid = read_leader(started.leader_path)
+  end
+
+  local function absorb(other)
+    for _, item in ipairs((other and other.reaped) or {}) do
+      report.reaped[#report.reaped + 1] = item
+    end
+    for _, item in ipairs((other and other.survivors) or {}) do
+      report.survivors[#report.survivors + 1] = item
+    end
+  end
+
+  -- First pass: parentage. Run while the job that owns the descendants is
+  -- still alive (a timed out check), or always in direct mode, where the job
+  -- pid is the only rooted handle there is. On the success path the job has
+  -- exited and its children are reparented, so the walk could only anchor on a
+  -- pid the system may already have reused: it is skipped there.
+  if timed_out or started.mode == "direct" then
+    local pid = job_pid(job)
+    if pid then
+      absorb(M.reap_tree(pid, graces))
+    end
+  end
+
+  -- Second pass: the process group, which still holds the children that kept
+  -- it (a plain `sleep 30 &`) even after their parent was reparented.
+  if started.mode == "group" then
+    if report.pgid then
+      absorb(M.reap_group(report.pgid, graces))
+    else
+      report.unreapable = "the check's process group could not be read back from "
+        .. tostring(started.leader_path)
+      report.survivors[#report.survivors + 1] = {
+        pid = nil,
+        command = opts.command,
+        task = opts.task_id,
+      }
+    end
+  end
+
+  return report
+end
+
 -- Run every declared check, in order, and stop early when asked.
 --
 -- `opts.root` and `opts.task_id` scope the checks' XDG_STATE_HOME: passed both,
@@ -554,8 +671,9 @@ end
 -- verdict is then never `ok`, so a cancelled task cannot be read as green.
 --
 -- The three outcome paths -- success, failure, timeout -- all go through the
--- same drain, and a check that cannot be given its own process group is refused
--- by `start` before it forks anything (see the process hygiene notes above).
+-- same drain: the check's own process group when the host has one, and its
+-- descendants by parentage when it does not (see the process hygiene notes
+-- above and `drain`).
 function M.run(checks, opts)
   opts = type(opts) == "table" and opts or {}
   if not is_non_empty(opts.worktree) then
@@ -607,9 +725,9 @@ function M.run(checks, opts)
     end
 
     local started = os.time()
-    local job, leader_path = start(check, opts.worktree, state_home)
+    local job, spec = start(check, opts.worktree, state_home, opts)
     if not job then
-      return nil, leader_path
+      return nil, spec
     end
 
     local ok_wait, awaited = pcall(maki.fn.jobwait, job, timeout_ms)
@@ -619,55 +737,25 @@ function M.run(checks, opts)
       or type(result) ~= "table"
       or result.exit_code == nil
 
-    -- Drain the whole group, not the direct pid: a check that forked a child
-    -- (or a shell that backgrounded one) must not leak it past its verdict.
-    -- The pgid comes from the leader file only: `start` refuses to run a check
-    -- it cannot name a group for, so a missing pgid is a defect, not a reason
-    -- to signal a bare pid.
-    local pgid = read_leader(leader_path)
-    local reaped, survivors, unreapable = {}, {}, nil
-    if pgid then
-      local drained = M.reap_group(pgid, {
-        cwd = opts.worktree,
-        task_id = opts.task_id,
-        term_grace_ms = opts.term_grace_ms,
-        kill_grace_ms = opts.kill_grace_ms,
-      })
-      reaped = drained.reaped or {}
-      survivors = drained.survivors or {}
-    else
-      unreapable = "the check's process group could not be read back from "
-        .. tostring(leader_path)
-      survivors = { { pid = nil, command = check, task = opts.task_id } }
-    end
-
-    -- Second pass, only while the job is still ours (it never exited): a check
-    -- that puts a child in a session of its own escapes the group but keeps the
-    -- parentage, so the ppid walk rooted at the job is the only thing that still
-    -- reaches it. On the success path the job is gone and the walk would be
-    -- anchored on a pid the system may have reused, so it is not attempted.
-    if timed_out then
-      local ok_info, info = pcall(maki.fn.jobinfo, job)
-      local job_pid = ok_info and type(info) == "table" and tonumber(info.pid) or nil
-      if job_pid then
-        local escaped = M.reap_tree(job_pid, {
-          cwd = opts.worktree,
-          task_id = opts.task_id,
-          term_grace_ms = opts.term_grace_ms,
-          kill_grace_ms = opts.kill_grace_ms,
-        })
-        for _, item in ipairs(escaped.reaped or {}) do
-          reaped[#reaped + 1] = item
-        end
-        for _, item in ipairs(escaped.survivors or {}) do
-          survivors[#survivors + 1] = item
-        end
-      end
-    end
+    -- Drain everything the check started, whatever the outcome: the
+    -- descendants by parentage first (an escapee is only reachable while its
+    -- parent lives), then the process group, so neither a forked nor a
+    -- backgrounded child outlives its verdict.
+    local drained = drain(spec, job, {
+      worktree = opts.worktree,
+      task_id = opts.task_id,
+      command = check,
+      term_grace_ms = opts.term_grace_ms,
+      kill_grace_ms = opts.kill_grace_ms,
+    }, timed_out)
+    local pgid = drained.pgid
+    local reaped = drained.reaped
+    local survivors = drained.survivors
+    local unreapable = drained.unreapable
 
     pcall(maki.fn.jobstop, job)
-    if is_non_empty(leader_path) then
-      pcall(fs.rm, leader_path)
+    if is_non_empty(spec.leader_path) then
+      pcall(fs.rm, spec.leader_path)
     end
 
     local code = type(result) == "table" and result.exit_code or nil
@@ -692,6 +780,7 @@ function M.run(checks, opts)
       timed_out = timed_out,
       cause = cause,
       pgid = pgid,
+      isolation = spec.mode,
       reaped = reaped,
       survivors = survivors,
       duration_ms = (os.time() - started) * 1000,
@@ -780,6 +869,11 @@ end
 
 -- The verdict: run the checks, and when they are red, go back to the last
 -- checkpoint unless the caller asked to keep the tree for inspection.
+--
+-- A cancellation is not a red check: it keeps `cancelled`/`skipped` so the
+-- caller can tell "a check failed" from "we stopped before the checks were
+-- done", and it never rolls the tree back -- there is no failed edit to undo,
+-- and resetting on a stop would throw away the work in progress.
 function M.verify(opts)
   opts = type(opts) == "table" and opts or {}
   if type(opts.checks) ~= "table" then
@@ -791,24 +885,23 @@ function M.verify(opts)
     return nil, rerr
   end
 
+  local verdict = {
+    ok = run.ok,
+    results = run.results,
+    failed = run.failed,
+    rolled_back = false,
+    ran = run.ran,
+    cancelled = run.cancelled or nil,
+    skipped = run.skipped or {},
+  }
+
   if run.ok then
-    return {
-      ok = true,
-      results = run.results,
-      failed = {},
-      rolled_back = false,
-      ran = run.ran,
-    }
+    verdict.failed = {}
+    return verdict
   end
 
-  if opts.rollback == false then
-    return {
-      ok = false,
-      results = run.results,
-      failed = run.failed,
-      rolled_back = false,
-      ran = run.ran,
-    }
+  if run.cancelled or opts.rollback == false then
+    return verdict
   end
 
   local rb, berr = M.rollback(opts)
@@ -816,15 +909,10 @@ function M.verify(opts)
     return nil, berr
   end
 
-  return {
-    ok = false,
-    results = run.results,
-    failed = run.failed,
-    rolled_back = true,
-    checkpoint = rb.checkpoint,
-    sha = rb.sha,
-    ran = run.ran,
-  }
+  verdict.rolled_back = true
+  verdict.checkpoint = rb.checkpoint
+  verdict.sha = rb.sha
+  return verdict
 end
 
 -- The report is the durable half of the verdict: a red check that nobody can
