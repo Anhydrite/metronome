@@ -328,6 +328,36 @@ return function()
   has(trans_log, "deployed, then refused", "the refused-transition log keeps the runner output")
   has(trans_log, "## Cleanup", "the refused-transition log carries the cleanup summary")
 
+  -- Deploy: a raising plan does not skip the cleanup ---------------------------
+
+  -- The plan is an injected call and may raise. The contract is a result table
+  -- and the cleanup must still run: a raise before the runner is exactly the
+  -- case a bare `M.plan` outside a pcall used to turn into "no result at all",
+  -- leaving the residue behind.
+  local id_raise = "T-20261128-clean-plan-raise"
+  make_task(id_raise)
+  write_checks(id_raise, true)
+  must({ "touch", join(repo, ".git", "index.lock") }, base, "stale index.lock before the raise")
+
+  local real_plan = deploy.plan
+  deploy.plan = function()
+    error("plan boom")
+  end
+  local raise_ok, raise_run = pcall(deploy.run, opts_for(id_raise, {
+    confirmed = true,
+    runner = function()
+      return { ok = true, text = "should never run\n" }
+    end,
+  }))
+  deploy.plan = real_plan
+  eq(raise_ok, true, "a raising plan does not raise out of run()")
+  eq(type(raise_run), "table", "a raising plan still yields a result table")
+  eq(raise_run.ok, false, "a raising plan fails the deploy")
+  has(raise_run.error, "plan boom", "the failure carries the raise message")
+  eq(type(raise_run.cleanup), "table", "a raising plan still carries a cleanup summary")
+  eq(maki.fs.metadata(join(repo, ".git", "index.lock")), nil,
+    "a raising plan still removes the stale index.lock")
+
   -- Drain: the follow-up is performed by the same call ------------------------
 
   write_plan({ "# Deploy plan", "", "1. run the deploy script by hand" })
@@ -351,7 +381,6 @@ return function()
   local follow_calls = 0
   local followed = deploy.drain(drain_opts({
     confirmed = true,
-    follow_up = true,
     resolve = function(pending)
       if pending.base == "follow-a" then
         return id_follow_a
@@ -397,7 +426,6 @@ return function()
   local loop_calls = 0
   local bounded = deploy.drain(drain_opts({
     confirmed = true,
-    follow_up = true,
     resolve = function(pending)
       local number = tonumber(tostring(pending.base):match("loop%-(%d+)"))
       return number and loop_ids[number] or nil
