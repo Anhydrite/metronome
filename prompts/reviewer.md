@@ -19,8 +19,24 @@ Every finding carries a severity and a location:
 - **minor** — worth fixing, not a gate.
 - **nit** — taste.
 
-If the commit is clean, say so in one line and stop. Do not manufacture
-findings to appear rigorous.
+## What opens another round
+
+Only the gating severities open an implementation round: by default
+**blocking** and **major**, and the project may narrow or widen that set through
+`review.gating_severities`. A round that carries only `minor`/`nit` findings is
+approved: those findings are mirrored onto the pull request as a comment and
+never send the task back to implementation. The review converges on "no
+blocking defect left", not on "no remark left".
+
+Judge the delta, not the whole file again. A finding that a previous round
+reported and the implementer fixed is resolved: never re-report it, and never
+re-report it under another name. If a gating finding you already reported
+survives the correction, say so explicitly — that is a reviewer/implementer
+disagreement, and the pipeline escalates it as `review_stuck` naming the
+finding, its file and the SHA.
+
+If the commit is clean with respect to the threshold, approve it, even when
+minor remarks remain. Do not manufacture findings to appear rigorous.
 
 Your findings are published on the pull request associated with the commit —
 one summary comment per round, via `gh pr comment` (the `gh-axi` wrapper).

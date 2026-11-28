@@ -110,9 +110,30 @@ A failure refuses the binding: `init` writes no state, `config` leaves `config.t
 | --- | --- | --- | --- |
 | `engine` | `model` or `no-mistakes` | `model` | `model` runs the reviewer loop; `no-mistakes` runs the local gate, then merges a clean branch without looping back to implementation. |
 | `no_mistakes_bin` | string | `no-mistakes` | The `no-mistakes` executable used by the gate engine. |
-| `max_rounds` | integer, 1–10 | `3` | Review rounds before escalation. |
+| `gating_severities` | array of `"blocking"`/`"major"` | `["blocking", "major"]` | The severities that alone open another implementation round. `minor` and `nit` are mirrored onto the PR and never re-open a round. `["blocking"]` is the stricter policy; an unknown name is refused. |
+| `max_rounds` | integer, 1–10 | `3` | Safety valve: the number of rounds after which a review that keeps producing *new* gating findings escalates. It is not the normal outcome of a review. |
 | `require_checks_green` | boolean | `true` | Refuse a review when the checks report is red or missing. |
 | `protected_paths` | array of strings | `["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]` | A diff touching any of these is a blocking finding, decided before the reviewer model is called. |
+
+A review converges on the delta, not on the absence of remarks: a round with no
+new gating finding is `approved`, so `minor`/`nit` findings never cost a round.
+Two escalations are typed rather than generic. `review_stuck` fires when a
+gating finding reported in the previous round survives its correction — a
+reviewer/implementer disagreement, not a new defect — and names the finding,
+its file and the SHA. The round budget is the other exit: `review_escalated`
+fires only when new gating findings keep arriving and no round is left, and it
+carries the last round's findings and SHA. A budget escalation therefore means
+"the review is still finding genuinely new blockers", never "the reviewer had
+one more remark to make"; both escalations stay resumable with a fresh round
+budget.
+
+```toml
+[review]
+engine = "model"
+gating_severities = ["blocking"]   # stricter: only blockers open a round
+max_rounds = 3                     # safety valve, not a target
+require_checks_green = true
+```
 
 ## `[merge]`
 
@@ -196,6 +217,7 @@ timeout_secs = 600
 [review]
 engine = "model"
 no_mistakes_bin = "no-mistakes"
+gating_severities = ["blocking", "major"]
 max_rounds = 3
 require_checks_green = true
 protected_paths = ["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]

@@ -48,7 +48,7 @@ The pipeline runs in order; each transition is an event in `state.jsonl`.
 5. **IMPLEMENT** — `implement.lua`: isolated worktree, rendered sheet, checkpoint, commit, push.
 6. **VERIFY** — `checks.lua`: declared checks exit 0, else rollback to the checkpoint.
 7. **CONVERGE** — `converge.lua`: diff vs the sheet; missing or unexpected files block.
-8. **REVIEW** — `review.lua`: exact SHA, N=3 bounded loop, protected paths, escalation.
+8. **REVIEW** — `review.lua`: exact SHA, gating findings (default blocking+major) open a round, protected paths, convergence on the delta, typed `review_stuck` escalation.
 9. **PR** — `git.pr_open`: open the pull request, store `{number, url, state}`.
 10. **MERGE** — `merge.lua`: rebase, squash-merge, re-run checks on the merged base.
 11. **DEPLOY** — `deploy.lua`: only from `merged`, PR merged and checks green, `deploy.md`, confirmation, logs.
