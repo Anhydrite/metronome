@@ -27,6 +27,15 @@ local THINKING = {
 
 local MODEL_PATTERN = "^[a-z0-9_%-]+/[a-z0-9_.%-]+$"
 
+-- The severities a finding may use to open another implementation round.
+-- minor and nit are deliberately absent: they are mirrored, never gating.
+local GATING_SEVERITIES = {
+  blocking = true,
+  major = true,
+}
+
+local GATING_DEFAULT = { "blocking", "major" }
+
 -- Parsing -------------------------------------------------------------------
 
 local function trim(s)
@@ -189,6 +198,22 @@ function M.validate(config)
     problems[#problems + 1] = string.format("review.engine: unknown engine %q", tostring(review.engine))
   end
 
+  if type(review) == "table" and review.gating_severities ~= nil then
+    local gating = review.gating_severities
+    if type(gating) ~= "table" or #gating == 0 then
+      problems[#problems + 1] = "review.gating_severities must be a non-empty array of severities"
+    else
+      for _, severity in ipairs(gating) do
+        if type(severity) ~= "string" or not GATING_SEVERITIES[severity] then
+          problems[#problems + 1] = string.format(
+            "review.gating_severities: unknown severity %q (only blocking and major may gate a round)",
+            tostring(severity)
+          )
+        end
+      end
+    end
+  end
+
   local merge = config.merge
   if type(merge) == "table" and merge.max_conflict_retries ~= nil then
     local retries = merge.max_conflict_retries
@@ -223,6 +248,8 @@ function M.validate(config)
   config.review.no_mistakes_bin = config.review.no_mistakes_bin or "no-mistakes"
   config.review.max_rounds = config.review.max_rounds or 3
   config.review.require_checks_green = config.review.require_checks_green ~= false
+  config.review.gating_severities = config.review.gating_severities
+    or { GATING_DEFAULT[1], GATING_DEFAULT[2] }
   config.review.protected_paths = config.review.protected_paths
     or { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }
 

@@ -53,6 +53,11 @@ engine = "model"
 no_mistakes_bin = "no-mistakes"
 max_rounds = 3
 require_checks_green = true
+# The severities that alone open another implementation round. Every other
+# finding is mirrored as a PR comment and never reopens the loop, so a review
+# converges once nothing blocking is left. Only "blocking" and "major" are
+# accepted; use ["blocking"] for a stricter policy.
+# gating_severities = ["blocking", "major"]
 # A diff touching any of these is a blocking finding: an agent must not be
 # able to rewrite its own rules.
 protected_paths = ["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]
