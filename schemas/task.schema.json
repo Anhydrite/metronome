@@ -248,6 +248,14 @@
         "minLength": 1
       }
     },
+    "unchanged_files": {
+      "type": "array",
+      "description": "Files the task touches conceptually but must NOT modify: the counterpart of `files`, which stays the list of files the branch must change. A file belongs to at most one of the two lists.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "checks": {
       "type": "array",
       "description": "Commands that prove the task is done. A task is not done because the model says so; it is done when these exit 0.",
