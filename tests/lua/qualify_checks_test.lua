@@ -33,6 +33,7 @@ return function()
     -- word right after it (or a run of several of them) still gives it away.
     { "make it work", "prose with a pronoun after a make-like program" },
     { "pytest must succeed", "prose with a modal after a program word" },
+    { "start the server", "prose shaped as verb + determiner" },
     { "eslint --fix all of the files", "prose whose stop-words sit in a later run" },
     { 'echo "hello', "an unbalanced double quote" },
     { "echo 'hello", "an unbalanced single quote" },
@@ -83,6 +84,17 @@ return function()
     -- two bare words is program + argument, never a sentence.
     { "grep -rn the src", "a stop-word as a grep pattern" },
     { "grep -n the README", "a stop-word before a capitalised argument" },
+    -- A stop-word as the second bare token of a longer real invocation is an
+    -- argument, not a sentence: these must never be refused as prose.
+    { "make all test", "a grammatical make target followed by another target" },
+    { "make all install", "two grammatical make targets" },
+    { "grep the src", "a three-word grep for a grammatical pattern" },
+    { "echo the result", "an echo of a grammatical word" },
+    -- A program name may start with a digit or be a variable expansion: both
+    -- are executable shapes, not prose.
+    { "7z x file.7z", "a program name starting with a digit" },
+    { "2to3 -w .", "another digit-leading program name" },
+    { "$MAKE test", "a program chosen by a variable expansion" },
     -- A program that is not installed here is not a shape problem.
     { "terraform apply -auto-approve", "a plausible program word" },
     -- Shell syntax is executable, not prose: subshells, the test builtin and
@@ -118,6 +130,54 @@ return function()
   eq(#w2, 1, "an unresolvable program word is reported as a warning")
   eq(w2[1] and w2[1].severity ~= "blocking", true, "the warning is not blocking")
   eq(w2[1] and w2[1].rule, "unresolved_program", "the warning names its rule")
+
+  -- The default resolver (no injected `resolve_program`) really probes PATH
+  -- through `command -v`: a program no machine has yields the warning, a real
+  -- program does not. This pins the wiring in qualify.run, not just the
+  -- injected path.
+  local function resolver_runner(checks)
+    return function()
+      return {
+        ok = true,
+        text = maki.json.encode({
+          tasks = {
+            {
+              title = "resolver sheet",
+              intent = "inspect",
+              files = { "README.md" },
+              checks = checks,
+            },
+          },
+          questions = {},
+        }),
+        cost = 0,
+      }
+    end
+  end
+
+  local absent = q.run({
+    intention = "inspect",
+    runner = resolver_runner({ "metronome-no-such-program-xyz --version" }),
+    session_opts = {},
+    validator = function() return true, nil end,
+  })
+  eq(absent and absent.ok, true, "run accepts a sheet naming an absent program")
+  eq(absent and absent.tasks[1] and absent.tasks[1].quarantine, nil,
+    "an absent program does not quarantine through the default resolver")
+  eq(absent and absent.warnings[1] and absent.warnings[1].rule, "unresolved_program",
+    "the default resolver reports the program it cannot resolve")
+  has(absent and absent.warnings[1] and absent.warnings[1].message or "",
+    "metronome-no-such-program-xyz", "the default warning names the program")
+
+  local present = q.run({
+    intention = "inspect",
+    runner = resolver_runner({ "sh -c true" }),
+    session_opts = {},
+    validator = function() return true, nil end,
+  })
+  eq(present and present.ok, true, "run accepts a sheet naming a present program")
+  eq(#(present and present.warnings or {}), 0,
+    "the default resolver is silent for a program that resolves on PATH")
 
   -- normalize wires the resolver and surfaces the non-blocking warning ------
 

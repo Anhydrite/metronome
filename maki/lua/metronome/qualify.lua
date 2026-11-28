@@ -579,33 +579,70 @@ local PROSE_LEADERS = {
 
 -- Grammatical words that betray a sentence rather than a command. They only
 -- count inside a run of bare words: a flag, a path, an assignment or a quote
--- breaks the run, so `grep -r the src` and `go test ./...` stay commands. The
--- set deliberately omits words that are common command arguments (`run`,
--- `build`, `test`, `start`, `a`, `an`): a false refusal would block a
--- legitimate check, which is worse than letting a rare sentence through.
-local PROSE_STOPWORDS = {
-  ["the"] = true, ["this"] = true, ["that"] = true, ["these"] = true,
-  ["those"] = true, ["all"] = true, ["every"] = true, ["each"] = true,
+-- breaks the run, so `grep -r the src` and `go test ./...` stay commands.
+--
+-- The set is split by strength, because a false refusal would quarantine a
+-- legitimate check, which is worse than letting a rare sentence through:
+--
+-- * STRONG words are pronouns, modals and auxiliaries. They have no place as
+--   a bare argument of a real invocation, so one of them in a run of three or
+--   more bare words is enough to make it prose (`server must start`,
+--   `pytest must succeed`, `make it work`).
+-- * WEAK words are determiners, prepositions and conjugations. Real programs
+--   take them as plain arguments all the time (`make all test`,
+--   `grep the src`, `echo the result`), so they only make prose in pairs
+--   (`make sure the build passes`, `eslint --fix all of the files`).
+local PROSE_STRONG = {
   ["it"] = true, ["we"] = true, ["you"] = true, ["they"] = true,
-  ["he"] = true, ["she"] = true, ["must"] = true, ["should"] = true,
+  ["he"] = true, ["she"] = true, ["this"] = true, ["that"] = true,
+  ["these"] = true, ["those"] = true, ["must"] = true, ["should"] = true,
   ["shall"] = true, ["will"] = true, ["would"] = true, ["can"] = true,
   ["could"] = true, ["is"] = true, ["are"] = true, ["was"] = true,
   ["were"] = true, ["be"] = true, ["been"] = true, ["being"] = true,
-  ["has"] = true, ["have"] = true, ["had"] = true, ["do"] = true,
-  ["does"] = true, ["did"] = true, ["and"] = true, ["or"] = true,
-  ["not"] = true, ["of"] = true, ["to"] = true, ["in"] = true,
-  ["on"] = true, ["at"] = true, ["for"] = true, ["with"] = true,
-  ["from"] = true, ["by"] = true, ["as"] = true, ["when"] = true,
-  ["if"] = true, ["then"] = true, ["there"] = true, ["sure"] = true,
-  ["ensure"] = true, ["verify"] = true, ["passes"] = true,
-  ["starts"] = true, ["works"] = true, ["exists"] = true,
+  ["has"] = true, ["have"] = true, ["had"] = true, ["does"] = true,
+  ["did"] = true, ["il"] = true, ["elle"] = true, ["doit"] = true,
+  ["doivent"] = true, ["est"] = true, ["sont"] = true,
+}
+
+local PROSE_WEAK = {
+  ["the"] = true, ["all"] = true, ["every"] = true, ["each"] = true,
+  ["and"] = true, ["or"] = true, ["not"] = true, ["of"] = true,
+  ["to"] = true, ["in"] = true, ["on"] = true, ["at"] = true,
+  ["for"] = true, ["with"] = true, ["from"] = true, ["by"] = true,
+  ["as"] = true, ["when"] = true, ["if"] = true, ["then"] = true,
+  ["there"] = true, ["sure"] = true, ["ensure"] = true,
+  ["verify"] = true, ["passes"] = true, ["starts"] = true,
+  ["works"] = true, ["exists"] = true,
   ["le"] = true, ["la"] = true, ["les"] = true, ["des"] = true,
   ["du"] = true, ["ce"] = true, ["cette"] = true, ["ces"] = true,
-  ["il"] = true, ["elle"] = true, ["on"] = true, ["doit"] = true,
-  ["doivent"] = true, ["est"] = true, ["sont"] = true, ["et"] = true,
-  ["ou"] = true, ["ne"] = true, ["pas"] = true, ["pour"] = true,
-  ["dans"] = true, ["sur"] = true, ["avec"] = true, ["sans"] = true,
-  ["quand"] = true, ["si"] = true, ["alors"] = true,
+  ["et"] = true, ["ou"] = true, ["ne"] = true, ["pas"] = true,
+  ["pour"] = true, ["dans"] = true, ["sur"] = true, ["avec"] = true,
+  ["sans"] = true, ["quand"] = true, ["si"] = true, ["alors"] = true,
+}
+
+-- English/French verbs that open a sentence, never a program call. A run that
+-- starts with one of them and continues with a determiner is a sentence
+-- (`run the tests`, `start the server`). The set deliberately omits programs
+-- whose bare arguments look like determiners (`make all test`, `grep the
+-- src`): a false refusal is worse than letting a rare sentence through.
+local PROSE_VERBS = {
+  ["run"] = true, ["ensure"] = true, ["verify"] = true, ["check"] = true,
+  ["assert"] = true, ["confirm"] = true, ["validate"] = true,
+  ["execute"] = true, ["launch"] = true, ["start"] = true, ["stop"] = true,
+  ["install"] = true, ["create"] = true, ["remove"] = true,
+  ["delete"] = true, ["update"] = true, ["rename"] = true, ["print"] = true,
+  ["vérifier"] = true, ["verifier"] = true, ["lancer"] = true,
+  ["démarrer"] = true, ["demarrer"] = true,
+}
+
+local PROSE_DETERMINERS = {
+  ["the"] = true, ["a"] = true, ["an"] = true, ["this"] = true,
+  ["that"] = true, ["these"] = true, ["those"] = true, ["all"] = true,
+  ["every"] = true, ["each"] = true, ["my"] = true, ["our"] = true,
+  ["your"] = true, ["its"] = true, ["their"] = true, ["some"] = true,
+  ["any"] = true, ["no"] = true, ["le"] = true, ["la"] = true,
+  ["les"] = true, ["un"] = true, ["une"] = true, ["des"] = true,
+  ["ce"] = true, ["cette"] = true, ["ces"] = true,
 }
 
 -- Shell keywords and builtins that open a real, executable composition. They
@@ -655,37 +692,50 @@ local function looks_like_prose(words, program_index)
     runs[#runs + 1] = run
   end
   for _, words_run in ipairs(runs) do
-    local stops = 0
-    for _, word in ipairs(words_run) do
-      -- A shell keyword is syntax, not grammar: it proves the segment is a
-      -- real composition (`for f in src; do …; done`), so it never counts as a
-      -- prose stop-word.
-      if PROSE_STOPWORDS[word:lower()] and not SHELL_KEYWORDS[word:lower()] then
-        stops = stops + 1
-      end
-    end
     -- A two-word run is program + argument (`make all`, `echo on`,
     -- `git branch all`), never a sentence: many programs take a bare word
-    -- that happens to be grammatical. Only a longer run can be a sentence, so
-    -- the immediately-following grammatical word counts from three words on.
-    local after_program = words_run[2]
-    if #words_run >= 3 and after_program
-      and PROSE_STOPWORDS[after_program:lower()]
-      and not SHELL_KEYWORDS[after_program:lower()] then
-      return true
-    end
-    if stops >= 2 then
-      return true
+    -- that happens to be grammatical. Only a longer run can be a sentence.
+    if #words_run >= 3 then
+      local strong, weak = 0, 0
+      for _, word in ipairs(words_run) do
+        local lower = word:lower()
+        -- A shell keyword is syntax, not grammar: it proves the segment is a
+        -- real composition (`for f in src; do …; done`), so it never counts
+        -- as a prose stop-word.
+        if not SHELL_KEYWORDS[lower] then
+          if PROSE_STRONG[lower] then
+            strong = strong + 1
+          elseif PROSE_WEAK[lower] then
+            weak = weak + 1
+          end
+        end
+      end
+      -- A pronoun or a modal has no place as a bare argument of a real
+      -- invocation; two determiners/prepositions together read as a sentence.
+      if strong > 0 or weak >= 2 then
+        return true
+      end
+      -- Sentence shape: a verb-like opener followed by a determiner
+      -- (`run the tests`, `start the server`). A real program followed by a
+      -- determiner is not in the verb set (`grep the src`, `echo the result`),
+      -- so a legitimate check is never refused on that shape alone.
+      local opener = words_run[1]:lower()
+      local next_word = words_run[2]:lower()
+      if PROSE_VERBS[opener] and PROSE_DETERMINERS[next_word] then
+        return true
+      end
     end
   end
   return false
 end
 
--- A program word is a bare executable name, a path, a shell keyword/builtin or
--- a subshell whose leading parentheses are glued to the inner program
--- (`(cd src && make)`). Capitalised words and accented words are prose: shell
--- programs are lowercase by convention, and anything with a path separator
--- stays legal ("./Build.sh" exists).
+-- A program word is a bare executable name, a path, a shell keyword/builtin, a
+-- variable expansion (`$MAKE test`) or a subshell whose leading parentheses
+-- are glued to the inner program (`(cd src && make)`). Capitalised words and
+-- accented words are prose: shell programs are lowercase by convention, and
+-- anything with a path separator stays legal ("./Build.sh" exists). A name may
+-- start with a digit (`7z`, `2to3`) but a pure number is an argument, not a
+-- program.
 local function is_program_word(word)
   if type(word) ~= "string" or word == "" then
     return false
@@ -702,7 +752,16 @@ local function is_program_word(word)
   if SHELL_KEYWORDS[word] or SHELL_KEYWORDS[word:lower()] then
     return true
   end
-  if not word:match("^[%a_./~+][%w_./~+%-]*$") then
+  -- A variable expansion is a dynamically chosen program; its name is only
+  -- known at execution time, so the shape is executable.
+  if word:match("^%$[%a_{]") then
+    return true
+  end
+  if not word:match("^[%w_./~+][%w_./~+%-]*$") then
+    return false
+  end
+  -- Reject a bare number: it is an argument, never a program.
+  if not word:find("%a") then
     return false
   end
   if word:match("^[A-Z]") and not word:find("/", 1, true) then
@@ -1104,8 +1163,40 @@ end
 
 -- The default program resolver for a real qualification run: a bare name is
 -- probed on PATH, a path is left alone (it may be relative to the worktree at
--- execution time). The verdict is only ever used for a non-blocking warning,
--- so an inconclusive probe stays silent.
+-- execution time). The probe is `command -v "$1"`, exactly the mechanism
+-- preflight and the checks report use, so "resolves here" means the same
+-- thing everywhere; the program is passed as `$1`, never spliced into the
+-- script, so a name with shell metacharacters cannot inject into it. The
+-- verdict is only ever used for a non-blocking warning, so an inconclusive
+-- probe stays silent (nil).
+local function probe_program(program)
+  local args = { "sh", "-c", 'command -v "$1"', "sh", program }
+  local job_opts = { tail = 50 }
+  local ok_start, job, serr = pcall(maki.fn.jobstart, args, job_opts)
+  if not ok_start then
+    serr = job
+    job = nil
+  end
+  if not job and tostring(serr):find("no active task", 1, true) then
+    job_opts.scope = "plugin"
+    local ok_retry, retry_job, retry_err = pcall(maki.fn.jobstart, args, job_opts)
+    if ok_retry then
+      job, serr = retry_job, retry_err
+    else
+      job, serr = nil, retry_job
+    end
+  end
+  if not job then
+    return nil
+  end
+  local result = maki.fn.jobwait(job, 10000)
+  if type(result) ~= "table" or type(result.exit_code) ~= "number" then
+    pcall(maki.fn.jobstop, job)
+    return nil
+  end
+  return result.exit_code == 0
+end
+
 local function default_resolve_program(program)
   if type(program) ~= "string" or program == "" then
     return nil
@@ -1113,11 +1204,7 @@ local function default_resolve_program(program)
   if program:find("[/\\]") then
     return nil
   end
-  local ok, executable = pcall(maki.fn.executable, program)
-  if not ok then
-    return nil
-  end
-  return executable == 1
+  return probe_program(program)
 end
 
 -- Normalization --------------------------------------------------------------
