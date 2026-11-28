@@ -447,4 +447,105 @@ return function()
   eq(rec_line:find("unknown:", 1, true), 1, "describe starts with the unknown cause")
   eq(rec_line:find("no error details", 1, true), nil, "describe never says 'no error details'")
   eq(rec_line:find("(no message)", 1, true), nil, "describe never says '(no message)'")
+
+  -- Typed review disagreement: review_stuck is not a budget escalation ------
+
+  -- A repeated gating finding is a reviewer/implementer disagreement, not a
+  -- spent review budget: the diagnosis must name it and hand it to a human.
+  eq(in_set.review_stuck, true, "CAUSES contains review_stuck")
+
+  local stuck_message = "review stuck: blocking finding 'off-by-one in the retry bound' "
+    .. "in maki/lua/metronome/recover.lua at sha 4f2a1c9"
+  local stuck = recover.classify(stuck_message)
+  eq(stuck.cause, "review_stuck", "a repeated-finding review message is classified review_stuck")
+  eq(stuck.transient, false, "review_stuck is not transient: a retry repeats the same finding")
+  eq(stuck.retryable, false, "review_stuck is not retryable")
+  eq(stuck.remediable, true, "review_stuck needs a human remedy")
+  eq(type(stuck.remedy), "string", "review_stuck carries a remedy")
+  eq(#(stuck.remedy or "") > 0, true, "review_stuck's remedy is non-empty")
+  eq((stuck.remedy or ""):find("finding", 1, true) ~= nil, true,
+    "the review_stuck remedy names the finding to arbitrate")
+  eq((stuck.remedy or ""):find("file", 1, true) ~= nil, true,
+    "the review_stuck remedy names the file")
+  eq((stuck.remedy or ""):find("SHA", 1, true) ~= nil, true,
+    "the review_stuck remedy names the reviewed SHA")
+  eq(stuck.message:find("off-by-one in the retry bound", 1, true) ~= nil, true,
+    "the diagnosis keeps the finding")
+  eq(stuck.message:find("maki/lua/metronome/recover.lua", 1, true) ~= nil, true,
+    "the diagnosis keeps the file")
+  eq(stuck.message:find("4f2a1c9", 1, true) ~= nil, true,
+    "the diagnosis keeps the sha")
+  eq(cause_of("review_stuck: finding X in a.lua at sha abc123"), "review_stuck",
+    "the typed review_stuck token is recognised too")
+  eq(recover.decide(recover.record(stuck_message, nil, { now = 0 }), { now = 0 }).action,
+    "human", "review_stuck escalates to a human instead of auto-retrying")
+
+  -- Operator amendment (2026-11-28): review_stuck stays a typed, non-transient
+  -- cause (never a silent auto-retry) but IS a relaunchable review escalation:
+  -- a human relaunch gets a fresh round 0 with the findings kept as feedback.
+  -- Without it the relaunch would restart at the round already consumed and
+  -- re-escalate before any review could happen (T-20261122-0057 / #85).
+  local stuck_task = {
+    status = "failed",
+    failure = { cause = "review_stuck", phase = "review", message = stuck_message },
+    review = { round = 2, max_rounds = 3, findings = {
+      { severity = "blocking", message = "off-by-one in the retry bound",
+        path = "maki/lua/metronome/recover.lua", sha = "4f2a1c9" },
+    } },
+  }
+  eq(recover.is_review_escalation(stuck_task), true,
+    "review_stuck is a relaunchable review escalation")
+  local stuck_reset = recover.review_budget_reset(stuck_task)
+  eq(type(stuck_reset), "table", "review_stuck gets a fresh review budget on relaunch")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.round, 0,
+    "review_stuck goes back to round 0")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.max_rounds, 3,
+    "review_stuck keeps the review.max_rounds safety bound")
+  eq(stuck_reset and stuck_reset.review and #stuck_reset.review.findings, 1,
+    "review_stuck keeps the last findings as feedback")
+  eq(stuck_reset and stuck_reset.review and stuck_reset.review.findings[1]
+    and stuck_reset.review.findings[1].path, "maki/lua/metronome/recover.lua",
+    "review_stuck keeps the disputed finding's file")
+  eq(type(stuck_reset and stuck_reset.note), "string",
+    "the review_stuck reset carries an auditable note")
+  -- The fresh budget does not make the cause auto-retryable: it still escalates
+  -- to a human.
+  eq(stuck.transient, false, "the fresh budget never makes review_stuck transient")
+
+  -- A spent budget (review_escalated) keeps its fresh round 0 and its
+  -- findings as implementer feedback.
+  local escalated_task = {
+    status = "failed",
+    failure = { cause = "review_escalated", phase = "review",
+      message = "review escalated after 3 rounds" },
+    review = { round = 3, max_rounds = 3, findings = {
+      { severity = "major", message = "the retry bound is wrong",
+        path = "maki/lua/metronome/recover.lua", sha = "4f2a1c9" },
+    } },
+  }
+  eq(recover.is_review_escalation(escalated_task), true,
+    "review_escalated is a review budget escalation")
+  local reset = recover.review_budget_reset(escalated_task)
+  eq(type(reset), "table", "review_escalated gets a fresh review budget")
+  eq(reset and reset.review and reset.review.round, 0,
+    "review_escalated goes back to round 0")
+  eq(reset and reset.review and reset.review.max_rounds, 3,
+    "review_escalated keeps the budget size")
+  eq(reset and reset.review and #reset.review.findings, 1,
+    "review_escalated keeps the last findings as feedback")
+  eq(reset and reset.review and reset.review.findings[1]
+    and reset.review.findings[1].message, "the retry bound is wrong",
+    "review_escalated keeps the last round's finding")
+
+  -- The legacy shape (a stored round at the budget plus the review phase or
+  -- the escalation wording) is still recognised when no typed cause is there.
+  local legacy_task = {
+    status = "failed",
+    failure = { phase = "review", message = "review escalated after 3 rounds" },
+    review = { round = 3, max_rounds = 3 },
+  }
+  eq(recover.is_review_escalation(legacy_task), true,
+    "the legacy review escalation shape stays recognised")
+  eq(recover.review_budget_reset(legacy_task) ~= nil, true,
+    "a legacy review escalation still gets its budget reset")
 end

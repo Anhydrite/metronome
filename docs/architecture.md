@@ -20,14 +20,14 @@ Every module returns a table and never raises into maki. Fallible functions retu
 | `checks.lua` | Run the declared commands, capture the report, roll back on red. |
 | `preflight.lua` | Prove the environment before binding: git identity, a throwaway probe commit, declared commands on `PATH`, the base branch on `origin`, and `python3` importing `jsonschema`; structured, actionable failures in one pass. |
 | `converge.lua` | Compare the diff with the task's declared files; one repair turn if they differ. |
-| `review.lua` | Review one exact SHA, store findings, bound the rounds, escalate, and mirror findings onto the PR. |
+| `review.lua` | Review one exact SHA, store findings, converge on the delta (only new gating findings re-open a round), escalate with the typed cause `review_stuck`, and mirror findings onto the PR. |
 | `no_mistakes.lua` | Run the local `no-mistakes` gate as the review engine: clean, push, open the PR, then merge without a review/implement loop. |
 | `merge.lua` | Rebase on the fresh base, merge the PR, re-run the checks on the merged base. |
 | `deploy.lua` | Run `deploy.md` with the user in the loop, guarded by a merged PR and green checks. |
 | `calibrate.lua` | Analyze the repository and generate `review-rules.md`; ingest feedback. |
 | `pipeline.lua` | Scheduler: dependencies, `max_parallel` (a retry or a resume is parked `slot_wait` when no slot is free), runs-alone rule for undeclared files, stall detection, resume. |
 | `runtime.lua` | The production runtime the tools and commands call: paths, init, config (read and merge-update), submit, status (including the named dependency and slot wait), answer, retry, abandon, calibrate, panel, resume, feedback, mode. |
-| `recover.lua` | Classify a run error into a closed, typed cause with an actionable remedy, then record and decide a bounded exponential-backoff retry (`auto_retry`, `human` or `none`). No I/O, never raises. |
+| `recover.lua` | Classify a run error into a closed, typed cause — including `review_stuck`, a gating finding that survived its correction — with an actionable remedy, then record and decide a bounded exponential-backoff retry (`auto_retry`, `human` or `none`). A review escalation is relaunchable with a fresh round budget. No I/O, never raises. |
 | `mode.lua` | Persist the on/off routing flag, contribute a routing prompt hint evaluated before every run, and guard the main session from `write`/`edit`/`bash` while the mode is on. |
 | `fence.lua` | Wrap untrusted output in sentinels and escape forged sentinels. |
 | `tools.lua` | The twelve agent tools, as thin adapters over an injected runtime. |
@@ -78,7 +78,7 @@ One task goes through these phases, each owned by a module:
 3. **Implement** — `implement.lua` creates the worktree from the base branch, checkpoints the starting SHA, runs the implementer, commits and pushes.
 4. **Verify** — `checks.lua` runs the declared commands in the worktree. A red check rolls back to the checkpoint and sends the task back to `running`.
 5. **Converge** — `converge.lua` compares the diff with the declared files. A missing or unexpected file gets one repair turn; the verdict is the diff after the turn, never the model's word.
-6. **Review** — `review.lua` reads the exact HEAD SHA, lists the changed files, refuses a protected path before any model call, then asks the reviewer for structured findings. Blocking or major findings send the task to `changes_requested`; the loop is bounded, then escalates. Each round's findings are mirrored onto the PR with `gh pr comment`. With `review.engine = "no-mistakes"`, the local `no-mistakes` gate replaces the loop: it cleans, pushes and opens the PR, and a clean gate is merged without re-entering implementation.
+6. **Review** — `review.lua` reads the exact HEAD SHA, lists the changed files, refuses a protected path before any model call, then asks the reviewer for structured findings. Only gating findings (default `blocking` and `major`, set by `review.gating_severities`) re-open a round; `minor`/`nit` findings are approved and mirrored on the PR. The loop converges on the delta: a round with no *new* gating finding is `approved`, a gating finding repeated after its correction escalates with the typed cause `review_stuck` instead of spending a round, and `review.max_rounds` stays the safety valve for rounds that keep producing new blockers, carrying the last round's findings. Each round's findings are mirrored onto the PR with `gh pr comment`. With `review.engine = "no-mistakes"`, the local `no-mistakes` gate replaces the loop: it cleans, pushes and opens the PR, and a clean gate is merged without re-entering implementation.
 7. **PR** — `git.pr_open` creates the pull request, stores it on the task and moves it to `pr_open`.
 8. **Merge** — `merge.lua` rebases on the fresh base, merges through `gh`, and re-runs the checks on the merged base. A red base fails the task.
 9. **Deploy** — `deploy.lua` requires a merged PR (stored and live), a green checks report and an existing `deploy.md`, asks for confirmation, then runs the plan.

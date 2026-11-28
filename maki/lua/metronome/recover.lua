@@ -44,6 +44,7 @@ M.CAUSES = {
   "convergence_unexpected_change",
   "auth",
   "review_escalated",
+  "review_stuck",
   "unknown",
 }
 
@@ -304,6 +305,22 @@ local RULES = {
     },
     transient = true,
     remedy = "revert the change to the file that must not be modified or is out of scope, or declare it in the sheet.",
+  },
+  {
+    cause = "review_stuck",
+    -- The reviewer and the implementer disagree: the same gating finding comes
+    -- back after a correction. It is not a spent budget and never a silent
+    -- auto-retry, so the cause stays typed and non-transient: a human has to
+    -- arbitrate the named finding, its file and the reviewed SHA. But the
+    -- escalation IS relaunchable: a human relaunch gets a fresh review round
+    -- budget (see review_budget_reset), otherwise it would replay the already
+    -- consumed round and re-escalate before any review could happen.
+    patterns = {
+      "review stuck",
+      "review_stuck",
+    },
+    transient = false,
+    remedy = "arbitrate the reviewer/implementer disagreement by hand: the named finding, its file and the reviewed SHA are the subject, then relaunch with metronome_retry (or /metronome resume) to grant a fresh review budget while the findings stay as implementer feedback.",
   },
   {
     cause = "review_escalated",
@@ -796,6 +813,8 @@ function M.decide(failure, opts)
     why = "authentication must be fixed before any retry can succeed"
   elseif cause == "review_escalated" then
     why = "the review budget is spent: a human must relaunch the task with a fresh review round budget"
+  elseif cause == "review_stuck" then
+    why = "the reviewer repeatedly reports the same gating finding: a human must resolve the disagreement and relaunch the task with a fresh review round budget"
   elseif cause == "unknown" then
     why = "unknown cause: a human must inspect the transcript"
   elseif cause == "conflict" then
@@ -859,18 +878,24 @@ end
 
 -- Review budget ---------------------------------------------------------------
 
--- Is this task's failure a review escalation? Two shapes are admitted:
---   * the typed cause `review_escalated`, written by the current pipeline;
---   * a legacy escalation, where the task carries a stored round that reached
---     its budget AND the review phase or the escalation wording proves the
---     review is what failed it. A task that simply reached its round count
---     (an in-flight round, a task parked for another reason) is not one.
+-- Is this task's failure a review escalation? Two typed causes are admitted:
+--   * `review_escalated`, written by the current pipeline for an exhausted
+--     safety budget;
+--   * `review_stuck`, a reviewer/implementer disagreement over a finding that
+--     survived a correction. It stays non-transient (no silent auto-retry) but
+--     it is a relaunchable escalation: a human relaunch needs a fresh budget,
+--     otherwise it restarts at the round already consumed and re-escalates
+--     before any review could happen (T-20261122-0057 / #85).
+-- A legacy escalation is also admitted, where the task carries a stored round
+-- that reached its budget AND the review phase or the escalation wording proves
+-- the review is what failed it. A task that simply reached its round count (an
+-- in-flight round, a task parked for another reason) is not one.
 function M.is_review_escalation(task)
   if type(task) ~= "table" then
     return false
   end
   local failure = type(task.failure) == "table" and task.failure or nil
-  if failure and failure.cause == "review_escalated" then
+  if failure and (failure.cause == "review_stuck" or failure.cause == "review_escalated") then
     return true
   end
 
@@ -889,11 +914,14 @@ function M.is_review_escalation(task)
   return contains(text, "review escalated")
 end
 
--- The fresh review budget a relaunch grants an escalated task: the counter
--- goes back to 0 in the same gesture as the move back to `running`, the last
--- round's findings stay as the implementer's feedback (otherwise the relaunch
--- repeats the same diff), and the reset carries the note that makes it
--- auditable. Returns nil when the task was not escalated by its review; no I/O.
+-- The fresh review budget a relaunch grants an escalated task (both typed
+-- causes, `review_escalated` and `review_stuck`, plus the legacy shape): the
+-- counter goes back to 0 in the same gesture as the move back to `running`, the
+-- last round's findings stay as the implementer's feedback (otherwise the
+-- relaunch repeats the same diff), and the reset carries the note that makes it
+-- auditable. A `review_stuck` without a fresh budget would restart at the round
+-- already consumed and re-escalate before any review could happen. Returns nil
+-- when the task was not escalated by its review; no I/O.
 function M.review_budget_reset(task)
   if not M.is_review_escalation(task) then
     return nil
