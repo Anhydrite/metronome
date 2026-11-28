@@ -1381,13 +1381,29 @@ function M.new(deps)
       if not cres then
         return { ok = false, error = "cannot verify the merged base: " .. tostring(cerr) }
       end
-      if cres.ok == false then
-        return { ok = false, error = "post-merge checks failed", checks = cres }
-      end
       checks_result = cres
     end
+    -- The report is the durable half of the verdict: write it on green AND on
+    -- red, before the deploy guard reads it. A red post-merge run returns after
+    -- the write, so its error can name the file a human will read.
+    local checks_report_path = nil
     if checks_result and type(deps.checks.write_report) == "function" then
-      deps.checks.write_report(paths.root, task_id, checks_result)
+      checks_report_path = deps.checks.write_report(paths.root, task_id, checks_result)
+    end
+    if checks_result and checks_result.ok == false then
+      local reason = "post-merge checks failed"
+      if is_non_empty(checks_result.error) then
+        reason = checks_result.error
+      end
+      if is_non_empty(checks_report_path) then
+        reason = reason .. "\nreport: " .. checks_report_path
+      end
+      return {
+        ok = false,
+        error = reason,
+        checks = checks_result,
+        report_path = checks_report_path,
+      }
     end
 
     if cfg.deploy and cfg.deploy.auto_deploy then
@@ -1652,7 +1668,7 @@ function M.new(deps)
       end
 
       local checks = task.checks or cfg.checks.default
-      local verified = deps.checks.verify({
+      local verified, verify_err = deps.checks.verify({
         checks = checks,
         worktree = worktree,
         timeout_ms = (cfg.checks.timeout_secs or 600) * 1000,
@@ -1663,14 +1679,33 @@ function M.new(deps)
         task_id = task_id,
       })
       if not verified or not verified.ok then
+        -- checks.verify writes the report itself and builds an error that names
+        -- the written path, the failing command and its output: relay it
+        -- verbatim, so the journal and the retry carry the diagnosis instead of
+        -- a generic "checks failed".
+        local reason = nil
+        if type(verified) == "table" and is_non_empty(verified.error) then
+          reason = verified.error
+        elseif is_non_empty(verify_err) then
+          reason = verify_err
+        else
+          reason = "checks failed"
+        end
         return nil, {
           ok = false,
           phase = "verify",
-          error = (verified and verified.error) or "checks failed",
+          error = reason,
           impl = impl,
+          report_path = type(verified) == "table" and verified.report_path or nil,
         }
       end
-      deps.checks.write_report(paths.root, task_id, verified, {})
+      -- A checks module from an older caller may not write the report itself:
+      -- keep the green write so the deploy guard always finds the file. The real
+      -- checks.verify returns report_path, so its own write is not duplicated.
+      if type(deps.checks.write_report) == "function"
+        and not (type(verified) == "table" and is_non_empty(verified.report_path)) then
+        deps.checks.write_report(paths.root, task_id, verified, {})
+      end
 
       -- The worktree is cut from origin/<base>, so the diff must be read
       -- against the same ref, refreshed by the rebase above. The local base
