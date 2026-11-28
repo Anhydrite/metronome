@@ -13,7 +13,9 @@
 #   - the thinking levels in roles.lua match the config schema enum;
 #   - the statuses in state.lua match the task schema enum, and every
 #     transition target is a known status;
-#   - templates/config.toml satisfies schemas/config.schema.json.
+#   - templates/config.toml satisfies schemas/config.schema.json;
+#   - the task JSON contract of the validated tree holds (tests/validate-task.sh
+#     when that tree has one, so a schema change cannot silently invalidate it).
 #
 # --root validates another tree (used by tests/validate.sh to prove that drift
 # is refused). The validator tool itself always comes from this repository.
@@ -259,6 +261,24 @@ else
   python3 "$SELF_ROOT/tools/validate-config.py" \
     "$ROOT/templates/config.toml" \
     "$ROOT/schemas/config.schema.json" >&2 || true
+fi
+
+# Task contract --------------------------------------------------------------
+
+# The contract the Lua side relies on lives in tests/validate-task.sh. Running
+# it here closes the blind spot that let #107 drift: the schema accepted
+# `acceptance` while that test still demanded its rejection, and nothing called
+# it. A partial fixture tree (tests/validate.sh copies only schemas, prompts,
+# templates, roles.lua and state.lua) has no tests/, so the skip is explicit.
+if [[ -f "$ROOT/tests/validate-task.sh" ]]; then
+  if task_out="$(bash "$ROOT/tests/validate-task.sh" 2>&1)"; then
+    ok "task"
+  else
+    fail "tests/validate-task.sh failed"
+    printf '%s\n' "$task_out" >&2
+  fi
+else
+  echo "note: no tests/validate-task.sh under $ROOT; task contract skipped for this partial fixture"
 fi
 
 echo ""
