@@ -11,6 +11,12 @@
 -- pipeline, implement, checks, review, merge, deploy, git -- against a real
 -- git repository, a bare remote and a fake `gh`.
 --
+-- The tasks are driven as interleaved coroutines: one pipeline per task, one
+-- admission-controlled scheduler that keeps up to max_parallel of them in
+-- flight, and a peak the driver measures itself (its in-flight counter), never a
+-- replay of the journal. `--timeout` is a hard bound: every module call gets a
+-- timeout clamped to the remaining budget, so the run cannot drift past it.
+--
 -- Two phases share this file:
 --   E2E_STRESS_PHASE=base   materialise the fixture's green base tree in REPO
 --                           (the shell commits and pushes it before the run);
@@ -40,6 +46,9 @@ local EXPECTED = tonumber(env("E2E_STRESS_TASKS") or "") or 16
 local TIMEOUT = tonumber(env("E2E_STRESS_TIMEOUT") or "") or 300
 local FAULT = env("E2E_STRESS_FAULT") or ""
 local SEED = env("E2E_STRESS_SEED") or "stress"
+-- The scheduler bound the harness exercises. The generated config must agree;
+-- the admission control below enforces this number on real in-flight tasks.
+local MAX_PARALLEL = 16
 
 local out = {}
 local failed = false
@@ -236,10 +245,6 @@ local function fail_task(id, cause)
   end
 end
 
-local function deadline_passed(deadline)
-  return os.time() > deadline
-end
-
 -- Task selection -------------------------------------------------------------
 
 -- With fewer than 16 tasks the first four must still share a cluster, otherwise
@@ -289,8 +294,15 @@ if cfg then
 end
 
 if not config_ok or not cfg then
-  push("FAIL")
-  maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  -- Never a bare FAIL: the problems list names the task and the cause, which is
+  -- the contract the harness exits on. A bare FAIL would exit non-zero muted.
+  if #problems == 0 then
+    problem("(global)", "generated config is unusable: " .. tostring(CONFIG_PATH))
+  end
+  for _, item in ipairs(problems) do
+    fail_line(item.id, item.cause)
+  end
+  finish()
   return
 end
 
@@ -322,8 +334,7 @@ local applied, apply_err = qualify.apply(state, STATE_ROOT, { ok = true, tasks =
 })
 if not applied then
   fail_line("(missing)", "cannot submit the intentions: " .. tostring(apply_err))
-  push("FAIL")
-  maki.fs.write(RESULT, table.concat(out, "\n") .. "\n")
+  finish()
   return
 end
 ok("submit " .. #task_ids .. " intentions")
@@ -333,7 +344,7 @@ ok("submit " .. #task_ids .. " intentions")
 local tick = pipeline.tick({
   state = state,
   root = STATE_ROOT,
-  max_parallel = 16,
+  max_parallel = MAX_PARALLEL,
   stall = false,
   apply = true,
   dispatch = function() end,
@@ -344,7 +355,8 @@ elseif #tick.started ~= #task_ids then
   fail_line("(global)", string.format("scheduler started %d of %d tasks",
     #tick.started, #task_ids))
 else
-  ok("scheduler started " .. #tick.started .. " tasks under max_parallel 16")
+  ok("scheduler started " .. #tick.started .. " tasks under max_parallel "
+    .. MAX_PARALLEL)
 end
 
 -- Fault injection (off by default) -------------------------------------------
@@ -371,230 +383,382 @@ if fault_id then
   end
 end
 
+-- Wall-clock bound -----------------------------------------------------------
+--
+-- `--timeout` is a hard bound, not an advisory one: every module call gets a
+-- timeout clamped to the remaining budget, and no new step starts once the
+-- budget is gone. An overrun therefore fails by name instead of letting the run
+-- drift past the declared duration.
+
 local deadline = os.time() + TIMEOUT
 
--- Implement, verify, review, PR ----------------------------------------------
+local function remaining_ms()
+  local left = deadline - os.time()
+  if left <= 0 then
+    return 0
+  end
+  return math.floor(left * 1000)
+end
 
-for _, id in ipairs(task_ids) do
-  if deadline_passed(deadline) then
-    problem(id, "timeout before implementation")
-  elseif status_of(id) == "running" then
-    local intent = intents_by_id[id]
-    local impl = implement.run({
-      task = task_of(id),
-      repo = REPO,
-      state = state,
-      root = STATE_ROOT,
-      git = git,
-      worktree_root = WORKTREES,
-      tasks_dir = TASKS_DIR,
-      remote = "origin",
-      base_ref = "main",
-      runner = function(request)
-        local worktree = join(WORKTREES, request.task_id)
-        apply_files(worktree, intent)
-        return { ok = true, text = "wrote " .. #intent.files .. " files" }
-      end,
-      session_opts = SESSION,
-      state_root = RUNS,
-      ctx = "stress",
-      max_attempts = 1,
-      deadline_secs = 60,
-    })
-    if not impl.ok then
-      fail_task(id, "implement: " .. tostring(impl.error))
-    else
-      local verified = checks.verify({
-        checks = intent.checks,
-        worktree = impl.ctx.worktree,
-        root = STATE_ROOT,
-        task_id = id,
-        state = state,
-        git = git,
-        rollback = true,
-        timeout_ms = 60000,
-      })
-      if not (verified and verified.ok) then
-        fail_task(id, "checks: " .. tostring(verified and verified.error or "no result"))
-      else
-        checks.write_report(STATE_ROOT, id, verified, {})
-        state.transition(STATE_ROOT, id, "verifying", { phase = "verify" })
-        state.transition(STATE_ROOT, id, "reviewing", { phase = "review" })
-        local reviewed = review.review({
-          task = id,
-          worktree = impl.ctx.worktree,
-          base = "origin/main",
-          git = git,
-          state = state,
-          root = STATE_ROOT,
-          runner = function()
-            return { ok = true, text = '{"findings":[]}' }
-          end,
-          tasks_dir = TASKS_DIR,
-          repo = REPO,
-          state_root = RUNS,
-          ctx = "stress",
-          session_opts = SESSION,
-          fence = fence,
-        })
-        if not (reviewed and reviewed.ok and reviewed.approved) then
-          fail_task(id, "review: " .. tostring(reviewed and reviewed.error or "not approved"))
-        else
-          local pr = git.pr_open(state, STATE_ROOT, id, {
-            repo = REPO,
-            worktree = impl.ctx.worktree,
-            base = "main",
-            head = impl.ctx.branch,
-            title = intent.title,
-            body = "Deterministic stress task.",
-            gh = "gh",
-          })
-          if not pr then
-            fail_task(id, "pr: pull request could not be opened")
-          else
-            ok("task " .. id .. " reviewed and PR opened")
-          end
-        end
-      end
-    end
+-- Milliseconds left, capped by `cap` (nil = no cap). Zero means the budget is
+-- exhausted: no caller may start a step on it.
+local function budget_ms(cap)
+  local left = remaining_ms()
+  if left <= 0 then
+    return 0
+  end
+  if cap and cap < left then
+    return cap
+  end
+  return left
+end
+
+local function budget_secs(cap)
+  local ms = budget_ms(cap and cap * 1000 or nil)
+  if ms <= 0 then
+    return 0
+  end
+  return math.max(1, math.floor(ms / 1000))
+end
+
+local function timeout_cause(phase)
+  return string.format("timeout: the %ds budget ran out before %s", TIMEOUT, phase)
+end
+
+local function expire(id, phase)
+  problem(id, timeout_cause(phase))
+end
+
+-- Concurrency ----------------------------------------------------------------
+--
+-- Implement, verify, review and PR run for every task through
+-- `maki.async.gather`, which really overlaps the coroutines on the host
+-- scheduler: the peak the driver reports is its own in-flight count, measured
+-- while the turns overlapped, not a replay of the journal. Merge and deploy stay
+-- sequential because both move the shared base.
+--
+-- Without a real async host the parallel stage cannot exist, so the driver says
+-- so by name instead of degrading into a sequential run labelled parallel.
+
+local gather = maki.async and maki.async.gather
+if type(gather) ~= "function" then
+  fail_line("(global)", "the host exposes no maki.async.gather: "
+    .. "the tasks cannot run in parallel")
+  finish()
+  return
+end
+
+local max_conflict_retries =
+  tonumber(cfg.merge and cfg.merge.max_conflict_retries) or 2
+local conflict_repairs = 0
+
+local inflight = 0
+local peak_inflight = 0
+
+local function enter()
+  inflight = inflight + 1
+  if inflight > peak_inflight then
+    peak_inflight = inflight
   end
 end
 
--- Merge, repair, verify ------------------------------------------------------
+local function leave()
+  inflight = inflight - 1
+end
 
-local max_conflict_retries = tonumber(cfg.merge and cfg.merge.max_conflict_retries) or 2
-local conflict_repairs = 0
+for index = MAX_PARALLEL + 1, #task_ids do
+  fail_task(task_ids[index], string.format(
+    "driver: %d tasks submitted for a max_parallel of %d", #task_ids, MAX_PARALLEL))
+end
+
+-- Stage 1: implement, verify, review, PR -------------------------------------
+--
+-- One coroutine per task, all in flight at once. A stage returns the cause of
+-- its failure (nil on success); the state write happens after the gather, so a
+-- failure is never recorded by a turn that is still racing the others.
+
+local function stage_one(id)
+  local intent = intents_by_id[id]
+  if not intent then
+    return "driver: no fixture intent for this task"
+  end
+  if remaining_ms() <= 0 then
+    return timeout_cause("implementation")
+  end
+  local start_status = status_of(id)
+  if start_status ~= "running" then
+    return "driver: task is " .. tostring(start_status) .. " before implementation"
+  end
+
+  local impl = implement.run({
+    task = task_of(id),
+    repo = REPO,
+    state = state,
+    root = STATE_ROOT,
+    git = git,
+    worktree_root = WORKTREES,
+    tasks_dir = TASKS_DIR,
+    remote = "origin",
+    base_ref = "main",
+    runner = function(request)
+      local worktree = join(WORKTREES, request.task_id)
+      apply_files(worktree, intent)
+      return { ok = true, text = "wrote " .. #intent.files .. " files" }
+    end,
+    session_opts = SESSION,
+    state_root = RUNS,
+    ctx = "stress",
+    max_attempts = 1,
+    deadline_secs = budget_secs(60),
+  })
+  if not impl.ok then
+    return "implement: " .. tostring(impl.error)
+  end
+
+  if budget_ms() <= 0 then
+    return timeout_cause("checks")
+  end
+  local verified = checks.verify({
+    checks = intent.checks,
+    worktree = impl.ctx.worktree,
+    root = STATE_ROOT,
+    task_id = id,
+    state = state,
+    git = git,
+    rollback = true,
+    timeout_ms = budget_ms(60000),
+  })
+  if not (verified and verified.ok) then
+    return "checks: " .. tostring(verified and verified.error or "no result")
+  end
+  checks.write_report(STATE_ROOT, id, verified, {})
+  state.transition(STATE_ROOT, id, "verifying", { phase = "verify" })
+  state.transition(STATE_ROOT, id, "reviewing", { phase = "review" })
+
+  local reviewed = review.review({
+    task = id,
+    worktree = impl.ctx.worktree,
+    base = "origin/main",
+    git = git,
+    state = state,
+    root = STATE_ROOT,
+    runner = function()
+      return { ok = true, text = '{"findings":[]}' }
+    end,
+    tasks_dir = TASKS_DIR,
+    repo = REPO,
+    state_root = RUNS,
+    ctx = "stress",
+    session_opts = SESSION,
+    fence = fence,
+  })
+  if not (reviewed and reviewed.ok and reviewed.approved) then
+    return "review: " .. tostring(reviewed and reviewed.error or "not approved")
+  end
+
+  local pr = git.pr_open(state, STATE_ROOT, id, {
+    repo = REPO,
+    worktree = impl.ctx.worktree,
+    base = "main",
+    head = impl.ctx.branch,
+    title = intent.title,
+    body = "Deterministic stress task.",
+    gh = "gh",
+  })
+  if not pr then
+    return "pr: pull request could not be opened"
+  end
+  ok("task " .. id .. " reviewed and PR opened")
+  return nil
+end
+
+local stage_one_fns = {}
+for _, id in ipairs(task_ids) do
+  stage_one_fns[#stage_one_fns + 1] = function()
+    enter()
+    local cause = stage_one(id)
+    leave()
+    return cause
+  end
+end
+
+local stage_one_results = gather(stage_one_fns)
+for index, id in ipairs(task_ids) do
+  local result = stage_one_results and stage_one_results[index]
+  local cause
+  if type(result) ~= "table" then
+    cause = "driver: the parallel stage returned no result"
+  elseif result.ok == false then
+    cause = "driver: the parallel stage raised: " .. tostring(result.err)
+  else
+    cause = result.value
+  end
+  if cause then
+    fail_task(id, cause)
+  end
+end
+
+-- Stage 2: merge, repair, verify ---------------------------------------------
+--
+-- Merges are serialised: each one moves origin/main, and a concurrent merge
+-- would race the base the others rebase onto. A conflict is repaired, not
+-- escalated: the branch is moved back to the fresh base, the work is redone by
+-- the same scripted runner, and the merge is retried.
+
+local function merge_one(id)
+  if remaining_ms() <= 0 then
+    expire(id, "merge")
+    return
+  end
+  local status = status_of(id)
+  if status ~= "pr_open" and status ~= "merging" then
+    return
+  end
+
+  local task = task_of(id)
+  local intent = intents_by_id[id]
+  local worktree = task and task.worktree
+  local branch = task and task.branch
+  local merged = merge.run({
+    task = id,
+    worktree = worktree,
+    repo = REPO,
+    git = git,
+    state = state,
+    root = STATE_ROOT,
+    remote = "origin",
+    base = "main",
+    checks = checks,
+    gh = "gh",
+    method = "squash",
+    verify = true,
+    commands = intent.checks,
+    timeout_ms = budget_ms(60000),
+  })
+  local repairs = 0
+  while not merged.ok and merged.conflict and repairs < max_conflict_retries do
+    if budget_ms() <= 0 then
+      expire(id, "conflict repair")
+      return
+    end
+    repairs = repairs + 1
+    conflict_repairs = conflict_repairs + 1
+    if type(state.set_fields) == "function" then
+      state.set_fields(STATE_ROOT, id, { conflict_retries = repairs })
+    end
+    local note = merged.repair_note
+      or ("rebase conflict on origin/main will be redone on the fresh base")
+    state.append(STATE_ROOT, {
+      kind = "note",
+      task_id = id,
+      text = "merge conflict (repairable): " .. note,
+    })
+    local fetched = git.fetch(REPO, "origin")
+    local base_sha = fetched and git.rev_parse(worktree, "origin/main")
+    local reset = base_sha and git.reset_hard(worktree, base_sha)
+    if not reset then
+      fail_task(id, "conflict repair: cannot reset onto origin/main")
+      return
+    end
+    apply_files(worktree, intent)
+    local sha, cerr = git.commit(worktree, "fix: redo " .. id .. " on the fresh base")
+    if not sha then
+      fail_task(id, "conflict repair: commit failed: " .. tostring(cerr))
+      return
+    end
+    local pushed, perr = git.push(worktree, branch, { remote = "origin", force = true })
+    if not pushed then
+      fail_task(id, "conflict repair: push failed: " .. tostring(perr))
+      return
+    end
+    ok("task " .. id .. " conflict repaired on the fresh base (" .. repairs .. ")")
+    merged = merge.run({
+      task = id,
+      worktree = worktree,
+      repo = REPO,
+      git = git,
+      state = state,
+      root = STATE_ROOT,
+      remote = "origin",
+      base = "main",
+      checks = checks,
+      gh = "gh",
+      method = "squash",
+      verify = true,
+      commands = intent.checks,
+      timeout_ms = budget_ms(60000),
+    })
+  end
+  if not merged.ok then
+    fail_task(id, "merge: " .. tostring(merged.error))
+    return
+  end
+  if merged.checks and merged.checks.ok == true then
+    checks.write_report(STATE_ROOT, id, merged.checks, {})
+    checks_reports[#checks_reports + 1] = {
+      task_id = id,
+      after_merge = true,
+      ok = true,
+      base = "origin/main",
+    }
+    ok("task " .. id .. " merged and the base is green")
+  else
+    fail_task(id, "post-merge checks are not green")
+  end
+end
 
 for _, id in ipairs(task_ids) do
-  if deadline_passed(deadline) then
-    problem(id, "timeout before merge")
-  else
-    local status = status_of(id)
-    if status == "pr_open" or status == "merging" then
-      local task = task_of(id)
-      local intent = intents_by_id[id]
-      local worktree = task and task.worktree
-      local branch = task and task.branch
-      local merged = merge.run({
-        task = id,
-        worktree = worktree,
-        repo = REPO,
-        git = git,
-        state = state,
-        root = STATE_ROOT,
-        remote = "origin",
-        base = "main",
-        checks = checks,
-        gh = "gh",
-        method = "squash",
-        verify = true,
-        commands = intent.checks,
-      })
-      local repairs = 0
-      while not merged.ok and merged.conflict and repairs < max_conflict_retries do
-        repairs = repairs + 1
-        conflict_repairs = conflict_repairs + 1
-        if type(state.set_fields) == "function" then
-          state.set_fields(STATE_ROOT, id, { conflict_retries = repairs })
-        end
-        local note = merged.repair_note
-          or ("rebase conflict on origin/main will be redone on the fresh base")
-        state.append(STATE_ROOT, {
-          kind = "note",
-          task_id = id,
-          text = "merge conflict (repairable): " .. note,
-        })
-        -- Repair: move the branch back to the fresh base, redo the work there,
-        -- commit and force-push the task branch, then merge again. No human is
-        -- asked: the same scripted runner that implemented the task does it.
-        local fetched = git.fetch(REPO, "origin")
-        local base_sha = fetched and git.rev_parse(worktree, "origin/main")
-        local reset = base_sha and git.reset_hard(worktree, base_sha)
-        if not reset then
-          fail_task(id, "conflict repair: cannot reset onto origin/main")
-          break
-        end
-        apply_files(worktree, intent)
-        local sha, cerr = git.commit(worktree, "fix: redo " .. id .. " on the fresh base")
-        if not sha then
-          fail_task(id, "conflict repair: commit failed: " .. tostring(cerr))
-          break
-        end
-        local pushed, perr = git.push(worktree, branch, { remote = "origin", force = true })
-        if not pushed then
-          fail_task(id, "conflict repair: push failed: " .. tostring(perr))
-          break
-        end
-        ok("task " .. id .. " conflict repaired on the fresh base (" .. repairs .. ")")
-        merged = merge.run({
-          task = id,
-          worktree = worktree,
-          repo = REPO,
-          git = git,
-          state = state,
-          root = STATE_ROOT,
-          remote = "origin",
-          base = "main",
-          checks = checks,
-          gh = "gh",
-          method = "squash",
-          verify = true,
-          commands = intent.checks,
-        })
-      end
-      if not merged.ok then
-        fail_task(id, "merge: " .. tostring(merged.error))
-      elseif merged.checks and merged.checks.ok == true then
-        checks.write_report(STATE_ROOT, id, merged.checks, {})
-        checks_reports[#checks_reports + 1] = {
-          task_id = id,
-          after_merge = true,
-          ok = true,
-          base = "origin/main",
-        }
-        ok("task " .. id .. " merged and the base is green")
-      else
-        fail_task(id, "post-merge checks are not green")
-      end
-    end
+  merge_one(id)
+end
+
+-- Stage 3: deploy (unattended: [deploy] confirm = false) ---------------------
+
+local function deploy_one(id)
+  if remaining_ms() <= 0 then
+    expire(id, "deploy")
+    return
   end
+  if status_of(id) ~= "merged" then
+    return
+  end
+  local deployed = deploy.run({
+    task = id,
+    root = STATE_ROOT,
+    state = state,
+    repo = REPO,
+    plan_path = join(REPO, "deploy.md"),
+    runner = function()
+      return { ok = true, text = "deployed" }
+    end,
+    confirm = false,
+    confirmed = true,
+    session_opts = SESSION,
+    state_root = RUNS,
+    ctx = "stress",
+    checks = checks,
+    git = git,
+    gh = "gh",
+    worktree = REPO,
+    timeout_ms = budget_ms(60000),
+  })
+  if not deployed.ok then
+    fail_task(id, "deploy: " .. tostring(deployed.error))
+  else
+    ok("task " .. id .. " deployed without confirmation")
+  end
+end
+
+for _, id in ipairs(task_ids) do
+  deploy_one(id)
+end
+
+if os.time() > deadline then
+  problem("(global)", string.format("the run exceeded its %ds timeout by %ds",
+    TIMEOUT, os.time() - deadline))
 end
 
 if conflict_repairs > 0 then
   ok("merge conflicts repaired automatically: " .. conflict_repairs)
-end
-
--- Deploy (unattended: [deploy] confirm = false) ------------------------------
-
-for _, id in ipairs(task_ids) do
-  if deadline_passed(deadline) then
-    problem(id, "timeout before deploy")
-  elseif status_of(id) == "merged" then
-    local deployed = deploy.run({
-      task = id,
-      root = STATE_ROOT,
-      state = state,
-      repo = REPO,
-      plan_path = join(REPO, "deploy.md"),
-      runner = function()
-        return { ok = true, text = "deployed" }
-      end,
-      confirm = false,
-      confirmed = true,
-      session_opts = SESSION,
-      state_root = RUNS,
-      ctx = "stress",
-      checks = checks,
-      git = git,
-      gh = "gh",
-      worktree = REPO,
-    })
-    if not deployed.ok then
-      fail_task(id, "deploy: " .. tostring(deployed.error))
-    else
-      ok("task " .. id .. " deployed without confirmation")
-    end
-  end
 end
 
 -- Evidence collection --------------------------------------------------------
@@ -613,35 +777,6 @@ local function journal_events()
     end
   end
   return events
-end
-
-local function peak_concurrency(events)
-  local active, count, peak = {}, 0, 0
-  local ACTIVE = {
-    running = true,
-    verifying = true,
-    reviewing = true,
-    merging = true,
-    deploying = true,
-  }
-  for _, event in ipairs(events) do
-    if type(event) == "table" and event.kind == "status" and type(event.task_id) == "string" then
-      local id = event.task_id
-      local was = active[id] == true
-      local now = ACTIVE[event.status] == true
-      if now and not was then
-        active[id] = true
-        count = count + 1
-        if count > peak then
-          peak = count
-        end
-      elseif was and not now then
-        active[id] = nil
-        count = count - 1
-      end
-    end
-  end
-  return peak
 end
 
 local function git_residue_entries()
@@ -707,12 +842,18 @@ if terminal < #task_ids then
   problem("(missing)", string.format("%d of %d tasks are terminal", terminal, #task_ids))
 end
 
-local peak = peak_concurrency(events)
-if peak < #task_ids then
-  problem("(global)", string.format("peak concurrency %d is below the %d submitted tasks",
-    peak, #task_ids))
+-- The peak is the driver's own in-flight count, measured while the pipelines
+-- ran, so the bound is asserted as an upper bound on real overlap -- not as a
+-- claim replayed from the journal.
+if peak_inflight > MAX_PARALLEL then
+  problem("(global)", string.format("peak in-flight %d exceeds max_parallel %d",
+    peak_inflight, MAX_PARALLEL))
+elseif peak_inflight < #task_ids then
+  problem("(global)", string.format("only %d of %d tasks were ever in flight together",
+    peak_inflight, #task_ids))
 else
-  ok("peak concurrency " .. peak .. " never exceeded max_parallel 16")
+  ok(string.format("concurrency: %d tasks in flight, max_parallel %d never exceeded",
+    peak_inflight, MAX_PARALLEL))
 end
 
 local worktrees = invariants.parse_worktree_list(worktree_list and worktree_list.stdout or "")
@@ -729,14 +870,14 @@ local evidence = {
   events = events,
   prs = gh_log,
   checks_reports = checks_reports,
-  max_parallel = 16,
+  max_parallel = MAX_PARALLEL,
   repo = REPO,
   worktree_roots = { WORKTREES },
   worktrees = worktrees,
   git_meta = git_residue_entries(),
   git_status = git_status and git_status.stdout or "",
   children = leftover_children(),
-  observed_parallel = peak,
+  observed_parallel = peak_inflight,
   merge = { max_conflict_retries = max_conflict_retries },
 }
 

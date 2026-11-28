@@ -161,11 +161,19 @@ export PATH="$E2E_DIR/bin:$PATH"
 
 run_driver() {
   local phase="$1"
+  local bound="$TIMEOUT"
+  [[ "$phase" == "base" ]] && bound=60
   export E2E_STRESS_PHASE="$phase"
   rm -f "$E2E_ERRFILE" "$E2E_RESULT"
   # `maki index` exits non-zero for reasons unrelated to plugins, so the
-  # driver's result file is the judge, not the exit code.
-  (cd "$ROOT" && maki --trust index "$ROOT/README.md" >/dev/null 2>&1) || true
+  # driver's result file is the judge, not the exit code -- except for the hard
+  # wall-clock bound below, which must never pass silently.
+  local rc=0
+  (cd "$ROOT" && timeout --kill-after=10 "$bound" maki --trust index "$ROOT/README.md" >/dev/null 2>&1) || rc=$?
+  if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+    echo "FAIL: TASK (global): the $phase phase exceeded its ${bound}s bound" >&2
+    exit 1
+  fi
   if [[ -f "$E2E_ERRFILE" ]]; then
     echo "FAIL: the stress driver could not run ($phase):" >&2
     cat "$E2E_ERRFILE" >&2
