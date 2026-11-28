@@ -101,6 +101,129 @@ end
 
 M._default_tools = default_tools
 
+-- Process hygiene -----------------------------------------------------------
+--
+-- A run is not over when the model stops: the session must be closed and no
+-- child it started may outlive the run. Both halves are injectable, so the
+-- policy is testable without maki -- no real session, no real process table:
+--
+--   * `session` / `sessions` are closed, each with pcall (a `close` that raises
+--     is reported, never propagated);
+--   * `scan(opts)` returns the survivors somebody else found (checks.reap_group
+--     yields `{ pid, command, task }` entries); by default nothing is scanned,
+--     because a global joblist would kill another task's jobs, which is worse
+--     than one orphan.
+--
+-- Returns `{ ok, closed, survivors }` where every survivor is named by pid,
+-- command and task, plus the class that found it (`kind`).
+
+local function close_session(session)
+  if session == nil then
+    return true
+  end
+  local ok_get, close = pcall(function()
+    return session.close
+  end)
+  if not ok_get or type(close) ~= "function" then
+    return true
+  end
+  local ok, err = pcall(close, session)
+  if ok then
+    return true
+  end
+  return nil, err
+end
+
+local function no_survivors()
+  return {}
+end
+
+function M.reap(opts)
+  opts = type(opts) == "table" and opts or {}
+  local task_id = opts.task_id or opts.role
+  local survivors = {}
+  local closed = 0
+
+  local sessions = {}
+  if opts.session ~= nil then
+    sessions[#sessions + 1] = opts.session
+  end
+  if type(opts.sessions) == "table" then
+    for i = 1, #opts.sessions do
+      sessions[#sessions + 1] = opts.sessions[i]
+    end
+  end
+  for i = 1, #sessions do
+    local ok, cerr = close_session(sessions[i])
+    if ok then
+      closed = closed + 1
+    else
+      survivors[#survivors + 1] = {
+        kind = "session",
+        command = "session:close",
+        task = task_id,
+        error = tostring(cerr),
+      }
+    end
+  end
+
+  local scan = opts.scan or no_survivors
+  local ok_scan, scanned = pcall(scan, opts)
+  if not ok_scan then
+    survivors[#survivors + 1] = {
+      kind = "reaper",
+      command = "survivor scan",
+      task = task_id,
+      error = tostring(scanned),
+    }
+  elseif type(scanned) == "table" then
+    for i = 1, #scanned do
+      local item = scanned[i]
+      if type(item) == "table" then
+        survivors[#survivors + 1] = {
+          kind = item.kind or "process",
+          pid = tonumber(item.pid),
+          command = item.command or item.name or item.error,
+          task = item.task or task_id,
+          error = item.error,
+        }
+      else
+        survivors[#survivors + 1] = {
+          kind = "process",
+          command = tostring(item),
+          task = task_id,
+        }
+      end
+    end
+  end
+
+  return {
+    ok = #survivors == 0,
+    closed = closed,
+    survivors = survivors,
+  }
+end
+
+-- One line a human can act on: who survived, what it runs, for which task.
+function M.describe_survivors(survivors)
+  local parts = {}
+  for i = 1, #(survivors or {}) do
+    local entry = survivors[i] or {}
+    local pid = entry.pid and ("pid " .. tostring(entry.pid)) or "no pid"
+    local text = string.format(
+      "%s (%s) in task %s",
+      tostring(entry.command or "unknown"),
+      pid,
+      tostring(entry.task or "unknown")
+    )
+    if entry.error then
+      text = text .. ": " .. tostring(entry.error)
+    end
+    parts[#parts + 1] = text
+  end
+  return table.concat(parts, "; ")
+end
+
 function M.run(opts)
   if type(opts) ~= "table" then
     return { ok = false, error = "runner.run needs an options table", attempts = 0 }
@@ -122,6 +245,37 @@ function M.run(opts)
   local last_error = nil
   local last_timed_out = false
   local started = clock()
+
+  local survivors = {}
+  local sessions_closed = 0
+
+  -- Close the session of one attempt and remember what refused to close.
+  local function reap_session(session)
+    if session == nil then
+      return
+    end
+    local report = M.reap({ session = session, task_id = task_id })
+    sessions_closed = sessions_closed + report.closed
+    for i = 1, #report.survivors do
+      survivors[#survivors + 1] = report.survivors[i]
+    end
+  end
+
+  -- The single exit of every path: scan for what outlived the run, attach the
+  -- draining report, and never let a green run hide an orphan.
+  local function finish(fields)
+    local scanned = M.reap({ task_id = task_id, scan = opts.scan_survivors })
+    for i = 1, #scanned.survivors do
+      survivors[#survivors + 1] = scanned.survivors[i]
+    end
+    fields.reaped = { sessions_closed = sessions_closed, survivors = survivors }
+    fields.survivors = survivors
+    if #survivors > 0 and fields.ok then
+      fields.ok = false
+      fields.error = "process survived the run: " .. M.describe_survivors(survivors)
+    end
+    return fields
+  end
 
   for attempt = 1, max_attempts do
     local dir = state_root and M.run_dir(state_root, task_id, phase, attempt) or nil
@@ -146,17 +300,23 @@ function M.run(opts)
       scope = "session",
     }
     local session, open_err
-    if type(opts.ctx) == "table" and opts.ctx.session ~= nil then
-      -- Without a ctx, maki.agent.session takes ONE table: the session id and
-      -- every option together. Passing the options as a second argument would
-      -- be ignored, and the session would fall back to the default scope.
-      local merged = { session = opts.ctx.session, session_id = opts.ctx.session }
-      for key, value in pairs(session_opts) do
-        merged[key] = value
+    local ok_open, opened_a, opened_b = pcall(function()
+      if type(opts.ctx) == "table" and opts.ctx.session ~= nil then
+        -- Without a ctx, maki.agent.session takes ONE table: the session id and
+        -- every option together. Passing the options as a second argument would
+        -- be ignored, and the session would fall back to the default scope.
+        local merged = { session = opts.ctx.session, session_id = opts.ctx.session }
+        for key, value in pairs(session_opts) do
+          merged[key] = value
+        end
+        return open_session(merged)
       end
-      session, open_err = open_session(merged)
+      return open_session(opts.ctx, session_opts)
+    end)
+    if ok_open then
+      session, open_err = opened_a, opened_b
     else
-      session, open_err = open_session(opts.ctx, session_opts)
+      session, open_err = nil, opened_a
     end
 
     if not session then
@@ -166,7 +326,7 @@ function M.run(opts)
       end
       -- An open failure is a configuration problem; retrying it just burns
       -- time, so it ends the run.
-      return {
+      return finish({
         ok = false,
         error = last_error,
         attempts = attempt,
@@ -176,11 +336,20 @@ function M.run(opts)
         duration_ms = (clock() - started) * 1000,
         run_dir = dir,
         fatal = true,
-      }
+      })
     end
 
-    local result, prompt_err = session:prompt(opts.prompt)
-    session:close()
+    -- A prompt that raises is an error like any other, not a leaked session:
+    -- the exception is caught so the session is closed and drained below.
+    local ok_prompt, prompt_result, prompt_err = pcall(function()
+      return session:prompt(opts.prompt)
+    end)
+    if not ok_prompt then
+      prompt_result, prompt_err = nil, "session raised: " .. tostring(prompt_result)
+    end
+    local result = prompt_result
+    reap_session(session)
+    session = nil
 
     local elapsed = clock() - attempt_started
     local timed_out = opts.deadline_secs ~= nil and elapsed > opts.deadline_secs
@@ -208,7 +377,7 @@ function M.run(opts)
     end
 
     if not prompt_err and not timed_out then
-      return {
+      return finish({
         ok = true,
         text = result and result.text or "",
         attempts = attempt,
@@ -218,7 +387,7 @@ function M.run(opts)
         duration_ms = (clock() - started) * 1000,
         run_dir = dir,
         timed_out = false,
-      }
+      })
     end
 
     last_error = timed_out and ("timed out after " .. tostring(elapsed) .. "s") or tostring(prompt_err)
@@ -226,7 +395,7 @@ function M.run(opts)
 
     local kind = timed_out and "retryable" or M.classify_error(prompt_err)
     if kind == "fatal" then
-      return {
+      return finish({
         ok = false,
         error = last_error,
         attempts = attempt,
@@ -237,11 +406,11 @@ function M.run(opts)
         run_dir = dir,
         timed_out = timed_out,
         fatal = true,
-      }
+      })
     end
   end
 
-  return {
+  return finish({
     ok = false,
     error = last_error,
     attempts = max_attempts,
@@ -251,7 +420,7 @@ function M.run(opts)
     duration_ms = (clock() - started) * 1000,
     timed_out = last_timed_out,
     exhausted = true,
-  }
+  })
 end
 
 return M

@@ -104,15 +104,7 @@ end
 -- jobstart raises (rather than returning nil) when there is no active task to
 -- own the job, which happens at plugin top level. Retrying with a plugin scope
 -- keeps the same code usable from a tool handler and from a test.
-local function start(check, cwd, state_home)
-  local prefix = env_prefix(check, state_home)
-  local argv = {}
-  for i = 1, #prefix do
-    argv[i] = prefix[i]
-  end
-  argv[#argv + 1] = "sh"
-  argv[#argv + 1] = "-c"
-  argv[#argv + 1] = check
+local function spawn(argv, cwd)
   local job_opts = { cwd = cwd }
   local ok_start, job, err = pcall(maki.fn.jobstart, argv, job_opts)
   if not ok_start then
@@ -129,9 +121,258 @@ local function start(check, cwd, state_home)
     end
   end
   if not job then
-    return nil, "cannot start check: " .. tostring(err)
+    return nil, tostring(err)
   end
   return job
+end
+
+-- Run a helper command (ps, kill, sleep) and keep its bounded result. A
+-- helper that cannot be started or does not answer is reported as nil: the
+-- reaper degrades, it never raises inside a verdict.
+local function capture(argv, cwd, timeout_ms)
+  local job, err = spawn(argv, cwd)
+  if not job then
+    return nil, err
+  end
+  local ok_wait, result = pcall(maki.fn.jobwait, job, timeout_ms or 10000)
+  if not ok_wait or type(result) ~= "table" then
+    pcall(maki.fn.jobstop, job)
+    return nil, ok_wait and "helper timed out" or tostring(result)
+  end
+  return result
+end
+
+-- Process hygiene -----------------------------------------------------------
+--
+-- A check is a shell: `sh -c 'sleep 30 & sleep 30'` forks a descendant that
+-- outlives a kill of the direct pid. A timeout that stops only the job pid
+-- therefore leaks an orphan per check, and sixteen parallel tasks turn that
+-- into an avalanche. The check is thus started as the leader of its OWN
+-- process group (`setsid --wait`), records its pid in a file, and every exit
+-- path -- success, failure, timeout -- drains that whole group.
+--
+-- `setsid` makes the invoked process the session and group leader, so the pid
+-- it records with `$$` is also the pgid to signal. The reaper is testable on
+-- its own (reap_group) and reports what it killed and what survived.
+
+local LEADER_PREFIX = 'printf "%s" "$$" > '
+local PID_DIR = "checks-pids"
+
+local function sh_quote(value)
+  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+local setsid_supported = nil
+
+-- Old util-linux releases have no `--wait`: without it the wrapper would exit
+-- immediately and the check's exit code would be lost. Probe once, and fall
+-- back to a plain shell (the reaper then drains the job pid's descendants by
+-- ppid walk, which is weaker but never wrong).
+local function supports_setsid(cwd)
+  if setsid_supported == nil then
+    local result = capture({ "setsid", "--wait", "true" }, cwd, 5000)
+    setsid_supported = result ~= nil and result.exit_code == 0
+  end
+  return setsid_supported
+end
+
+local job_seq = 0
+
+-- A file per check, in the task's private state home when there is one: two
+-- tasks never race for the same leader pid.
+local function leader_file(cwd, state_home)
+  local base = state_home
+  if not is_non_empty(base) then
+    local ok_dir, dir = pcall(function()
+      return maki.env.state_dir()
+    end)
+    if ok_dir and is_non_empty(dir) then
+      base = dir
+    end
+  end
+  if not is_non_empty(base) then
+    base = cwd
+  end
+  if not is_non_empty(base) then
+    return nil
+  end
+
+  local dir = fs.joinpath(base, PID_DIR)
+  local made = fs.mkdir(dir, { parents = true })
+  if not made then
+    return nil
+  end
+
+  job_seq = job_seq + 1
+  -- Three independent components (wall clock, in-process sequence, table
+  -- address) so two maki processes sharing a state dir never collide.
+  local unique = tostring({}):gsub("[^%w]", "")
+  local name = string.format(
+    "%d-%d-%d-%s.pid",
+    os.time(),
+    job_seq,
+    math.floor(os.clock() * 1000000),
+    unique
+  )
+  return fs.joinpath(dir, name)
+end
+
+local function start(check, cwd, state_home)
+  local prefix = env_prefix(check, state_home)
+  local argv = {}
+  for i = 1, #prefix do
+    argv[i] = prefix[i]
+  end
+
+  local leader_path = nil
+  local script = check
+  if supports_setsid(cwd) then
+    leader_path = leader_file(cwd, state_home)
+    if leader_path then
+      script = LEADER_PREFIX .. sh_quote(leader_path) .. "; " .. check
+      argv[#argv + 1] = "setsid"
+      argv[#argv + 1] = "--wait"
+    end
+  end
+
+  argv[#argv + 1] = "sh"
+  argv[#argv + 1] = "-c"
+  argv[#argv + 1] = script
+
+  local job, err = spawn(argv, cwd)
+  if not job then
+    return nil, "cannot start check: " .. tostring(err)
+  end
+  return job, leader_path
+end
+
+local function read_leader(path)
+  if not is_non_empty(path) then
+    return nil
+  end
+  local text = fs.read(path)
+  local pid = tonumber(trim(text))
+  if pid and pid > 1 then
+    return pid
+  end
+  return nil
+end
+
+local function is_live(proc)
+  -- A zombie holds no resource and is about to disappear: counting it would
+  -- make every drained group look like a leak.
+  local state = tostring(proc.state or "")
+  if state == "" then
+    return false
+  end
+  local head = state:sub(1, 1)
+  return head ~= "Z" and head ~= "X"
+end
+
+local function process_table(cwd)
+  local result = capture({ "ps", "-e", "-o", "pid=,ppid=,pgid=,stat=,args=" }, cwd, 10000)
+  local list = {}
+  if not result then
+    return list
+  end
+  local text = tostring(result.stdout or "")
+  for line in text:gmatch("[^\n]+") do
+    local pid, ppid, pgid, state, command =
+      line:match("^%s*(%d+)%s+(%d+)%s+(%d+)%s+(%S+)%s*(.*)$")
+    if pid then
+      list[#list + 1] = {
+        pid = tonumber(pid),
+        ppid = tonumber(ppid),
+        pgid = tonumber(pgid),
+        state = state,
+        command = command,
+      }
+    end
+  end
+  return list
+end
+
+local function live_members(pgid, cwd)
+  local members = {}
+  if not pgid then
+    return members
+  end
+  for _, proc in ipairs(process_table(cwd)) do
+    if proc.pgid == pgid and is_live(proc) then
+      members[#members + 1] = proc
+    end
+  end
+  return members
+end
+
+local function signal_group(pgid, signal, cwd)
+  if not pgid or pgid < 2 then
+    return
+  end
+  capture({
+    "sh",
+    "-c",
+    "kill -" .. signal .. " -- -" .. tostring(pgid) .. " 2>/dev/null; true",
+  }, cwd, 5000)
+end
+
+local function pause(cwd)
+  capture({ "sleep", "0.05" }, cwd, 5000)
+end
+
+local function wait_empty(pgid, cwd, budget_ms)
+  local waited = 0
+  local members = live_members(pgid, cwd)
+  while #members > 0 and waited < budget_ms do
+    pause(cwd)
+    waited = waited + 50
+    members = live_members(pgid, cwd)
+  end
+  return members
+end
+
+-- Stop every live process in `pgid` and report the outcome:
+--   { pgid, reaped = { {pid, command, task} }, survivors = { {pid, command, task} } }
+-- `reaped` is what had to be killed (evidence of a leaked child), `survivors`
+-- is what even SIGKILL could not remove (a real hygiene failure).
+function M.reap_group(pgid, opts)
+  opts = type(opts) == "table" and opts or {}
+  local cwd = opts.cwd or opts.worktree
+  local report = { pgid = pgid, reaped = {}, survivors = {} }
+  if not pgid or pgid < 2 then
+    return report
+  end
+
+  local members = live_members(pgid, cwd)
+  if #members == 0 then
+    return report
+  end
+  for _, proc in ipairs(members) do
+    report.reaped[#report.reaped + 1] = {
+      pid = proc.pid,
+      command = proc.command,
+      task = opts.task_id,
+    }
+  end
+
+  local term_grace = tonumber(opts.term_grace_ms) or 200
+  local kill_grace = tonumber(opts.kill_grace_ms) or 500
+
+  signal_group(pgid, "TERM", cwd)
+  members = wait_empty(pgid, cwd, term_grace)
+  if #members > 0 then
+    signal_group(pgid, "KILL", cwd)
+    members = wait_empty(pgid, cwd, kill_grace)
+  end
+
+  for _, proc in ipairs(members) do
+    report.survivors[#report.survivors + 1] = {
+      pid = proc.pid,
+      command = proc.command,
+      task = opts.task_id,
+    }
+  end
+  return report
 end
 
 -- Run every declared check, in order, and stop early when asked.
@@ -141,7 +382,13 @@ end
 -- tasks can run their checks at the same time without colliding.
 --
 -- A check that never returns is a failure, not a hang: jobwait is bounded by
--- timeout_ms and the job is stopped so it cannot outlive the verdict.
+-- timeout_ms, the whole process group is drained, and the result names the
+-- cause (`timeout`) with the exact command. Whatever the outcome, nothing the
+-- check started survives it: the drain runs on success and on failure too.
+--
+-- `opts.is_cancelled`, when injected, is consulted before each check so a
+-- cancelled task starts no new child; the remaining checks are skipped and the
+-- verdict says so.
 function M.run(checks, opts)
   opts = type(opts) == "table" and opts or {}
   if not is_non_empty(opts.worktree) then
@@ -157,6 +404,15 @@ function M.run(checks, opts)
 
   local results = {}
   local failed = {}
+  local cancelled = false
+
+  local function is_cancelled()
+    if type(opts.is_cancelled) ~= "function" then
+      return false
+    end
+    local ok, value = pcall(opts.is_cancelled)
+    return ok and value == true
+  end
 
   local state_home = M.state_home(opts.root, opts.task_id)
   if state_home then
@@ -172,31 +428,77 @@ function M.run(checks, opts)
       return nil, string.format("check %d is not a non-empty string", i)
     end
 
-    local started = os.time()
-    local job, jerr = start(check, opts.worktree, state_home)
-    if not job then
-      return nil, jerr
+    if is_cancelled() then
+      cancelled = true
+      break
     end
 
-    local result = maki.fn.jobwait(job, timeout_ms)
-    local timed_out = type(result) ~= "table" or result.exit_code == nil
+    local started = os.time()
+    local job, leader_path = start(check, opts.worktree, state_home)
+    if not job then
+      return nil, leader_path
+    end
+
+    local ok_wait, awaited = pcall(maki.fn.jobwait, job, timeout_ms)
+    local result = ok_wait and awaited or nil
+    local wait_error = not ok_wait and tostring(awaited) or nil
+    local timed_out = wait_error ~= nil
+      or type(result) ~= "table"
+      or result.exit_code == nil
     if timed_out then
       pcall(maki.fn.jobstop, job)
+    end
+
+    -- Drain the whole group, not the direct pid: a check that forked a child
+    -- (or a shell that backgrounded one) must not leak it past its verdict.
+    local pgid = read_leader(leader_path)
+    if not pgid then
+      local ok_info, info = pcall(maki.fn.jobinfo, job)
+      if ok_info and type(info) == "table" then
+        pgid = tonumber(info.pid)
+      end
+    end
+    local drained = M.reap_group(pgid, {
+      cwd = opts.worktree,
+      task_id = opts.task_id,
+      term_grace_ms = opts.term_grace_ms,
+      kill_grace_ms = opts.kill_grace_ms,
+    })
+    if not timed_out then
+      pcall(maki.fn.jobstop, job)
+    end
+    if is_non_empty(leader_path) then
+      pcall(fs.rm, leader_path)
     end
 
     local code = type(result) == "table" and result.exit_code or nil
     local stdout = type(result) == "table" and (result.stdout or "") or ""
     local stderr = type(result) == "table" and (result.stderr or "") or ""
 
+    local survivors = drained.survivors or {}
+    local cause = nil
+    if timed_out then
+      cause = "timeout"
+    elseif #survivors > 0 then
+      cause = "survivors"
+    end
+
     local entry = {
       command = check,
       code = code,
-      ok = (not timed_out and code == 0),
+      ok = (not timed_out and code == 0 and #survivors == 0),
       stdout = truncate(stdout, max_output),
       stderr = truncate(stderr, max_output),
       timed_out = timed_out,
+      cause = cause,
+      pgid = pgid,
+      reaped = drained.reaped or {},
+      survivors = survivors,
       duration_ms = (os.time() - started) * 1000,
     }
+    if wait_error then
+      entry.error = wait_error
+    end
     results[#results + 1] = entry
     if not entry.ok then
       failed[#failed + 1] = entry
@@ -207,10 +509,11 @@ function M.run(checks, opts)
   end
 
   return {
-    ok = (#failed == 0),
+    ok = (#failed == 0 and not cancelled),
     results = results,
     failed = failed,
     ran = #results,
+    cancelled = cancelled or nil,
   }
 end
 

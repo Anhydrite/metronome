@@ -1,0 +1,245 @@
+-- Process hygiene (T-20261128-0016).
+--
+-- Two rules, both proven against real processes:
+--   * no child survives a check -- neither after a timeout nor after a green
+--     check that deliberately leaves a background process behind;
+--   * no session survives a run -- success, failure, timeout and exception all
+--     close the session and report whatever is still alive.
+--
+-- A killed child is not enough: `sh -c 'sleep 30 & sleep 30'` forks a child
+-- that survives a kill of the direct pid alone, so these tests assert on the
+-- actual process table, not on a bookkeeping flag.
+
+return function()
+  local checks = load_module("checks")
+  local runner = load_module("runner")
+
+  local base = test_dir("process-hygiene")
+  local work = maki.fs.joinpath(base, "work")
+  maki.fs.mkdir(work, { parents = true })
+
+  local function sh(args, cwd, timeout)
+    local ok_start, job = pcall(maki.fn.jobstart, args, { cwd = cwd or work, scope = "plugin" })
+    if not ok_start or not job then
+      return -1, ""
+    end
+    local res = maki.fn.jobwait(job, timeout or 10000)
+    if type(res) ~= "table" then
+      pcall(maki.fn.jobstop, job)
+      return -1, ""
+    end
+    return res.exit_code or -1, (res.stdout or "") .. (res.stderr or "")
+  end
+
+  local function pause(ms)
+    sh({ "sleep", string.format("%.3f", ms / 1000) })
+  end
+
+  -- A process is only dead when `ps` no longer reports it (or reports a
+  -- zombie, which is reaped and holds no resource).
+  local function alive(pid)
+    if type(pid) ~= "number" or pid <= 0 then
+      return false
+    end
+    local code, out = sh({ "ps", "-o", "stat=", "-p", tostring(pid) })
+    if code ~= 0 then
+      return false
+    end
+    local state = (out or ""):gsub("%s+", "")
+    if state == "" then
+      return false
+    end
+    return state:sub(1, 1) ~= "Z"
+  end
+
+  local function wait_gone(pid, tries)
+    for _ = 1, (tries or 60) do
+      if not alive(pid) then
+        return true
+      end
+      pause(50)
+    end
+    return false
+  end
+
+  local function read_pid(name)
+    local text = maki.fs.read(maki.fs.joinpath(work, name))
+    return tonumber((tostring(text or "")):match("^%s*(%d+)") or "")
+  end
+
+  -- A timed out check must not leave its forked child behind ----------------
+
+  local slow = "sleep 30 & echo $! > timed-child.pid; sleep 30"
+  local timed, terr = checks.run({ slow }, { worktree = work, timeout_ms = 400 })
+  eq(terr, nil, "timed out run has no error: " .. tostring(terr))
+  eq(timed and timed.results[1].timed_out, true, "the check is marked timed out")
+  eq(timed and timed.results[1].cause, "timeout", "the result carries the timeout cause")
+  eq(timed and timed.results[1].command, slow, "the result carries the exact command")
+  eq(timed and timed.results[1].ok, false, "a timed out check is not ok")
+
+  local timed_child = read_pid("timed-child.pid")
+  eq(type(timed_child), "number", "the timed out check forked a child")
+  eq(wait_gone(timed_child), true, "the forked child is dead after the timeout")
+
+  -- A green check that leaves a background child is drained, not trusted ----
+
+  local backgrounded = "sleep 30 >/dev/null 2>&1 & echo $! > left-child.pid"
+  local drained, derr = checks.run({ backgrounded }, { worktree = work, timeout_ms = 10000 })
+  eq(derr, nil, "backgrounding run has no error: " .. tostring(derr))
+  eq(drained and drained.results[1].code, 0, "the backgrounding check exits 0")
+  local left_child = read_pid("left-child.pid")
+  eq(type(left_child), "number", "the green check forked a child")
+  eq(wait_gone(left_child), true, "a background child does not outlive a green check")
+
+  local named = drained and drained.results[1].reaped or {}
+  eq(#named >= 1, true, "the leftover child is reported as reaped")
+  if #named >= 1 then
+    eq(type(named[1].pid), "number", "the reaped child is named by pid")
+    eq(type(named[1].command), "string", "the reaped child is named by command")
+    has(named[1].command, "sleep", "the reaped command is the child's")
+  end
+  eq(drained and type(drained.results[1].survivors), "table", "survivors are a list")
+  eq(drained and #drained.results[1].survivors, 0, "nothing survives the drain")
+
+  -- reap_group names what it kills, with the task id -----------------------
+  --
+  -- The probe records its own pid exactly as checks.run does: `setsid` may
+  -- fork when the spawned child is already a group leader, so the job pid is
+  -- not reliably the pgid -- the group leader has to name itself.
+
+  local probe_file = maki.fs.joinpath(work, "probe.pgid")
+  local job = maki.fn.jobstart({
+    "setsid",
+    "--wait",
+    "sh",
+    "-c",
+    'printf "%s" "$$" > ' .. "'" .. probe_file .. "'" .. "; sleep 30 & sleep 30",
+  }, { cwd = work, scope = "plugin" })
+  eq(job ~= nil, true, "the probe group was started")
+  pause(150)
+  local pgid = tonumber(((tostring(maki.fs.read(probe_file))):gsub("%s+", "")))
+  eq(type(pgid), "number", "the probe group leader named its pgid")
+  local reaped = checks.reap_group(pgid, { cwd = work, task_id = "T-20261128-h1" })
+  eq(type(reaped), "table", "reap_group returns a report")
+  eq(#reaped.reaped >= 1, true, "reap_group reports what it killed")
+  if #reaped.reaped >= 1 then
+    eq(type(reaped.reaped[1].pid), "number", "reaped entry has a pid")
+    eq(reaped.reaped[1].task, "T-20261128-h1", "reaped entry carries the task id")
+    has(tostring(reaped.reaped[1].command), "sleep", "reaped entry carries the command")
+  end
+  eq(#reaped.survivors, 0, "the group is empty after reaping")
+  eq(wait_gone(pgid), true, "the probe group leader is gone")
+  pcall(maki.fn.jobstop, job)
+
+  -- runner.reap is testable with injected collaborators ---------------------
+
+  local closed = 0
+  local rep = runner.reap({
+    session = { close = function() closed = closed + 1 end },
+    task_id = "T-20261128-h2",
+    scan = function() return {} end,
+  })
+  eq(closed, 1, "reap closes the injected session")
+  eq(rep and rep.ok, true, "reap with no survivor is ok")
+  eq(rep and rep.closed, 1, "reap counts the closed session")
+  eq(rep and #rep.survivors, 0, "reap with no survivor reports none")
+
+  local survivor = { pid = 4242, command = "sleep 30", task = "T-20261128-h3" }
+  local rep2 = runner.reap({ task_id = "T-20261128-h3", scan = function() return { survivor } end })
+  eq(rep2 and rep2.ok, false, "reap with a survivor is not ok")
+  eq(rep2 and rep2.survivors[1].pid, 4242, "the survivor keeps its pid")
+  eq(rep2 and rep2.survivors[1].command, "sleep 30", "the survivor keeps its command")
+  eq(rep2 and rep2.survivors[1].task, "T-20261128-h3", "the survivor is named with its task")
+  local text = runner.describe_survivors(rep2.survivors)
+  has(text, "4242", "the report names the pid")
+  has(text, "sleep 30", "the report names the command")
+  has(text, "T-20261128-h3", "the report names the task")
+
+  -- Every exit path of a run closes the session ----------------------------
+
+  local function run_with(build, extra)
+    local stats = { closed = 0 }
+    local session = {
+      id = function() return "s" end,
+      close = function() stats.closed = stats.closed + 1 end,
+      prompt = build,
+    }
+    local opts = {
+      role = "implementer",
+      task_id = "T-20261128-h4",
+      prompt = "do it",
+      open_session = function() return session end,
+    }
+    for key, value in pairs(extra or {}) do
+      opts[key] = value
+    end
+    return runner.run(opts), stats
+  end
+
+  local ok_run, ok_stats = run_with(function()
+    return { text = "done", input_tokens = 1, output_tokens = 1 }
+  end)
+  eq(ok_run.ok, true, "successful run is ok")
+  eq(ok_stats.closed, 1, "success closes the session")
+
+  local fail_run, fail_stats = run_with(function()
+    return nil, "upstream 500"
+  end, { max_attempts = 2 })
+  eq(fail_run.ok, false, "exhausted run is not ok")
+  eq(fail_stats.closed, 2, "every attempt closes its session")
+
+  local boom_run, boom_stats = run_with(function()
+    error("session exploded")
+  end, { max_attempts = 1 })
+  eq(boom_run.ok, false, "a raising session is not ok")
+  eq(boom_stats.closed, 1, "an exception still closes the session")
+  has(boom_run.error, "exploded", "the exception is reported")
+
+  local scans = 0
+  local slow_run, slow_stats = run_with(function()
+    return { text = "late" }
+  end, {
+    deadline_secs = 0,
+    max_attempts = 1,
+    clock = (function()
+      local n = 0
+      return function()
+        n = n + 1
+        return n
+      end
+    end)(),
+    scan_survivors = function() scans = scans + 1; return {} end,
+  })
+  eq(slow_run.ok, false, "a run past its deadline is not ok")
+  eq(slow_stats.closed, 1, "a timed out run closes the session")
+  eq(scans >= 1, true, "a timed out run scans for survivors")
+
+  -- A survivor detected at the end of a green run fails it and is named ----
+
+  local survivor_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h5",
+    prompt = "do it",
+    open_session = function()
+      return {
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+    end,
+    scan_survivors = function()
+      return { { pid = 9999, command = "sleep 99", task = "T-20261128-h5" } }
+    end,
+  })
+  eq(survivor_run.ok, false, "a survivor makes a green run not ok")
+  has(survivor_run.error, "9999", "the error names the surviving pid")
+  has(survivor_run.error, "sleep 99", "the error names the surviving command")
+  has(survivor_run.error, "T-20261128-h5", "the error names the task")
+
+  -- Cleanup -----------------------------------------------------------------
+  --
+  -- The workspace holds no journal, so it can be removed: leaving it behind
+  -- when it does would hide a real state.lua write from the suite.
+  if not maki.fs.read(maki.fs.joinpath(base, "state.jsonl")) then
+    maki.fs.rm(base, { recursive = true })
+  end
+end
