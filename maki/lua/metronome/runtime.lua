@@ -1585,7 +1585,227 @@ function M.new(deps)
   local typed_failure
   local fetch_diagnosis
 
-  local function run_task(opts, task_id, paths, cfg, runner, session)
+  -- Exit guard: a turn never hands back a task it was piloting ---------------
+  --
+  -- A pilot that ends its turn while the task is still in one of these statuses
+  -- leaves it with no driver at all: `pipeline.tick` only selects `ready`,
+  -- retryable `failed` and `slot_wait` tasks, `mark_stalled` only runs with
+  -- `stall = false` from `after_questions`, and a retry refuses a `running`
+  -- status. The task, and every dependent waiting on it, freezes silently.
+  --
+  -- The list is exactly the statuses in which this pilot was the driver. Every
+  -- other status is a legitimate hand-back (`pr_open`, `merged`, `deployed`,
+  -- `failed`, `abandoned`, `changes_requested`, `stalled`, `ready`): the guard
+  -- must then do nothing at all — no note, no field, no dispatch.
+  local RESIDUAL_ACTIVE = {
+    running = true,
+    verifying = true,
+    reviewing = true,
+    merging = true,
+  }
+
+  -- Filled in with `schedule_job` once the drain exists (it is defined further
+  -- down, next to the scheduler state). The release arms the drain through it so
+  -- the re-dispatch does not depend on the ending turn's completion path.
+  local arm_drain
+
+  -- Parse the journal's UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) into an epoch
+  -- `os.time()` can subtract from. The journal writes UTC (`os.date("!...")`)
+  -- but `os.time(table)` reads its fields as *local* time, so the raw value is
+  -- off by the host's UTC offset: `os.time()` returns an absolute epoch while
+  -- the parsed table is shifted. Correct it with the offset read at that same
+  -- instant, exactly as `pipeline.parse_utc` does, so the age is right on any
+  -- host zone instead of `95 min ± tz_offset`.
+  local function utc_epoch(stamp)
+    local year, month, day, hour, minute, second =
+      tostring(stamp or ""):match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
+    if not year then
+      return nil
+    end
+    local as_local = os.time({
+      year = tonumber(year), month = tonumber(month), day = tonumber(day),
+      hour = tonumber(hour), min = tonumber(minute), sec = tonumber(second),
+      isdst = false,
+    })
+    if not as_local then
+      return nil
+    end
+    -- `os.time` on the UTC breakdown of `as_local`, interpreted as local, is
+    -- `as_local - offset`; the difference is the host's offset at that instant.
+    local utc = os.date("!*t", as_local)
+    local round_trip = os.time({
+      year = utc.year, month = utc.month, day = utc.day,
+      hour = utc.hour, min = utc.min, sec = utc.sec, isdst = false,
+    })
+    if not round_trip then
+      return nil
+    end
+    return as_local + os.difftime(as_local, round_trip)
+  end
+
+  -- Age of the task's last journal write, in whole minutes: the release note
+  -- says how long the task has been sitting there, which is what tells a frozen
+  -- task apart from one whose turn just ended.
+  local function task_age_minutes(task)
+    local stamp = type(task) == "table" and (task.updated_at or task.created_at) or nil
+    local then_epoch = utc_epoch(stamp)
+    if not then_epoch then
+      return nil
+    end
+    local age = math.floor(os.difftime(os.time(), then_epoch) / 60)
+    if age < 0 then
+      age = 0
+    end
+    return age
+  end
+
+  -- Release the task this turn drove, then stop.
+  --
+  -- The release action is the existing dispatch ticket — `slot_wait = true` with
+  -- `phase = "implement"`, i.e. a full re-dispatch (verify + implement) from the
+  -- last checkpoint — written in ONE append with its note, and the drain armed.
+  -- `pipeline.tick` already treats a `slot_wait` task as a candidate whatever
+  -- its status and walks it back through `RESUME_PATH`, so `max_parallel` is
+  -- obeyed with no change to `pipeline.lua`, and no second pilot is started from
+  -- inside a returning turn.
+  --
+  -- If the journal refuses the ticket, the task is not left untouched either:
+  -- it is parked `stalled` (still with `slot_wait`, so the tick picks it up —
+  -- a plain `stalled` task is only revived by a human resume) and the same
+  -- note/log line carries the cause and the age. The status move uses the legal
+  -- transition where an edge exists, otherwise a single `set_fields` write, as
+  -- the merge repair already does.
+  --
+  -- Nothing is reset, removed, cleaned or recreated here: the next dispatch
+  -- resumes the same worktree, branch, checkpoints and transcript.
+  local function release_pilot_turn(opts, paths, cfg, runner, session, task_id, status, cause, task)
+    local st = deps.state
+    local now = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local ticket = { slot_wait = true, slot_wait_since = now, phase = "implement" }
+    local line = string.format(
+      "pilot returned with task %s still in %s: re-dispatching (%s)",
+      tostring(task_id), tostring(status), tostring(cause))
+
+    -- Arm the drain like `redrain` does: only in the async path, where the
+    -- drain that dispatched this task returned long ago and nothing else would
+    -- notice that a task became dispatchable again. In the synchronous path the
+    -- drain is still on the stack and re-reads the journal on its next tick.
+    local function arm()
+      if not deps.async then
+        return
+      end
+      if type(arm_drain) == "function" then
+        pcall(arm_drain, opts, paths, cfg, runner, session)
+      end
+    end
+
+    local parked = nil
+    if type(st.append) == "function" then
+      parked = st.append(paths.root, {
+        { kind = "field", task_id = task_id, fields = ticket },
+        { kind = "note", task_id = task_id, text = line },
+      })
+    elseif type(st.set_fields) == "function" then
+      -- A caller-injected state without `append` (a scripted driver) still gets
+      -- the ticket; the note then lives in `runtime.log` alone.
+      parked = st.set_fields(paths.root, task_id, ticket)
+    end
+
+    if parked then
+      log(paths, line)
+      arm()
+      return true
+    end
+
+    -- The ticket was refused. Park the task so the existing resume machinery
+    -- takes it, with the same cause and the age that proves it is frozen.
+    local age = task_age_minutes(task)
+    local released = string.format(
+      "pilot returned with task %s still in %s: releasing (%s%s)",
+      tostring(task_id), tostring(status), tostring(cause),
+      age and string.format(", age %d minutes", age) or "")
+    local moved = nil
+    if status == "running" and type(st.transition) == "function" then
+      local called, value = pcall(st.transition, paths.root, task_id, "stalled", {
+        phase = "implement",
+        fields = { slot_wait = true, slot_wait_since = now },
+      })
+      if called and value then
+        moved = value
+      end
+    end
+    if not moved and type(st.set_fields) == "function" then
+      local called, value = pcall(st.set_fields, paths.root, task_id, {
+        status = "stalled",
+        slot_wait = true,
+        slot_wait_since = now,
+        phase = "implement",
+      })
+      if called and value then
+        moved = value
+      end
+    end
+    log(paths, released)
+    if type(st.append) == "function" then
+      pcall(st.append, paths.root, { kind = "note", task_id = task_id, text = released })
+    end
+    arm()
+    return moved ~= nil
+  end
+
+  -- The single choke point: every `return` of `run_task_body` passes through
+  -- here. It re-reads the projection — never the copy loaded at the start of the
+  -- turn — and releases the task only when this pilot was its driver and it is
+  -- still in a residual active status. A failure is left to the failure policy
+  -- (`apply_failure`, retry accounting, `max_attempts`): this case is not the
+  -- task's fault, and a nested re-dispatch would bypass that policy entirely.
+  local function exit_guard(opts, paths, cfg, runner, session, task_id, result, drove, cause)
+    if not drove or type(result) ~= "table" or result.ok ~= true then
+      return result
+    end
+    local called, loaded = pcall(deps.state.load, paths.root)
+    local task = called and type(loaded) == "table" and type(loaded.tasks) == "table"
+      and loaded.tasks[task_id] or nil
+    if type(task) ~= "table" then
+      return result
+    end
+    local status = tostring(task.status or "unknown")
+    if not RESIDUAL_ACTIVE[status] then
+      return result
+    end
+    -- Already parked: the drain is going to re-dispatch it. Writing a second
+    -- ticket and a second note would report the same release twice.
+    if task.slot_wait then
+      return result
+    end
+    local released = release_pilot_turn(opts, paths, cfg, runner, session,
+      task_id, status, cause, task)
+    if released then
+      result.released = true
+      result.released_status = status
+    end
+    return result
+  end
+
+  -- Name the cause in the release note, so the line is a diagnosis and not a
+  -- restatement of the status.
+  local function release_cause(result)
+    if type(result) ~= "table" then
+      return "turn ended"
+    end
+    if result.stale or result.discarded then
+      return "stale review verdict"
+    end
+    if result.skipped then
+      return "ownership skip"
+    end
+    if result.reconciled or result.recovered then
+      return "recovered error"
+    end
+    return "turn ended"
+  end
+
+  local function run_task_body(opts, task_id, paths, cfg, runner, session)
     local state = deps.state
     local loaded = state.load(paths.root)
     local task = loaded and loaded.tasks and loaded.tasks[task_id]
@@ -2092,9 +2312,13 @@ function M.new(deps)
         if type(reviewed) == "table" and (reviewed.discarded or reviewed.stale) then
           -- The verdict belonged to a round this task already left. The review
           -- module journaled it as a stale note and dropped it; the run must
-          -- not turn that into a task failure.
+          -- not turn that into a task failure. The task itself was already moved
+          -- back to `running` by the round's own fix turn (or another pilot), so
+          -- this return does not end the story: it goes back through the
+          -- wrapper's exit guard, which parks the task for a full re-dispatch
+          -- and writes the line that says what happens next.
           local text = "task " .. tostring(task_id)
-            .. ": stale review verdict discarded, nothing is shipped"
+            .. ": stale review verdict discarded; this round ships nothing"
           log(paths, text)
           return {
             ok = true,
@@ -2353,6 +2577,26 @@ function M.new(deps)
     end
 
     return { ok = true, task_id = task_id, sha = approved_sha, pr = pr, merged = merged }
+  end
+
+  -- One dispatch of one non-epic task, with the exit guard wrapped around every
+  -- exit of the body (normal hand-back, stale verdict, ownership skip, recovered
+  -- error): no path can return while the task it drove is still in an active
+  -- status. A task another driver already owned when this turn started was not
+  -- piloted here, so the guard must not park it on that pilot's behalf.
+  local function run_task(opts, task_id, paths, cfg, runner, session)
+    local drove = false
+    local called, loaded = pcall(deps.state.load, paths.root)
+    if called and type(loaded) == "table" and type(loaded.tasks) == "table" then
+      local entry = loaded.tasks[task_id]
+      if type(entry) == "table" then
+        drove = entry.kind == "epic"
+          or not OWNED_STATUSES[tostring(entry.status or "unknown")]
+      end
+    end
+    local result = run_task_body(opts, task_id, paths, cfg, runner, session)
+    return exit_guard(opts, paths, cfg, runner, session, task_id, result, drove,
+      release_cause(result))
   end
 
   -- Drive every ready task --------------------------------------------------
@@ -3772,6 +4016,11 @@ function M.new(deps)
       arm_watchdog(stale)
     end
   end
+
+  -- The exit guard's release arms the drain through this. Assigned here, after
+  -- the drain exists, so `run_task` (defined above) can reach it without calling
+  -- `run_task` again from inside a returning turn.
+  arm_drain = schedule_job
 
   -- Failure policy -----------------------------------------------------------
 
