@@ -674,6 +674,13 @@ local function case_release_respects_max_parallel(env)
     "the runtime supplies the project worktree root to the implementer")
   eq(first.worktree, maki.fs.joinpath(case.paths.worktrees, id),
     "the first turn works in <worktrees>/<task id>")
+  -- The first turn started with nothing recorded; the re-dispatch's `prior_*`
+  -- below therefore come from the state the runtime persisted, not from a
+  -- default the stub could have invented on both calls.
+  eq(first.prior_worktree, nil, "the first turn starts without a recorded worktree")
+  eq(first.prior_branch, nil, "the first turn starts without a recorded branch")
+  eq(second.worktree_root, case.paths.worktrees,
+    "the re-dispatch gets the project worktree root, never a synthetic one")
   eq(second.worktree_root, first.worktree_root, "the re-dispatch gets the same root")
   eq(second.prior_worktree ~= nil, true,
     "the re-dispatch finds the worktree the first turn recorded")
@@ -683,6 +690,10 @@ local function case_release_respects_max_parallel(env)
   eq(second.prior_branch, first.branch,
     "the re-dispatch reuses the recorded branch, not a new one")
   eq(second.branch, first.branch, "the re-dispatch gets the same branch")
+  eq(task.worktree, first.worktree,
+    "the runtime keeps the worktree on the task across the release")
+  eq(task.branch, first.branch,
+    "the runtime keeps the branch on the task across the release")
   eq(#case.git_destructive, 0,
     "no reset, worktree removal or branch deletion: "
       .. table.concat(case.git_destructive, ","))
