@@ -408,20 +408,40 @@ return function()
     "disjoint files and unchanged_files produce no contradiction")
   eq(disjoint_lists.ok, true, "disjoint lists analyze cleanly")
 
+  -- A genuine unchanged_files-only sheet: it declares a file it must leave
+  -- alone and nothing to change. The contradiction rule stays silent; the
+  -- verdict is still blocked by empty_files, which is the intended outcome for
+  -- a sheet with no work, not a defect of the new rule.
   local unchanged_only = analyze.analyze({
     { id = "T-20261114-k004", title = "Only unchanged",
-      files = { "src/a.lua" },
       unchanged_files = { "tests/a_test.lua" },
       checks = { "make test" } },
   })
   eq(find_rule(unchanged_only, "file_in_both_lists"), nil,
     "a task declaring unchanged_files alone has no contradiction")
+  local unchanged_empty = find_rule(unchanged_only, "empty_files")
+  eq(unchanged_empty ~= nil, true,
+    "an unchanged_files-only sheet is blocked by empty_files, not by file_in_both_lists")
+  eq(unchanged_empty and unchanged_empty.tasks[1], "T-20261114-k004",
+    "empty_files names the unchanged_files-only task")
+  eq(count_rule(unchanged_only, "file_in_both_lists"), 0,
+    "the unchanged_files-only sheet produces no contradiction finding")
 
   local neither_list = analyze.analyze({
     { id = "T-20261114-k005", title = "Neither list", checks = { "make test" } },
   })
   eq(find_rule(neither_list, "file_in_both_lists"), nil,
     "a task with neither list produces no contradiction")
+  -- "Analyzes cleanly" means the new rule does not fire; the verdict is still
+  -- blocked for the independent reason that the sheet declares nothing to
+  -- change. Pin both so a future change cannot make this pass by accident.
+  eq(count_rule(neither_list, "file_in_both_lists"), 0,
+    "the neither-list sheet produces no contradiction finding")
+  local neither_empty = find_rule(neither_list, "empty_files")
+  eq(neither_empty ~= nil, true,
+    "the neither-list sheet is blocked by empty_files and only that")
+  eq(neither_list.verdict, "blocked",
+    "the neither-list verdict is blocked solely because there is no file to change")
 
   -- analyze: empty_files and empty_checks ---------------------------------
 
@@ -1039,6 +1059,36 @@ return function()
   end
   eq(relocation_events_again, relocation_events, "the second pass journals no new relocation")
 
+  -- The acceptance must name the exact path: a line that only shares the
+  -- basename (`tests/s3.lua`) or the path as a prefix (`src/a.lua.bak`) must
+  -- not decide the contradiction. It stays ambiguous and blocks.
+  local near_root = maki.fs.joinpath(base, "both-lists-near-path")
+  state.create(near_root, {
+    id = "T-20261114-s003",
+    title = "Ambiguous near-path acceptance",
+    files = { "src/s3.lua", "src/a.lua" },
+    unchanged_files = { "src/a.lua" },
+    checks = { "make test" },
+    -- Neither line names `src/a.lua` as a whole token: the first only shares
+    -- its basename, the second carries the path as a prefix.
+    acceptance = {
+      "tests/a.lua is unchanged and stays green",
+      "src/a.lua.bak is unchanged",
+    },
+    status = "qualifying",
+  })
+
+  local near_gate = analyze.gate(state, near_root, {
+    intention = "near path",
+    now = "2026-11-14T00:08:00Z",
+  })
+  eq(near_gate and #near_gate.relocated, 0,
+    "an acceptance naming only a sibling or a prefixed path relocates nothing")
+  eq(find_rule(near_gate, "file_in_both_lists") ~= nil, true,
+    "the near-path contradiction stays blocking rather than being silently relocated")
+  eq(near_gate and near_gate.blocked["T-20261114-s003"] ~= nil, true,
+    "the near-path task is quarantined, not moved")
+
   -- gate: the fingerprint cache -------------------------------------------
 
   local cache_root = maki.fs.joinpath(base, "cache")
@@ -1137,6 +1187,26 @@ return function()
   })
   eq(cache_calls, 4, "changing acceptance invalidates the cache")
 
+  -- `unchanged_files` feeds `file_in_both_lists`, so an entry that contradicts
+  -- `files` must miss the cache: replaying a stale clean finding list would
+  -- hide the contradiction forever. Here q002 gains its own changed path in
+  -- `unchanged_files`, which no other fingerprint row reflects.
+  state.set_fields(cache_root, "T-20261114-q002", { unchanged_files = { "src/q2.lua" } })
+  local cache_both = analyze.gate(state, cache_root, {
+    intention = "cache",
+    runner = cache_runner,
+    session_opts = session_opts,
+    tasks_dir = cache_tasks_dir,
+  })
+  eq(cache_calls, 5, "changing unchanged_files invalidates the cache")
+  eq(cache_both and find_rule(cache_both, "file_in_both_lists") ~= nil, true,
+    "the contradictions introduced by unchanged_files are reported after the cache miss")
+
+  -- Clear the injected contradiction so the later clean re-analysis sees a
+  -- genuinely clean q002. This is a state write, not a gate call, so the
+  -- runner-call count is untouched.
+  state.set_fields(cache_root, "T-20261114-q002", { unchanged_files = {} })
+
   -- Edit the finding the cache stores: the signature no longer matches, so the
   -- gate cannot trust the cache and asks the analyst again.
   local cache_file = maki.fs.joinpath(cache_root, "analysis-cache.json")
@@ -1151,7 +1221,7 @@ return function()
     session_opts = session_opts,
     tasks_dir = cache_tasks_dir,
   })
-  eq(cache_calls, 5, "changing a finding invalidates the cache")
+  eq(cache_calls, 6, "changing a finding invalidates the cache")
 
   -- A malformed cache (a findings entry that is not a table, as a hand-edited
   -- or half-written file can produce) is a cache miss, never a crash: the gate
@@ -1167,7 +1237,7 @@ return function()
     session_opts = session_opts,
     tasks_dir = cache_tasks_dir,
   })
-  eq(cache_calls, 6, "a malformed cache entry is a miss and retries the analyst")
+  eq(cache_calls, 7, "a malformed cache entry is a miss and retries the analyst")
   eq(malformed and malformed.cached, false, "a malformed cache is not served")
 
   -- A re-analysis that finds the quarantined tasks clean lifts the markers and

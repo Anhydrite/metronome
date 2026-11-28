@@ -1144,6 +1144,10 @@ local function input_fingerprint(tasks, tasks_dir, extra)
       tostring(task.title or ""),
       tostring(task.base_ref or ""),
       table.concat(dedupe_sorted(string_list(task.files)), ","),
+      -- `unchanged_files` decides whether `file_in_both_lists` fires: a sheet
+      -- that gains or alters an entry without touching files/acceptance/sheet
+      -- text must miss the cache, not replay a now-stale clean finding list.
+      table.concat(dedupe_sorted(string_list(task.unchanged_files)), ","),
       table.concat(string_list(task.checks), "\1"),
       table.concat(string_list(task.acceptance), "\1"),
       table.concat(dedupe_sorted(string_list(task.depends_on)), ","),
@@ -1195,20 +1199,42 @@ local function unresolved_dependency(task, known_ids)
   return nil
 end
 
+-- True when `line` names `path` as a whole token: the match must not be glued
+-- to a path character on either side, or `src/a.lua` would match inside
+-- `src/a.lua.bak` or `tests/src/a.lua`. The basename is deliberately not
+-- accepted: `tests/a.lua` must not stand in for `src/a.lua`.
+local function line_names_path(line, path)
+  local plain = path:match("^%s*(.-)%s*$") or path
+  if plain == "" then
+    return false
+  end
+  local start = 1
+  while true do
+    local first, last = line:find(plain, start, true)
+    if not first then
+      return false
+    end
+    local before = first > 1 and line:sub(first - 1, first - 1) or nil
+    local after = last < #line and line:sub(last + 1, last + 1) or nil
+    if not (before and before:match("[%w_./%-]"))
+      and not (after and after:match("[%w_./%-]")) then
+      return true
+    end
+    start = first + 1
+  end
+end
+
 -- True when one acceptance line names `path` and declares it unchanged. The
 -- match is deterministic on purpose: only the words "unchanged" or "not
--- modified" on the same line as the path (or its basename) let the gate move a
+-- modified" on the same line as the exact path let the gate move a
 -- contradictory entry; any other wording stays ambiguous and blocks.
 local function acceptance_marks_unchanged(acceptance, path)
   local wanted = path:lower()
-  local base = path:match("([^/]+)$") or path
-  local wanted_base = base:lower()
   for _, line in ipairs(string_list(acceptance)) do
     local lower = line:lower()
-    local named = lower:find(wanted, 1, true) ~= nil
-      or (base ~= path and lower:find(wanted_base, 1, true) ~= nil)
-    if named and (lower:find("unchanged", 1, true) ~= nil
-      or lower:find("not modified", 1, true) ~= nil) then
+    if line_names_path(lower, wanted)
+      and (lower:find("unchanged", 1, true) ~= nil
+        or lower:find("not modified", 1, true) ~= nil) then
       return true
     end
   end
