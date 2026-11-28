@@ -773,6 +773,12 @@ local function run_impl(opts)
     or (is_non_empty(task.base_ref) and task.base_ref or "main")
   local remote = is_non_empty(opts.remote) and opts.remote or "origin"
 
+  -- The head the branch holds before the rebase: a rebase that rewrote it must
+  -- be published before the merge, a rebase that was a no-op must not touch the
+  -- remote. Captured here because the rebase is the step that moves it.
+  local head_before_rebase = type(git.head_sha) == "function"
+    and git.head_sha(worktree) or nil
+
   -- Rebase onto the fresh base.
   local rebase, rerr, rinfo = M.rebase({
     git = git,
@@ -853,6 +859,60 @@ local function run_impl(opts)
       rebase = rebase,
       conflict = rinfo and rinfo.conflict or nil,
     }
+  end
+
+  -- Publish the rebased branch before asking GitHub to merge it -------------
+  --
+  -- The rebase rewrote the commits, but GitHub merges the branch IT holds: a
+  -- local rebase that is never pushed leaves the PR on the very tip the rebase
+  -- just replaced. Concurrent tasks make that the normal case, not the corner
+  -- one -- another merge lands between this branch's cut and this merge -- and
+  -- the consequences are both bad: on a base that requires an up-to-date branch
+  -- (the usual protection once several PRs race) `gh` simply refuses the merge,
+  -- and on any base the merge lands work that was never rebased onto the fresh
+  -- base the checks were just run against.
+  --
+  -- So a rebase that actually moved the head republishes the branch, with the
+  -- same lease the rest of the pipeline uses for every rewritten branch: a
+  -- concurrent push is refused rather than silently overwritten. A rebase that
+  -- was a no-op publishes nothing, so a merge never creates or moves a remote
+  -- branch for nothing.
+  local rebase_publish = nil
+  if type(rebase) == "table" and not rebase.skipped
+    and is_non_empty(rebase.sha) and rebase.sha ~= head_before_rebase then
+    local branch = is_non_empty(task.branch) and task.branch
+      or (is_non_empty(opts.branch) and opts.branch or nil)
+    local perr
+    if not branch then
+      perr = "the rebase rewrote the branch but no branch name is known to publish it"
+    elseif type(git.push) ~= "function" then
+      perr = "the rebase rewrote " .. branch .. " but the git module cannot push it"
+    end
+    if perr then
+      fail_task(state, root, id, perr)
+      return { ok = false, error = perr, rebase = rebase }
+    end
+
+    local pushed, push_err, push_diag = git.push(worktree, branch, {
+      remote = remote,
+      force = true,
+      timeout_ms = opts.timeout_ms,
+    })
+    if not pushed then
+      -- The merge would run on the stale tip: that is a real failure, and the
+      -- git diagnosis travels with it so a ref lock is replayed, not condemned.
+      local message = string.format("cannot publish the rebased branch %s: %s",
+        branch, tostring(push_err))
+      fail_task(state, root, id, message)
+      return {
+        ok = false,
+        error = message,
+        rebase = rebase,
+        push = push_diag,
+        diagnosis = push_diag,
+      }
+    end
+    rebase_publish = { ok = true, branch = branch }
   end
 
   -- Merge the PR.
@@ -1030,6 +1090,7 @@ local function run_impl(opts)
         merge = merged,
         checks = checks_result,
         branch_cleanup = branch_cleanup,
+        publish = rebase_publish,
       }
     end
     return {
@@ -1038,6 +1099,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
   if type(state.set_deploy_pending) ~= "function" then
@@ -1048,6 +1110,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
   local perr
@@ -1060,6 +1123,7 @@ local function run_impl(opts)
       merge = merged,
       checks = checks_result,
       branch_cleanup = branch_cleanup,
+      publish = rebase_publish,
     }
   end
 
@@ -1073,6 +1137,7 @@ local function run_impl(opts)
       checks = checks_result,
       branch_cleanup = branch_cleanup,
       deploy_pending = pending,
+      publish = rebase_publish,
     }
   end
 
@@ -1083,6 +1148,7 @@ local function run_impl(opts)
     checks = checks_result,
     branch_cleanup = branch_cleanup,
     deploy_pending = pending,
+    publish = rebase_publish,
   }
 end
 
