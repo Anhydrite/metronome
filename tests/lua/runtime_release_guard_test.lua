@@ -8,16 +8,17 @@
 --     `auto_merge = false`, `merged`/`deployed`, a `failed` result) triggers
 --     nothing: no guard note, no guard field, no extra dispatch, no `slot_wait`;
 --   * the release is a candidate the *real* `pipeline.tick` picks up — it is
---     parked `slot_wait` whatever its status and is not counted in flight, so
---     it never waits on the slot it is itself holding;
+--     parked `slot_wait` whatever its (non-terminal) status and is not counted
+--     in flight, so it never waits on the slot it is itself holding;
 --   * `max_parallel` is obeyed: with another task in flight the tick reports
 --     the released task skipped as "waiting for a free slot (max_parallel
---     reached)" and dispatches nothing; once a slot frees, one tick moves it
---     `running -> running` clearing `slot_wait` and dispatches it exactly once
---     at phase `implement`;
+--     reached)" and dispatches nothing; once a slot frees, the runtime's own
+--     drain moves it `running -> running` clearing `slot_wait` and dispatches
+--     it exactly once at phase `implement` — no `resume`, no manual dispatch;
 --   * the re-dispatch is single-pilot and non-destructive: no `reset_hard`,
 --     no worktree removal, no branch deletion, and `implement.run` gets the
---     same task, worktree and branch — checkpoints and commits survive;
+--     same task, worktree and branch it recorded — checkpoints and commits
+--     survive;
 --   * requirement 4 non-regression: a tick called the way
 --     `runtime.after_questions` calls it (`stall = false`) never marks a
 --     running task `stalled`, and a guard-parked task is never recorded as a
@@ -26,7 +27,11 @@
 -- The `pipeline` module is the real one, driven through `pipeline.tick` with
 -- `apply = true` over the same in-memory state stub the runtime writes to: the
 -- point is that the existing scheduler picks the release up, so stubbing its
--- tick would prove nothing.
+-- tick would prove nothing. `spawn` is the production shape — asynchronous —
+-- so it queues the job and the test runs it, like the host scheduler does: the
+-- runtime's own drain passes are told apart from the test's observations, and
+-- the re-dispatch below is proved to come from the drain, never from a
+-- `resume`.
 --
 -- The cases live in top-level functions (Lua 5.1 caps a function at 200
 -- locals).
@@ -103,6 +108,11 @@ local function new_case(opts)
     git_destructive = git_destructive,
     implement_calls = {},
     task_id = task_id,
+    -- Jobs the runtime spawned (the production drain is asynchronous).
+    jobs = {},
+    -- The exact `fields` tables the implementer stub wrote, so a guard field
+    -- write can be told apart from the fixture's own bookkeeping.
+    stub_fields = {},
   }
 
   local api = {}
@@ -198,16 +208,6 @@ local function new_case(opts)
     end
   end
 
-  local function worktree_of(o)
-    local id = o.task and o.task.id or task_id
-    return maki.fs.joinpath(paths.worktrees, id)
-  end
-
-  local function branch_of(o)
-    local id = o.task and o.task.id or task_id
-    return "metronome/task-" .. tostring(id)
-  end
-
   local deps = {
     config = {
       load = function()
@@ -236,16 +236,35 @@ local function new_case(opts)
     },
     implement = {
       run = function(o)
+        -- Mirror `implement.lua`: a retry re-attaches the worktree and branch
+        -- the task already carries, and records them on the task. The worktree
+        -- root and the task both come from the runtime, so the observations
+        -- below are what the runtime really supplied — never a value derived
+        -- from the task id on its own.
+        local task = type(o.task) == "table" and o.task or nil
+        local id = task and task.id or task_id
+        local prior_worktree = task and task.worktree or nil
+        local prior_branch = task and task.branch or nil
+        local worktree = prior_worktree or maki.fs.joinpath(o.worktree_root, tostring(id))
+        local branch = prior_branch or ("metronome/task-" .. tostring(id))
         local call = {
-          task_id = o.task and o.task.id,
-          worktree = worktree_of(o),
-          branch = branch_of(o),
+          task_id = id,
+          worktree_root = o.worktree_root,
+          worktree = worktree,
+          branch = branch,
+          prior_worktree = prior_worktree,
+          prior_branch = prior_branch,
         }
         env.implement_calls[#env.implement_calls + 1] = call
+        if task and o.state and type(o.state.set_fields) == "function" then
+          local fields = { worktree = worktree, branch = branch }
+          env.stub_fields[fields] = true
+          o.state.set_fields(o.root, id, fields)
+        end
         if type(opts.implement) == "function" then
           return opts.implement(env, o, call)
         end
-        return { ok = true, ctx = { worktree = call.worktree, branch = call.branch }, sha = "sha1" }
+        return { ok = true, ctx = { worktree = worktree, branch = branch }, sha = "sha1" }
       end,
       read_sheet = function() return {} end,
     },
@@ -291,9 +310,13 @@ local function new_case(opts)
     -- The real scheduler: the whole point of this file.
     pipeline = pipeline,
     paths = function() return paths end,
-    -- The production shape: the drain is asynchronous, so the release arms it.
+    -- The production shape: the drain is asynchronous. Queue each spawned job
+    -- and let the test run it, so the runtime's own drain passes can be told
+    -- apart from the test's observations.
     async = true,
-    spawn = function(fn) fn() end,
+    spawn = function(fn)
+      env.jobs[#env.jobs + 1] = fn
+    end,
     wait_turn_end = false,
     runner = {},
     qualify = {
@@ -327,9 +350,46 @@ local function new_case(opts)
 end
 
 -- Start the turn the way production does: `submit` (fast lane) creates the
--- ready task and the drain dispatches it through the real scheduler.
+-- ready task and arms the drain.
 local function start_turn(env)
   return env.rt.submit({ intention = "implement the thing", fast = true }, { session = "S1" })
+end
+
+-- Run exactly one job the runtime spawned, like the host scheduler would.
+local function run_one_job(env)
+  local fn = table.remove(env.jobs, 1)
+  if type(fn) ~= "function" then
+    error("no queued job to run")
+  end
+  fn()
+end
+
+-- Run the spawned jobs until `predicate` holds. This runs the runtime's own
+-- drain passes; it never dispatches anything itself.
+local function run_jobs_until(env, predicate, what)
+  local guard = 0
+  while not predicate() do
+    if #env.jobs == 0 then
+      error("no queued job left while waiting for " .. tostring(what))
+    end
+    run_one_job(env)
+    guard = guard + 1
+    if guard > 100 then
+      error("more than 100 jobs while waiting for " .. tostring(what))
+    end
+  end
+end
+
+-- Let every queued job run to completion (a bounded number of them).
+local function drain_all(env)
+  local guard = 0
+  while #env.jobs > 0 do
+    run_one_job(env)
+    guard = guard + 1
+    if guard > 200 then
+      error("spawn loop: more than 200 jobs")
+    end
+  end
 end
 
 local function guard_notes(env)
@@ -342,18 +402,51 @@ local function guard_notes(env)
   return found
 end
 
-local function field_writes(env, key)
+-- Field writes that belong to the failure policy, not to the exit guard: a
+-- turn ending on a `failed` result legitimately records its failure.
+local FAILURE_POLICY_KEYS = {
+  failure = true,
+  failure_reason = true,
+}
+
+local function is_failure_policy_write(fields)
+  local any = false
+  for key in pairs(fields) do
+    if not FAILURE_POLICY_KEYS[key] then
+      return false
+    end
+    any = true
+  end
+  return any
+end
+
+-- Every field the guard could have written to the journal, whatever the key: a
+-- guard that wrote any other field than `slot_wait` must not go unnoticed. The
+-- fixture's own implementer bookkeeping and the failure policy's record are
+-- excluded, since neither comes from the exit guard.
+local function guard_field_writes(env)
   local found = {}
   local function scan(list)
     for _, entry in ipairs(list) do
       local fields = type(entry) == "table" and entry.fields or nil
-      if type(fields) == "table" and fields[key] ~= nil then
+      if type(fields) == "table" and not env.stub_fields[fields]
+        and not is_failure_policy_write(fields) then
         found[#found + 1] = entry
       end
     end
   end
   scan(env.journal.fields)
   scan(env.journal.set_fields)
+  return found
+end
+
+local function transitions_to(env, id, status)
+  local found = {}
+  for _, move in ipairs(env.journal.transitions) do
+    if move.id == id and move.status == status then
+      found[#found + 1] = move
+    end
+  end
   return found
 end
 
@@ -383,17 +476,19 @@ local function case_normal_endings(env)
 
     local result = start_turn(case)
     eq(type(result), "table", "submit returns a result (" .. outcome.name .. ")")
+    drain_all(case)
 
     local task = case.tasks[case.task_id]
     eq(type(task), "table", "the turn created the task (" .. outcome.name .. ")")
     eq(task and task.status, outcome.want,
       "the turn ends on " .. outcome.name .. " (got " .. tostring(task and task.status) .. ")")
 
-    -- No guard note, and no `slot_wait` field written by anything.
+    -- No guard note, and no guard field of any kind (not just `slot_wait`).
     eq(#guard_notes(case), 0,
       "a " .. outcome.name .. " hand-back writes no release note")
-    eq(#field_writes(case, "slot_wait"), 0,
-      "a " .. outcome.name .. " hand-back writes no slot_wait field")
+    local writes = guard_field_writes(case)
+    eq(#writes, 0,
+      "a " .. outcome.name .. " hand-back writes no guard field at all")
     eq(task and task.slot_wait, nil,
       "a " .. outcome.name .. " hand-back leaves the task unparked")
 
@@ -415,9 +510,9 @@ end
 --
 -- A stale review verdict releases the task while another task holds the only
 -- slot. The real tick must park it, report the slot wait and dispatch nothing;
--- once the slot frees, one tick moves it back to `running` (clearing
--- `slot_wait`) and the runtime re-dispatches it exactly once, reusing the same
--- worktree and branch.
+-- once the slot frees, the runtime's own drain moves it back to `running`
+-- (clearing `slot_wait`) and re-dispatches it exactly once, reusing the
+-- worktree and branch the first turn recorded.
 local function case_release_respects_max_parallel(env)
   local occupier_id = "T-20261128-0002"
   local review_calls = 0
@@ -447,9 +542,15 @@ local function case_release_respects_max_parallel(env)
     end,
   })
 
-  start_turn(case)
-
   local id = case.task_id
+  start_turn(case)
+  -- The dispatch completes through the runtime's own drain, not through the
+  -- test: run the queued jobs until the release has parked the task.
+  run_jobs_until(case, function()
+    local task = case.tasks[id]
+    return type(task) == "table" and task.slot_wait == true
+  end, "the release")
+
   local task = case.tasks[id]
   local occupier = case.tasks[occupier_id]
 
@@ -463,11 +564,22 @@ local function case_release_respects_max_parallel(env)
   has(tostring(notes[1]), "pilot returned with task " .. id .. " still in running",
     "the note names the status")
   has(tostring(notes[1]), "stale review verdict", "the note names the cause")
+  local writes = guard_field_writes(case)
+  eq(#writes, 1, "the release writes exactly one guard field set")
+  eq(writes[1] and writes[1].fields and writes[1].fields.slot_wait, true,
+    "the guard field set is the dispatch ticket (slot_wait)")
 
   local log_text = maki.fs.read(maki.fs.joinpath(case.paths.root, "runtime.log")) or ""
   has(log_text, "pilot returned with task " .. id .. " still in running: re-dispatching",
     "runtime.log carries the release line")
   has(log_text, "stale review verdict", "the log line names the cause")
+
+  -- The release armed the production drain on top of the dispatch completion,
+  -- so the re-dispatch does not depend on a human `/reload` (`resume`).
+  eq(case.rt.has_pending(), true, "the release leaves the drain armed")
+  eq(#case.jobs >= 2, true,
+    "the release arms a drain pass on top of the dispatch completion ("
+      .. tostring(#case.jobs) .. " queued)")
 
   -- The released task is parked, not in flight: it is excluded from the
   -- in-flight count, so it never waits on the slot it is itself holding.
@@ -520,52 +632,60 @@ local function case_release_respects_max_parallel(env)
     eq(move.status ~= "failed", true, "no turn is recorded as a failure")
   end
 
-  -- Free the slot: one tick moves the released task back to `running`, clears
-  -- the wait and dispatches it exactly once at phase implement.
+  -- Free the slot. Nothing is dispatched by the test: the runtime's own queued
+  -- drain is what picks the parked ticket up and re-dispatches it.
   case.api.transition(case.paths.root, occupier_id, "abandoned", { reason = "termine" })
-  local restarted = {}
-  local function restart_spy(dispatched_task, phase)
-    restarted[#restarted + 1] = { id = dispatched_task.id, phase = phase }
-  end
-  local moved = case.pipeline.tick({
-    state = case.api,
-    root = case.paths.root,
-    max_parallel = 1,
-    stall = false,
-    apply = true,
-    dispatch = restart_spy,
-    max_attempts = 0,
-  })
-  eq(moved.ok, true, "the freed-slot tick succeeds")
-  eq(#restarted, 1, "the released task is dispatched exactly once")
-  eq(restarted[1] and restarted[1].id, id, "the dispatch belongs to the released task")
-  eq(restarted[1] and restarted[1].phase, "implement", "the re-dispatch runs implement")
-  eq(task.status, "running", "the tick moves the task running -> running")
-  eq(task.slot_wait, nil, "the dispatch clears slot_wait")
-  local cleared = false
-  for _, entry in ipairs(case.journal.fields) do
-    if entry.id == id and type(entry.fields) == "table" and entry.fields.slot_wait == false then
-      cleared = true
-    end
-  end
-  eq(cleared, true, "the clearing is written with the running transition")
-
-  -- 4) Artefact reuse: the runtime re-dispatches the same task through the
-  -- same drain. No reset, no worktree removal, no branch deletion, and the
-  -- implementer receives the same worktree and branch it had.
   local before = #case.implement_calls
   eq(before, 1, "the first turn ran the implementer once")
-  case.rt.resume()
-  eq(#case.implement_calls, 2, "the re-dispatch opens exactly one more implementer turn")
+  run_jobs_until(case, function()
+    return #case.implement_calls > before
+  end, "the drain re-dispatch")
+  drain_all(case)
+
+  -- One tick moved the parked task back to `running` and cleared the wait in
+  -- that same append; the task was dispatched exactly once afterwards.
+  local moves_to_running = transitions_to(case, id, "running")
+  eq(#moves_to_running, 2,
+    "the task moved to running twice: the first dispatch and the re-dispatch")
+  local cleared = nil
+  for _, move in ipairs(moves_to_running) do
+    local extra = type(move.extra) == "table" and move.extra or {}
+    if type(extra.fields) == "table" and extra.fields.slot_wait == false then
+      cleared = move
+    end
+  end
+  eq(cleared ~= nil, true, "the re-dispatch clears slot_wait with its running move")
+  eq(cleared and cleared.extra and cleared.extra.phase, "implement",
+    "the re-dispatch restarts at phase implement")
+  eq(task.status, "pr_open", "the re-dispatched turn hands the task back at pr_open")
+  eq(task.slot_wait, nil, "the re-dispatched task is no longer parked")
+
+  -- 3) Single pilot: exactly two implementer turns in total, the re-dispatched
+  -- one opened by the drain after the parked task was counted as parked.
+  eq(#case.implement_calls, 2, "the released task is re-dispatched exactly once")
   local first, second = case.implement_calls[1], case.implement_calls[2]
-  eq(second.task_id, first.task_id, "the re-dispatch gets the same task id")
+  eq(second.task_id, id, "the re-dispatch dispatches the released task only")
+
+  -- 4) Artefact reuse: the worktree and branch the runtime supplies are the
+  -- recorded ones — same root, same task directory, same branch, and the
+  -- second turn found both already on the task. Nothing was reset, removed or
+  -- deleted, so checkpoints and commits survive.
+  eq(first.worktree_root, case.paths.worktrees,
+    "the runtime supplies the project worktree root to the implementer")
+  eq(first.worktree, maki.fs.joinpath(case.paths.worktrees, id),
+    "the first turn works in <worktrees>/<task id>")
+  eq(second.worktree_root, first.worktree_root, "the re-dispatch gets the same root")
+  eq(second.prior_worktree ~= nil, true,
+    "the re-dispatch finds the worktree the first turn recorded")
+  eq(second.prior_worktree, first.worktree,
+    "the re-dispatch reuses the recorded worktree, not a fresh one")
   eq(second.worktree, first.worktree, "the re-dispatch gets the same worktree")
+  eq(second.prior_branch, first.branch,
+    "the re-dispatch reuses the recorded branch, not a new one")
   eq(second.branch, first.branch, "the re-dispatch gets the same branch")
   eq(#case.git_destructive, 0,
     "no reset, worktree removal or branch deletion: "
       .. table.concat(case.git_destructive, ","))
-  eq(case.tasks[id].status, "pr_open",
-    "the re-dispatched turn hands the task back at pr_open")
 end
 
 return function()
