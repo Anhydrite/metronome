@@ -708,12 +708,15 @@ local function journal_note(state, root, text, task_id)
   if not is_non_empty(task_id) then
     return false
   end
-  local ok = pcall(state.append, root, {
+  -- `state.append` signals a refused append by returning `nil, err` without
+  -- raising: the pcall status alone would report a refused note as journaled.
+  -- The returned state is the proof the note was written.
+  local ok, appended = pcall(state.append, root, {
     kind = "note",
     task_id = task_id,
     text = text,
   })
-  return ok and true or false
+  return (ok and appended ~= nil and appended ~= false) and true or false
 end
 
 -- The one machine-readable line an automatic retry appends to the journal

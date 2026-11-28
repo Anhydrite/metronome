@@ -255,6 +255,31 @@ return function()
   has(tostring(blind_result and blind_result.error), "state exploded",
     "the returned incident still names what raised")
 
+  -- A journal that refuses the note (append returns nil, err without raising)
+  -- must not be reported as journaled: the pcall status alone would lie about
+  -- the very trace the crash result exists to guarantee.
+  local refused = {
+    load = function()
+      error("state exploded")
+    end,
+    append = function()
+      return nil, "journal is read-only"
+    end,
+  }
+  local refused_ok, refused_result = pcall(pipeline.tick, {
+    state = refused,
+    root = crash_root,
+    stall = false,
+    max_parallel = 1,
+    apply = true,
+  })
+  eq(refused_ok, true, "a refused journal does not escape the tick")
+  eq(refused_result and refused_result.caught, true, "the crash is still caught")
+  eq(refused_result and refused_result.journaled, false,
+    "a refused append is reported as not journaled")
+  has(tostring(refused_result and refused_result.error), "state exploded",
+    "the refused-journal result still names what raised")
+
   -- A dispatch that raises is contained as well: the tick still succeeds, and
   -- the incident — a task `running` with no worker — is journaled on the
   -- task's scope instead of staying invisible.
@@ -741,9 +766,11 @@ return function()
     "the retry note names the delay")
   eq(red_record.branch, "metronome/e", "the retried task keeps its branch")
 
-  -- 6b. q1: on a red gate the worktree is rolled back to the last checkpoint,
-  --     then the checks are re-run once in a separate environment, so a false
-  --     red (flaky check, concurrent run) never spends a model turn.
+  -- 6b. q1: on a red gate the checks are re-run once in a separate environment
+  --     against the SAME edited tree, so a false red (flaky check, concurrent
+  --     run) never spends a model turn and the turn's commit is never silently
+  --     discarded before the re-run. The rollback only happens once the red is
+  --     confirmed (6c).
   local flaky_verifies = {}
   local flaky_rollbacks = {}
   local flaky_record = {
@@ -777,16 +804,17 @@ return function()
   rt_flaky.submit({ intention = "x", fast = false }, { session = "S1" })
   rt_flaky.run_pending()
   eq(#flaky_verifies, 2, "a red check is re-run exactly once")
-  eq(#flaky_rollbacks, 1, "the red gate is rolled back to its checkpoint once")
-  eq(flaky_rollbacks[1] and flaky_rollbacks[1].after, 1,
-    "the rollback happens before the re-run, not after it")
-  eq(flaky_rollbacks[1] and flaky_rollbacks[1].opts.worktree,
-    tostring((flaky_verifies[1] or {}).worktree),
-    "the rollback targets the worktree the red gate verified")
+  eq(#flaky_rollbacks, 0,
+    "a false red never rolls the worktree back: the re-run must see the edited tree")
   local rerun = flaky_verifies[2] or {}
-  eq(rerun.rollback, false, "the re-run leaves the rolled-back tree in place")
-  eq(tostring(rerun.root) ~= tostring((flaky_verifies[1] or {}).root), true,
+  local first = flaky_verifies[1] or {}
+  eq(tostring(rerun.worktree), tostring(first.worktree),
+    "the re-run runs against the same edited tree that just failed")
+  eq(rerun.rollback, false, "the re-run leaves the edited tree in place")
+  eq(tostring(rerun.root) ~= tostring(first.root), true,
     "the re-run runs in a separate environment")
+  has(tostring(rerun.root), "T-20261128-0005f",
+    "the re-run root is named after the task, so concurrent re-runs never share it")
   eq(flaky_record.status ~= "failed", true,
     "a false red does not fail the task")
   local false_red_note
@@ -798,8 +826,8 @@ return function()
   eq(type(false_red_note), "table", "the false red is journaled")
   eq(false_red_note and false_red_note.task_id, "T-20261128-0005f",
     "the false-red note names the task")
-  has(tostring(false_red_note and false_red_note.text), "cp-f",
-    "the false-red note names the checkpoint the tree went back to")
+  has(tostring(false_red_note and false_red_note.text), "edited tree",
+    "the false-red note says the re-run saw the edited tree")
 
   -- 6c. A red that stays red: the implementer is relaunched with the checks
   --     report as feedback (q1), never a bare re-run of the same red gate.
@@ -811,6 +839,7 @@ return function()
   }
   local stuck_notes = {}
   local stuck_deferred = {}
+  local stuck_rollbacks = {}
   local rt_stuck = runtime_deps({ max_attempts = 3, backoff_base_secs = 30 },
     stuck_record, stuck_notes, {
       deferred = stuck_deferred,
@@ -828,6 +857,10 @@ return function()
           stuck_verifies = stuck_verifies + 1
           return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
         end,
+        rollback = function(opts)
+          stuck_rollbacks[#stuck_rollbacks + 1] = { opts = opts, after = stuck_verifies }
+          return { ok = true, checkpoint = "cp-g", sha = "sha-g" }
+        end,
         write_report = function() end,
       },
     })
@@ -835,6 +868,10 @@ return function()
   rt_stuck.run_pending()
   eq(stuck_record.status, "failed", "a red that stays red fails the turn")
   eq(stuck_verifies, 2, "the gate is re-run exactly once before the retry")
+  eq(#stuck_rollbacks, 1,
+    "a confirmed red is rolled back to its checkpoint once, before the relaunch")
+  eq(stuck_rollbacks[1] and stuck_rollbacks[1].after, 2,
+    "the rollback happens only after the re-run confirmed the red, never before it")
   eq(#stuck_deferred, 1, "the red check schedules one automatic retry")
   eq(stuck_deferred[1] and stuck_deferred[1].ms, 30000,
     "the automatic retry waits the policy's backoff")

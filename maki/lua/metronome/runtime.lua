@@ -1679,14 +1679,16 @@ function M.new(deps)
         root = paths.root,
         task_id = task_id,
       })
-      -- A red gate is repaired the way the operator described it: the worktree
-      -- is first rolled back to the last checkpoint, then the checks are re-run
-      -- exactly once in a separate, freshly scoped environment. A red that was
-      -- flaky or caused by a concurrent run goes green on that state, and no
-      -- model turn is spent on a false red; a red that survives the rollback is
-      -- real, and the implementer is relaunched with the checks report as
-      -- feedback. Never a re-run loop, never a model turn on a transient false
-      -- red.
+      -- A red gate is repaired the way the operator described it: the checks are
+      -- re-run exactly once in a separate, freshly scoped environment against
+      -- the SAME edited tree. A red that was flaky or caused by a concurrent
+      -- run goes green on that state, and no model turn is spent on a false
+      -- red. The worktree is rolled back to the last checkpoint only once the
+      -- red is confirmed, immediately before the implementer is relaunched with
+      -- the checks report as feedback: rolling back first would re-run the
+      -- checks on the pre-turn tree, silently discard the turn's commit and
+      -- mask the real diagnosis. Never a re-run loop, never a model turn on a
+      -- transient false red.
       local function rollback_to_checkpoint()
         if type(deps.checks.rollback) ~= "function" then
           return nil
@@ -1712,7 +1714,10 @@ function M.new(deps)
           worktree = worktree,
           timeout_ms = timeout_ms,
           rollback = false,
-          root = fs.joinpath(paths.runs, "checks-rerun"),
+          -- The whole point of the alternate root is to scope the checks'
+          -- XDG_STATE_HOME away from the other tasks: it must be per task, or
+          -- two concurrent re-runs share the very state home they isolate.
+          root = fs.joinpath(paths.runs, "checks-rerun", tostring(task_id)),
           task_id = task_id,
         }
         local ok, again = pcall(deps.checks.verify, isolated)
@@ -1722,9 +1727,17 @@ function M.new(deps)
         return again
       end
       if not verified or not verified.ok then
-        local rolled = rollback_to_checkpoint()
+        -- The isolated re-run runs against the same (edited) tree that just
+        -- failed: only that can tell a genuine flake from a real red.
         local rerun = rerun_checks_once()
         local rerun_green = type(rerun) == "table" and rerun.ok == true
+        -- A confirmed red is rolled back to the checkpoint right before the
+        -- implementer is relaunched, so the task stays relaunchable from a
+        -- clean state. A green re-run keeps the turn's commit: nothing to undo.
+        local rolled = nil
+        if not rerun_green then
+          rolled = rollback_to_checkpoint()
+        end
         if type(rerun) == "table" and type(deps.state.append) == "function" then
           local where = type(rolled) == "table" and is_non_empty(rolled.checkpoint)
             and ("rolled back to the checkpoint " .. tostring(rolled.checkpoint))
@@ -1733,10 +1746,9 @@ function M.new(deps)
             kind = "note",
             task_id = task_id,
             text = rerun_green
-              and ("checks re-run once in a separate environment (" .. where
-                .. "): green, the red was a false one (flaky or concurrency), continuing")
-              or ("checks re-run once in a separate environment (" .. where
-                .. "): still red, the implementer is relaunched with the report"),
+              and "checks re-run once in a separate environment against the edited tree: green, the red was a false one (flaky or concurrency), continuing"
+              or ("checks re-run once in a separate environment against the edited tree: still red, "
+                .. where .. ", the implementer is relaunched with the report"),
           })
         end
         if rerun_green then
