@@ -6,18 +6,23 @@
 # the contract is sound AND that a mutated plan is refused:
 #
 #   1. the delivered plan satisfies the contract:
+#        - a base ref pinned to a concrete name (never the checked-out HEAD,
+#          which would make the union diff empty);
 #        - exactly 16 tasks, ids T01..T16, all distinct;
 #        - one non-empty marker per task, `METRONOME_STRESS_<id>`, all distinct;
 #        - every added line of every file carries its task's marker;
 #        - every task owns `exclusive/<id>.txt` and no two share one;
 #        - at least 3 shared files are each touched by >= 3 different tasks.
 #   2. `loss_verify.py` accepts the plan against a throwaway fixture tree that
-#      materialises the base, one branch per task and the union as the final ref
-#      (`markers` and `check` both PASS).
-#   3. three mutated plans are refused:
+#      materialises the base (also published under the plan's declared base ref),
+#      one branch per task and the union as the final ref. No `--base` override is
+#      passed: the verifier must resolve the plan's own base (`markers` and
+#      `check` both PASS).
+#   3. three mutated plans are refused, each for its precise reason:
 #        - a marker erased from every line of a task (the verifier also refuses
 #          a fixture built from it, proving the integration is really wired);
-#        - a duplicated task id;
+#        - a whole task entry duplicated (self-consistent, so only the id
+#          uniqueness guard can reject it);
 #        - a task with zero files.
 #
 # Everything runs in `mktemp -d`. No protected path (review-rules.md, AGENTS.md,
@@ -93,6 +98,12 @@ try:
         plan = json.load(fh)
 except (OSError, ValueError) as exc:
     die(f"unreadable plan: {exc}")
+
+base = plan.get("base")
+if not isinstance(base, str) or not base:
+    die("plan must pin a non-empty base ref")
+if base in {"HEAD", "@"}:
+    die(f"base {base!r} is the checked-out tip: the union diff would be empty")
 
 tasks = plan.get("tasks")
 if not isinstance(tasks, list):
@@ -233,6 +244,9 @@ for path in base_paths:
 git("add", "-A")
 git("commit", "-q", "-m", "base")
 base = git("rev-parse", "HEAD").stdout.strip()
+# Publish the base under the ref the plan declares, so the verifier resolves
+# the plan's own base without any --base override.
+git("branch", plan["base"], base)
 
 for task in plan["tasks"]:
     git("checkout", "-q", "-B", task["branch"], base)
@@ -260,11 +274,16 @@ python3 "$TMP/validate.py" "$PLAN" || fail "delivered plan rejected"
 FIXTURE="$TMP/fixture"
 BASE_REF="$(python3 "$TMP/fixture.py" "$PLAN" "$FIXTURE")"
 [[ -n "$BASE_REF" ]] || fail "fixture builder printed no base sha"
+# The plan carries its own base ref; it must resolve to the fixture base.
+DECLARED_BASE="$(git -C "$FIXTURE" rev-parse stress16-base)"
+[[ "$DECLARED_BASE" == "$BASE_REF" ]] ||
+  fail "declared base stress16-base ($DECLARED_BASE) != fixture base ($BASE_REF)"
 
+# No --base override: the verifier must use the plan's declared base.
 expect_pass "well-formed plan (markers)" \
-  markers --plan "$PLAN" --repo "$FIXTURE" --base "$BASE_REF" --final final
+  markers --plan "$PLAN" --repo "$FIXTURE" --final final
 expect_pass "well-formed plan (check)" \
-  check --plan "$PLAN" --repo "$FIXTURE" --base "$BASE_REF" --final final
+  check --plan "$PLAN" --repo "$FIXTURE" --final final
 
 # ---------------------------------------------------------------------------
 # 3. Mutations must be refused.
@@ -292,11 +311,13 @@ task["files"] = {
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     json.dump(erased, fh, indent=2)
 
-# (b) Duplicate the id of T01 onto T02 (and its marker, to isolate the id).
+# (b) Replace T16 with a full copy of T01's entry. Every per-task check still
+# passes (id, marker, markers list, files and exclusive path are all
+# self-consistent), so the ONLY reason to refuse is the uniqueness guard on ids.
+# Aligning the whole entry is what lets validation reach that guard instead of
+# dying earlier on a per-line marker mismatch.
 dup = copy.deepcopy(plan)
-dup["tasks"][1]["id"] = dup["tasks"][0]["id"]
-dup["tasks"][1]["marker"] = dup["tasks"][0]["marker"]
-dup["tasks"][1]["markers"] = [dup["tasks"][0]["marker"]]
+dup["tasks"][15] = copy.deepcopy(dup["tasks"][0])
 with open(sys.argv[3], "w", encoding="utf-8") as fh:
     json.dump(dup, fh, indent=2)
 
@@ -310,6 +331,7 @@ PY
 expect_refused() {
   local label="$1"
   local plan_file="$2"
+  local pattern="$3"
   set +e
   local out
   out="$(python3 "$TMP/validate.py" "$plan_file" 2>&1)"
@@ -318,16 +340,18 @@ expect_refused() {
   [[ $rc -ne 0 ]] || fail "$label: contract accepted the mutated plan; output: $out"
   [[ $out == *"plan contract violated"* ]] ||
     fail "$label: mutated plan rejected without a reason; output: $out"
+  [[ $out == *"$pattern"* ]] ||
+    fail "$label: expected refusal mentioning '$pattern'; output: $out"
 }
 
-expect_refused "erased marker" "$MUT_MARKER"
-expect_refused "duplicate id" "$MUT_DUP_ID"
-expect_refused "task without files" "$MUT_NO_FILES"
+expect_refused "erased marker" "$MUT_MARKER" "line without marker"
+expect_refused "duplicate id" "$MUT_DUP_ID" "duplicate ids"
+expect_refused "task without files" "$MUT_NO_FILES" "declares no files"
 
 # The verifier itself must refuse the marker-erasure loss, proving the wiring.
 FIXTURE_LOSS="$TMP/fixture-marker-loss"
-BASE_LOSS="$(python3 "$TMP/fixture.py" "$MUT_MARKER" "$FIXTURE_LOSS")"
+python3 "$TMP/fixture.py" "$MUT_MARKER" "$FIXTURE_LOSS" >/dev/null
 expect_loss "erased marker (verifier)" '^LOSS task=T03 ' \
-  markers --plan "$MUT_MARKER" --repo "$FIXTURE_LOSS" --base "$BASE_LOSS" --final final
+  markers --plan "$MUT_MARKER" --repo "$FIXTURE_LOSS" --final final
 
 echo "PASS: 16-task stress plan contract holds and mutations are refused"

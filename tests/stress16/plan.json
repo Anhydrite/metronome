@@ -1,5 +1,5 @@
 {
-  "base": "HEAD",
+  "base": "stress16-base",
   "tasks": [
     {
       "id": "T01",
