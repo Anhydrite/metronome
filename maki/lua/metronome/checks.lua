@@ -334,7 +334,9 @@ local function absolute(path)
     return maki.uv.cwd()
   end)
   if not ok_cwd or not is_non_empty(cwd) then
-    return path
+    -- The report promises an absolute path, so refuse to write rather than
+    -- cite a path that cannot be opened from an arbitrary cwd.
+    return nil, "cannot resolve an absolute path for " .. path
   end
   return fs.joinpath(cwd, path)
 end
@@ -388,7 +390,11 @@ function M.write_report(root, task_id, result, opts)
     return nil, "write_report needs a root"
   end
 
-  local dir = fs.joinpath(absolute(root), "checks")
+  local abs_root, abs_err = absolute(root)
+  if not abs_root then
+    return nil, abs_err
+  end
+  local dir = fs.joinpath(abs_root, "checks")
   local made, mkerr = fs.mkdir(dir, { parents = true })
   if not made then
     return nil, "cannot create checks directory: " .. tostring(mkerr)
