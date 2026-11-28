@@ -265,6 +265,46 @@ return function()
   eq(type(maki.fs.read(ran_marker)), "string", "the first check did run")
   eq(maki.fs.read(skipped_marker), nil, "the skipped check started no child")
 
+  -- A cancellation interrupts the check already running --------------------
+  --
+  -- Polling only between checks would let a check started one instant before
+  -- the stop keep its children alive until it finished or hit timeout_ms. The
+  -- run must cut it off, drain it, and still name what it did not run.
+
+  local cancel_child_cmd = "sleep 30 & echo $! > cancel-child.pid; sleep 30"
+  local cancel_started = os.time()
+  local interrupted_run, interrupted_err = checks.run({
+    cancel_child_cmd,
+    "echo never > " .. skipped_marker,
+  }, {
+    worktree = work,
+    -- Far longer than the test will take: the run must not wait for it.
+    timeout_ms = 30000,
+    is_cancelled = function()
+      -- Stop once the running check has actually forked its child: the point is
+      -- to interrupt a LIVE check, not to skip starting it.
+      return maki.fs.read(maki.fs.joinpath(work, "cancel-child.pid")) ~= nil
+    end,
+  })
+  local cancel_elapsed = os.time() - cancel_started
+  eq(interrupted_err, nil, "an interrupted run has no error: " .. tostring(interrupted_err))
+  eq(interrupted_run and interrupted_run.ok, false, "an interrupted run is not ok")
+  eq(interrupted_run and interrupted_run.cancelled, true, "the interrupted run says cancelled")
+  eq(interrupted_run and interrupted_run.results[1].cancelled, true,
+    "the running check is reported as interrupted")
+  eq(interrupted_run and interrupted_run.results[1].cause, "cancelled",
+    "the interrupted check carries the cancelled cause")
+  eq(interrupted_run and interrupted_run.results[1].command, cancel_child_cmd,
+    "the interrupted result carries the exact command")
+  eq(interrupted_run and #interrupted_run.failed, 0, "an interruption is not a red check")
+  eq(cancel_elapsed <= 10, true,
+    "the run does not wait for the check's own timeout (took " .. tostring(cancel_elapsed) .. "s)")
+  local cancel_child = read_pid("cancel-child.pid")
+  eq(type(cancel_child), "number", "the interrupted check forked a child")
+  eq(wait_gone(cancel_child), true, "no child of an interrupted check outlives the run")
+  group_dead(interrupted_run and interrupted_run.results[1], "interrupted check")
+  eq(maki.fs.read(skipped_marker), nil, "the check after the interruption started no child")
+
   -- verify forwards a cancellation instead of calling it a red check --------
   --
   -- A stop is not a failed edit: the verdict keeps `cancelled`/`skipped` so the
@@ -484,6 +524,77 @@ return function()
   has(method_run.error, "T-20261128-h13", "the scan names the task")
   eq(#owned_stopped, 1, "only the run's own running job is stopped")
   eq(owned_stopped[1], 31, "the stopped job is the run's own")
+
+  -- An empty by-id listing never hides a survivor ---------------------------
+  --
+  -- The real `joblist(sid)` answers an EMPTY table for a session that owns no
+  -- plugin job -- the common case for a run's own session. The scan must not
+  -- read that answer as "no survivor": the session-field match on the full
+  -- listing is what still reaches the orphan of that session.
+
+  local empty_stopped = {}
+  local empty_id_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h14",
+    prompt = "do it",
+    ctx = { session = "sess-h14-shared" },
+    open_session = function()
+      local session = {
+        task_id = "session-h14own",
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+      function session:id() return self.task_id end
+      return session
+    end,
+    joblist = function(sid)
+      if sid ~= nil then
+        -- A valid id this session owns, but no plugin job of its own.
+        return {}
+      end
+      return {
+        { id = 41, pid = 7201, command = "sleep 91", status = "running", session = "session-h14own" },
+        { id = 42, pid = 7202, command = "sleep 92", status = "running", session = "session-h14-other" },
+      }
+    end,
+    jobstop = function(id) empty_stopped[#empty_stopped + 1] = id end,
+  })
+  eq(empty_id_run.ok, false, "an empty by-id listing still finds the run's own survivor")
+  has(empty_id_run.error, "7201", "the survivor behind the empty listing is named")
+  has(empty_id_run.error, "sleep 91", "the survivor's command is named")
+  eq(#empty_stopped, 1, "only the run's own running job is stopped")
+  eq(empty_stopped[1], 41, "a foreign session's job is never stopped")
+
+  -- An unscoped by-id listing never stops a sibling's job -------------------
+  --
+  -- A host whose `joblist(id)` ignores its argument returns every session's
+  -- jobs. Those rows are still checked against the ids this run owns, so a
+  -- sibling's running job is never named nor `jobstop`ped.
+
+  local unscoped_stopped = {}
+  local unscoped_run = runner.run({
+    role = "implementer",
+    task_id = "T-20261128-h15",
+    prompt = "do it",
+    ctx = { session = "sess-h15-shared" },
+    open_session = function()
+      local session = {
+        task_id = "session-h15own",
+        close = function() end,
+        prompt = function() return { text = "done" } end,
+      }
+      function session:id() return self.task_id end
+      return session
+    end,
+    joblist = function()
+      return {
+        { id = 51, pid = 7301, command = "sleep 93", status = "running", session = "session-h15-other" },
+      }
+    end,
+    jobstop = function(id) unscoped_stopped[#unscoped_stopped + 1] = id end,
+  })
+  eq(unscoped_run.ok, true, "an unscoped by-id listing of sibling jobs keeps the run green")
+  eq(#unscoped_stopped, 0, "a sibling's job is never stopped by an unscoped listing")
 
   -- The shared ctx session is never scanned ---------------------------------
   --

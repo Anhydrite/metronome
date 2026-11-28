@@ -236,9 +236,9 @@ end
 
 local job_seq = 0
 
--- One scratch stem per check, in the task's private state home when there is
--- one: two tasks never race for the same files. Every file the wrapper needs
--- is derived from the stem, and the stem is what identifies the wrapper in the
+-- One scratch stem per check, under the task's private state home when there is
+-- one: two tasks never race for the same files. Every file the wrapper needs is
+-- derived from the stem, and the stem is what identifies the wrapper in the
 -- process table (`M.reap_tree`'s `expect`), so it must be unique per check and
 -- appear early in the wrapper's command line. Returns `(files, err)`: a check
 -- whose process state cannot be recorded cannot be drained, and must not be
@@ -246,18 +246,22 @@ local job_seq = 0
 --
 -- The worktree is never used as a base: a `checks-pids` directory there would
 -- be visible to a check that walks the tree and to a later commit, and a crash
--- before removal would leave git residue. Without a state home the files go
--- under the OS temp directory, in a directory private to the check and removed
--- with them (`files.dir`, deleted by `remove_scratch`).
+-- before removal would leave git residue.
+--
+-- Whatever the base -- the task state home, the host state dir, the OS temp
+-- directory -- every check gets its OWN directory under it
+-- (`checks-pids-<unique>`), reported as `files.dir` and removed with its files
+-- by `remove_scratch`. So no check ever leaves residue, on the crash path
+-- included, and two checks never share a directory.
 local function scratch_base(state_home)
   if is_non_empty(state_home) then
-    return state_home, false
+    return state_home
   end
   local ok_dir, dir = pcall(function()
     return maki.env.state_dir()
   end)
   if ok_dir and is_non_empty(dir) then
-    return dir, false
+    return dir
   end
   local ok_tmp, tmp = pcall(function()
     return os.getenv("TMPDIR")
@@ -266,13 +270,13 @@ local function scratch_base(state_home)
     tmp = "/tmp"
   end
   if not is_non_empty(tmp) then
-    return nil, true
+    return nil
   end
-  return tmp, true
+  return tmp
 end
 
 local function scratch_files(state_home)
-  local base, private = scratch_base(state_home)
+  local base = scratch_base(state_home)
   if not is_non_empty(base) then
     return nil, "no state directory to record the check's process state in"
   end
@@ -281,12 +285,9 @@ local function scratch_files(state_home)
   -- Three independent components (wall clock, in-process sequence, table
   -- address) so two maki processes sharing a state dir never collide.
   local unique = tostring({}):gsub("[^%w]", "")
-  local dir = fs.joinpath(base, PID_DIR)
-  if private then
-    -- One directory per check outside the worktree, so removing the files can
-    -- remove the directory with them and nothing is left even on a crash path.
-    dir = fs.joinpath(base, PID_DIR .. "-" .. unique)
-  end
+  -- One directory per check outside the worktree, so removing the files can
+  -- remove the directory with them and nothing is left even on a crash path.
+  local dir = fs.joinpath(base, PID_DIR .. "-" .. unique)
   local made, mkerr = fs.mkdir(dir, { parents = true })
   if not made then
     return nil, "cannot create " .. tostring(dir) .. ": " .. tostring(mkerr)
@@ -300,7 +301,7 @@ local function scratch_files(state_home)
     unique
   ))
   return {
-    dir = private and dir or nil,
+    dir = dir,
     stem = stem,
     leader = stem .. ".pid",
     status = stem .. ".status",
@@ -953,10 +954,13 @@ end
 -- cause (`timeout`) with the exact command. Whatever the outcome, nothing the
 -- check started survives it: the drain runs on success and on failure too.
 --
--- `opts.is_cancelled`, when injected, is consulted before each check so a
--- cancelled task starts no new child; the checks not run are returned in
--- `skipped` and the verdict says `cancelled` instead of blaming a check. The
--- verdict is then never `ok`, so a cancelled task cannot be read as green.
+-- `opts.is_cancelled`, when injected, is consulted before each check AND while
+-- a check runs, so a cancelled task starts no new child and interrupts the one
+-- already running: an interrupted check is drained on the spot (see `await`)
+-- instead of holding its children for up to timeout_ms. The checks not run are
+-- returned in `skipped` and the verdict says `cancelled` instead of blaming a
+-- check. The verdict is then never `ok`, so a cancelled task cannot be read as
+-- green.
 --
 -- The three outcome paths -- success, failure, timeout -- all go through the
 -- same drain: the check's own process group when the host has one, and its
@@ -989,7 +993,7 @@ local function read_output(path)
   return text
 end
 
--- Wait for the check to finish, `(code, timed_out, wait_error)`.
+-- Wait for the check to finish, `(code, timed_out, wait_error, cancelled)`.
 --
 -- The wrapper stays alive after the check so its descendants keep a live
 -- parent (see `wrapper_script`), which means the job itself does not exit on a
@@ -998,12 +1002,27 @@ end
 -- check is still cut off exactly as before. A wrapper that exited on its own
 -- (a check that replaced the EXIT trap, or exec'd over the shell) is detected
 -- as a job exit; its code is used, and the drain falls back to the group.
-local function await(job, files, timeout_ms)
+--
+-- `is_cancelled`, when given, is polled once per slice: a task cancelled while
+-- a check runs must not wait for it to finish (or for timeout_ms) before its
+-- children are drained. The fourth return value says the wait was interrupted
+-- by a cancellation; the caller drains exactly as on any other outcome.
+local function await(job, files, timeout_ms, is_cancelled)
   local remaining = timeout_ms
+  local function cancelled()
+    if type(is_cancelled) ~= "function" then
+      return false
+    end
+    local ok, value = pcall(is_cancelled)
+    return ok and value == true
+  end
   while true do
     local code = read_status(files)
     if code ~= nil then
-      return code, false, nil
+      return code, false, nil, false
+    end
+    if cancelled() then
+      return nil, false, nil, true
     end
     if remaining <= 0 then
       -- The wrapper may have written its status between the last read and the
@@ -1011,18 +1030,18 @@ local function await(job, files, timeout_ms)
       -- check that completed on the boundary is never reported as timed out.
       code = read_status(files)
       if code ~= nil then
-        return code, false, nil
+        return code, false, nil, false
       end
-      return nil, true, nil
+      return nil, true, nil, false
     end
     local slice = remaining < 50 and remaining or 50
     local ok_wait, result = pcall(maki.fn.jobwait, job, slice)
     if not ok_wait then
-      return nil, true, tostring(result)
+      return nil, true, tostring(result), false
     end
     remaining = remaining - slice
     if type(result) == "table" and result.exit_code ~= nil then
-      return read_status(files) or result.exit_code, false, nil
+      return read_status(files) or result.exit_code, false, nil, false
     end
   end
 end
@@ -1083,7 +1102,11 @@ function M.run(checks, opts)
       return nil, spec
     end
 
-    local code, timed_out, wait_error = await(job, spec.files, timeout_ms)
+    -- A cancellation is polled while the check runs too: the check is cut off
+    -- and drained now, so a cancelled task never holds a child for up to
+    -- timeout_ms.
+    local code, timed_out, wait_error, interrupted = await(
+      job, spec.files, timeout_ms, opts.is_cancelled)
 
     -- Drain everything the check started, whatever the outcome: the
     -- descendants by parentage first (an escapee is only reachable while its
@@ -1111,8 +1134,16 @@ function M.run(checks, opts)
     remove_scratch(spec.files)
 
     local cause = nil
-    if timed_out then
+    if interrupted then
+      -- A cancelled run is not a red check: the cause names the interruption,
+      -- and the verdict is already not ok through `cancelled`.
+      cause = "cancelled"
+    elseif timed_out then
       cause = "timeout"
+    elseif code ~= nil and code ~= 0 then
+      -- A failing check names its own failure: a blind process table must not
+      -- relabel a genuine red as `unreapable`.
+      cause = nil
     elseif unreapable then
       cause = "unreapable"
     elseif #survivors > 0 then
@@ -1127,6 +1158,7 @@ function M.run(checks, opts)
       stderr = truncate(stderr, max_output),
       timed_out = timed_out,
       cause = cause,
+      cancelled = interrupted or nil,
       pgid = pgid,
       isolation = spec.mode,
       reaped = reaped,
@@ -1140,6 +1172,15 @@ function M.run(checks, opts)
       entry.error = unreapable
     end
     results[#results + 1] = entry
+    if interrupted then
+      -- An interrupted check is not a failed check: the run says cancelled,
+      -- names what was not run, and stops starting children.
+      cancelled = true
+      for j = i + 1, #checks do
+        skipped[#skipped + 1] = checks[j]
+      end
+      break
+    end
     if not entry.ok then
       failed[#failed + 1] = entry
       if fail_fast then

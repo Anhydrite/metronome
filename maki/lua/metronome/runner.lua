@@ -255,10 +255,15 @@ end
 -- an unscoped process scan would name another task's child.
 --
 -- Two listing shapes are supported, because the real one is the second:
--- `joblist(sid)` when the host can address a session's jobs by id, else
+-- `joblist(sid)` when the host can address a session's jobs by id, and
 -- `joblist()` with the rows filtered by their `session` field. A `MakiId` is
--- what `joblist` parses, and a plugin/task job never carries one, so without the
--- second shape the run's own survivors would be invisible in production.
+-- what `joblist` parses, and a plugin/task job never carries one, so the by-id
+-- shape cannot be trusted to be either complete or scoped: it typically yields
+-- an empty table (the session owns no plugin job) rather than `nil, err`, and a
+-- host that ignores the argument would return sibling rows. The by-id shape is
+-- therefore never authoritative -- the session-field match runs whenever the
+-- by-id listing found no running job -- and any row that names a session is
+-- only stopped when that session is one this run owns.
 --
 -- The scan is strictly scoped to `opts.session_ids`, the ids the run itself can
 -- attribute to itself. There is deliberately no fallback to
@@ -298,43 +303,61 @@ function M.scan_session_jobs(opts)
   end
 
   local seen = {}
-  local function absorb(jobs)
+  -- Absorb the running rows that belong to this run, returning how many it
+  -- claimed. `scoped` is true only for a listing the host produced for an owned
+  -- session id: only then may a row with no `session` field be attributed to
+  -- the run. A row that names a session is ALWAYS checked against `owned`, so a
+  -- host whose by-id listing is not actually scoped to the id it was given can
+  -- never make this run name -- let alone `jobstop` -- a sibling's job.
+  local function absorb(jobs, scoped)
+    local running = 0
     for _, row in ipairs(jobs) do
       local id = type(row) == "table" and row.id or nil
       if id ~= nil and not seen[id] and is_running(row) then
-        seen[id] = true
-        list[#list + 1] = {
-          kind = "job",
-          pid = tonumber(row.pid),
-          command = row.command or row.name or ("job " .. tostring(id)),
-          task = row.task or opts.task_id,
-        }
-        -- Name first, stop after: the report must not depend on the kill.
-        if type(stop) == "function" then
-          pcall(stop, id)
+        local session = row_session(row)
+        local mine
+        if session ~= nil then
+          mine = owned[session] == true
+        else
+          mine = scoped == true
+        end
+        if mine then
+          seen[id] = true
+          running = running + 1
+          list[#list + 1] = {
+            kind = "job",
+            pid = tonumber(row.pid),
+            command = row.command or row.name or ("job " .. tostring(id)),
+            task = row.task or opts.task_id,
+          }
+          -- Name first, stop after: the report must not depend on the kill.
+          if type(stop) == "function" then
+            pcall(stop, id)
+          end
         end
       end
     end
+    return running
   end
 
   -- First shape: the host lists a session's jobs by id. A plugin/task job never
   -- carries the `MakiId` that `joblist` parses its argument as, though, so on
-  -- the real API this path returns `nil, err` -- which is why the run must not
-  -- treat "no listing" as "no survivor".
-  local listed_by_id = false
+  -- the real API this path usually returns an EMPTY table -- which is why an
+  -- empty (or all-foreign) answer must not be read as "no survivor".
+  local running_by_id = 0
   for i = 1, #ids do
     local ok, jobs = pcall(joblist, ids[i])
     if ok and type(jobs) == "table" then
-      listed_by_id = true
-      absorb(jobs)
+      running_by_id = running_by_id + absorb(jobs, true)
     end
   end
 
   -- Second shape: list every job and keep the rows whose `session` is one this
-  -- run opened. The row's `session` field is the real owner of a job, so a
-  -- survivor is still named against a host that cannot address jobs by session
-  -- id; a row of a sibling's session is never touched.
-  if not listed_by_id then
+  -- run opened. It runs whenever the by-id shape claimed no running job, so an
+  -- empty-by-id answer never hides a survivor. The row's `session` field is the
+  -- real owner of a job, so a survivor is still named against a host that cannot
+  -- address jobs by session id; a row of a sibling's session is never touched.
+  if running_by_id == 0 then
     local ok, jobs = pcall(joblist)
     if ok and type(jobs) == "table" then
       local mine = {}
@@ -344,7 +367,7 @@ function M.scan_session_jobs(opts)
           mine[#mine + 1] = row
         end
       end
-      absorb(mine)
+      absorb(mine, false)
     end
   end
   return list
