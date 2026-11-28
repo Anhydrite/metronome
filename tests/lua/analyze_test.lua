@@ -369,6 +369,60 @@ return function()
   })
   eq(find_rule(gate_opaque, "gate_cycle"), nil, "an opaque check produces no gate finding")
 
+  -- analyze: file_in_both_lists -------------------------------------------
+
+  -- A file the sheet both promises to change and promises to leave untouched
+  -- is an internal contradiction: no branch can satisfy it.
+  local both_lists = analyze.analyze({
+    { id = "T-20261114-k001", title = "Contradictory contract",
+      files = { "src/a.lua", "src/b.lua" },
+      unchanged_files = { "src/b.lua" },
+      checks = { "make test" } },
+  })
+  local both_finding = find_rule(both_lists, "file_in_both_lists")
+  eq(both_finding ~= nil, true, "file_in_both_lists fires when a path is in both lists")
+  eq(both_finding and both_finding.severity, "blocking", "file_in_both_lists is blocking")
+  eq(both_finding and both_finding.tasks[1], "T-20261114-k001", "file_in_both_lists names the task")
+  has(both_finding and both_finding.message or "", "src/b.lua", "file_in_both_lists names the path")
+  has(both_finding and both_finding.message or "", "files", "file_in_both_lists names the files list")
+  has(both_finding and both_finding.message or "", "unchanged_files", "file_in_both_lists names the unchanged_files list")
+  eq(count_rule(both_lists, "file_in_both_lists"), 1, "file_in_both_lists reports one finding per duplicated path")
+  eq(both_lists.ok, false, "file_in_both_lists blocks")
+  eq(both_lists.verdict, "blocked", "file_in_both_lists sets verdict blocked")
+
+  local two_both = analyze.analyze({
+    { id = "T-20261114-k002", title = "Two contradictions",
+      files = { "src/a.lua", "src/b.lua" },
+      unchanged_files = { "src/a.lua", "src/b.lua" },
+      checks = { "make test" } },
+  })
+  eq(count_rule(two_both, "file_in_both_lists"), 2, "two duplicated paths produce two findings")
+
+  local disjoint_lists = analyze.analyze({
+    { id = "T-20261114-k003", title = "Disjoint lists",
+      files = { "src/a.lua" },
+      unchanged_files = { "tests/a_test.lua" },
+      checks = { "make test" } },
+  })
+  eq(find_rule(disjoint_lists, "file_in_both_lists"), nil,
+    "disjoint files and unchanged_files produce no contradiction")
+  eq(disjoint_lists.ok, true, "disjoint lists analyze cleanly")
+
+  local unchanged_only = analyze.analyze({
+    { id = "T-20261114-k004", title = "Only unchanged",
+      files = { "src/a.lua" },
+      unchanged_files = { "tests/a_test.lua" },
+      checks = { "make test" } },
+  })
+  eq(find_rule(unchanged_only, "file_in_both_lists"), nil,
+    "a task declaring unchanged_files alone has no contradiction")
+
+  local neither_list = analyze.analyze({
+    { id = "T-20261114-k005", title = "Neither list", checks = { "make test" } },
+  })
+  eq(find_rule(neither_list, "file_in_both_lists"), nil,
+    "a task with neither list produces no contradiction")
+
   -- analyze: empty_files and empty_checks ---------------------------------
 
   local no_files = analyze.analyze({
@@ -864,6 +918,126 @@ return function()
   eq(unattributable_after.tasks["T-20261114-p002"].status, "qualifying", "the second task stays qualifying")
   eq(type(unattributable_after.tasks["T-20261114-p001"].quarantine), "table", "the first task is marked")
   eq(type(unattributable_after.tasks["T-20261114-p002"].quarantine), "table", "the second task is marked")
+
+  -- gate: a both-lists contradiction reaches quarantine --------------------
+
+  -- The acceptance names the file but says nothing certain about whether it
+  -- may change, so the analyzer must not guess: it blocks and the quarantine
+  -- marker carries the new rule.
+  local both_root = maki.fs.joinpath(base, "both-lists")
+  state.create(both_root, {
+    id = "T-20261114-s001",
+    title = "Contradictory sheet",
+    files = { "src/s1.lua", "src/s2.lua" },
+    unchanged_files = { "src/s2.lua" },
+    checks = { "make test" },
+    acceptance = { "src/s2.lua keeps its current contract" },
+    status = "qualifying",
+  })
+
+  local both_gate = analyze.gate(state, both_root, {
+    intention = "both lists",
+    now = "2026-11-14T00:06:00Z",
+  })
+  eq(both_gate and both_gate.ok, true, "the contradiction analysis is a completed gate")
+  eq(both_gate and both_gate.verdict, "blocked", "the contradiction blocks the verdict")
+  eq(both_gate and both_gate.quarantined[1], "T-20261114-s001",
+    "the contradictory task is quarantined")
+  eq(both_gate and both_gate.blocked["T-20261114-s001"].rules[1], "file_in_both_lists",
+    "the blocked map names file_in_both_lists")
+  eq(both_gate and #both_gate.relocated, 0,
+    "an ambiguous acceptance relocates nothing")
+
+  local both_after = state.load(both_root)
+  eq(type(both_after.tasks["T-20261114-s001"].quarantine), "table",
+    "the contradictory task carries a quarantine marker")
+  eq(both_after.tasks["T-20261114-s001"].quarantine.rules[1], "file_in_both_lists",
+    "the quarantine marker names file_in_both_lists")
+
+  -- The journal is the durable proof: the field event that wrote the marker
+  -- names the rule, so a freeze is never silent.
+  local both_journal_text = maki.fs.read(maki.fs.joinpath(both_root, "state.jsonl"))
+  local journal_names_rule = false
+  for line in tostring(both_journal_text):gmatch("[^\n]+") do
+    local decoded_ok, event = pcall(maki.json.decode, line)
+    if decoded_ok and type(event) == "table" and event.kind == "field"
+      and type(event.fields) == "table" and type(event.fields.quarantine) == "table" then
+      for _, rule in ipairs(event.fields.quarantine.rules or {}) do
+        if rule == "file_in_both_lists" then
+          journal_names_rule = true
+        end
+      end
+    end
+  end
+  eq(journal_names_rule, true, "the quarantine journal names file_in_both_lists")
+
+  -- gate: an unambiguous contradiction is relocated automatically ----------
+
+  -- The acceptance explicitly says the path is unchanged, so the gate moves
+  -- it from files to unchanged_files instead of blocking, and logs both lists.
+  local auto_root = maki.fs.joinpath(base, "both-lists-auto")
+  state.create(auto_root, {
+    id = "T-20261114-s002",
+    title = "Self-contradictory but decidable",
+    files = { "src/s3.lua", "tests/s3_test.lua" },
+    unchanged_files = { "tests/s3_test.lua" },
+    checks = { "make test" },
+    acceptance = { "tests/s3_test.lua is unchanged and stays green" },
+    status = "qualifying",
+  })
+
+  local auto_gate = analyze.gate(state, auto_root, {
+    intention = "auto relocate",
+    now = "2026-11-14T00:07:00Z",
+  })
+  eq(auto_gate and #auto_gate.relocated, 1, "the unambiguous contradiction is relocated")
+  eq(auto_gate and auto_gate.relocated[1].id, "T-20261114-s002", "the relocation names the task")
+  eq(auto_gate and auto_gate.relocated[1].files[1], "tests/s3_test.lua", "the relocation names the moved path")
+  eq(find_rule(auto_gate, "file_in_both_lists"), nil, "the relocated contradiction no longer blocks")
+  eq(auto_gate and auto_gate.verdict, "ok", "the relocated task analyzes cleanly")
+  eq(auto_gate and auto_gate.tasks[1], "T-20261114-s002", "the relocated task moves to ready")
+
+  local auto_after = state.load(auto_root)
+  local auto_task = auto_after.tasks["T-20261114-s002"]
+  eq(table.concat(auto_task.files, ","), "src/s3.lua", "the moved path leaves files")
+  eq(table.concat(auto_task.unchanged_files, ","), "tests/s3_test.lua", "the moved path stays in unchanged_files")
+
+  local auto_journal_text = maki.fs.read(maki.fs.joinpath(auto_root, "state.jsonl"))
+  local relocation_events = 0
+  for line in tostring(auto_journal_text):gmatch("[^\n]+") do
+    local decoded_ok, event = pcall(maki.json.decode, line)
+    if decoded_ok and type(event) == "table" and event.kind == "field"
+      and type(event.fields) == "table" then
+      if type(event.fields.files) == "table" and type(event.fields.unchanged_files) == "table" then
+        relocation_events = relocation_events + 1
+        eq(table.concat(event.fields.files, ","), "src/s3.lua",
+          "the journal field event names the new files list")
+        eq(table.concat(event.fields.unchanged_files, ","), "tests/s3_test.lua",
+          "the journal field event names the new unchanged_files list")
+      end
+    end
+  end
+  eq(relocation_events, 1, "the relocation is journaled once as a field event naming both lists")
+
+  -- A second pass over the same (now ready) task is idempotent: no overlap
+  -- remains, so nothing is moved and no new relocation event is written.
+  local auto_again = analyze.gate(state, auto_root, {
+    intention = "auto relocate",
+    tasks = { auto_task },
+  })
+  eq(auto_again and #auto_again.relocated, 0, "a second pass relocates nothing")
+  local auto_journal_again = maki.fs.read(maki.fs.joinpath(auto_root, "state.jsonl"))
+  local relocation_events_again = 0
+  for line in tostring(auto_journal_again):gmatch("[^\n]+") do
+    local decoded_ok, event = pcall(maki.json.decode, line)
+    if decoded_ok and type(event) == "table" and event.kind == "field"
+      and type(event.fields) == "table"
+      and type(event.fields.files) == "table"
+      and type(event.fields.unchanged_files) == "table" then
+      relocation_events_again = relocation_events_again + 1
+    end
+  end
+  eq(relocation_events_again, relocation_events, "the second pass journals no new relocation")
 
   -- gate: the fingerprint cache -------------------------------------------
 
