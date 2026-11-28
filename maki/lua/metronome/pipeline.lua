@@ -234,6 +234,24 @@ local function retryable(task, opts)
   return attempts < limit
 end
 
+-- Was this task parked by an automatic retry rather than by a human relaunch?
+-- `schedule_retry` persists a counted attempt and a planned deadline beside the
+-- wait; a human relaunch zeroes the attempts and drops the deadline (see
+-- `retryable`). Keyed on that record alone, so it answers for a parked retry
+-- even when the attempt bound is spent or the caller passes `max_attempts = 0`
+-- — exactly the drain that starts a retry the runtime had to park.
+local function parked_retry(task)
+  if type(task) ~= "table" or not task.slot_wait then
+    return false
+  end
+  local failure = task.failure
+  if type(failure) ~= "table" then
+    return false
+  end
+  local attempts = tonumber(failure.attempts) or 0
+  return attempts >= 1 and tonumber(failure.next_retry_at) ~= nil
+end
+
 -- A failed task whose review loop escalated: a human relaunch grants it a
 -- fresh review budget instead of retrying it automatically. recover owns the
 -- detection, so the runtime and the pipeline agree on one definition.
@@ -875,7 +893,16 @@ local function tick_once(opts)
       -- reset the new attempt would escalate again on its very first round.
       -- A refused grant is not fatal — the bounded retry still escalates, so
       -- the task can never loop — and the transition below carries on.
-      if retry_ids[task.id] and type(task.failure) == "table"
+      --
+      -- The condition cannot key on `retry_ids` alone: a retry the runtime had
+      -- to park for want of a slot is started by the drain, which runs with
+      -- `max_attempts = 0`, so `retry_ready` names nothing and `retry_ids` is
+      -- empty. The parking record is the authority there — `schedule_retry`
+      -- parks *before* granting the remedy, so the reset must still land when
+      -- the drain resumes the parked task, or the resumed attempt spends an
+      -- already-spent budget and re-escalates without performing a review.
+      local retried = retry_ids[task.id] or parked_retry(task)
+      if retried and type(task.failure) == "table"
         and task.failure.cause == "review_escalated" then
         local reset = review_reset(task, opts)
         if reset then
@@ -883,7 +910,7 @@ local function tick_once(opts)
         end
       end
       local phase = "implement"
-      if retry_ids[task.id] and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
+      if retried and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
         phase = task.failure.phase
       elseif task.slot_wait and is_non_empty(task.phase) then
         phase = task.phase

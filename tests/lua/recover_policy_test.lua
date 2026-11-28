@@ -533,6 +533,93 @@ return function()
   eq(parked_task and parked_task.review and parked_task.review.max_rounds, 2,
     "the parked review retry keeps the configured review budget")
 
+  -- 4b2. The production drain runs beside the runtime's `schedule_retry` and
+  --      passes `max_attempts = 0`, so `retry_ready` names nothing and
+  --      `retry_ids` is empty. A retry the runtime had to park for want of a
+  --      slot is still started by that drain, and it must still be granted its
+  --      remedy: without the reset the resumed attempt would spend an
+  --      already-spent budget and re-escalate without performing a review. The
+  --      retry trace is `schedule_retry`'s (written when the task was parked),
+  --      so this drain adds no second `automatic retry:` note.
+  local zero_parked_root = tmp_root("recover-policy-zero-bound-parked")
+  state.create(zero_parked_root, {
+    id = "T-20261128-0005pz",
+    title = "parked review retry started by the production drain",
+    status = "failed",
+    files = { "src/pz.lua" },
+    branch = "metronome/pz",
+    worktree = "/tmp/wt-pz",
+    phase = "implement",
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T20:00:00Z",
+    review = {
+      round = 2,
+      max_rounds = 2,
+      findings = { { severity = "blocking", message = "fix the finding" } },
+    },
+    failure = {
+      cause = "review_escalated",
+      message = "review escalated after 2/2 rounds",
+      remedy = "grant a fresh review budget and run one more review round.",
+      transient = false,
+      attempts = 1,
+      at = 1000,
+      next_retry_at = 1030,
+      phase = "review",
+    },
+  })
+  local zero_parked_dispatched = {}
+  local zero_parked_notes = {}
+  local zero_parked_state = {}
+  for key, value in pairs(state) do
+    zero_parked_state[key] = value
+  end
+  zero_parked_state.append = function(root, event)
+    zero_parked_notes[#zero_parked_notes + 1] = event
+    return state.append(root, event)
+  end
+  local zero_parked_tick = pipeline.tick({
+    state = zero_parked_state,
+    root = zero_parked_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 0,
+    recover = recover,
+    apply = true,
+    dispatch = function(task, phase)
+      zero_parked_dispatched[#zero_parked_dispatched + 1] = { id = task.id, phase = phase }
+    end,
+  })
+  eq(zero_parked_tick and zero_parked_tick.ok, true, "the zero-bound drain succeeds")
+  eq(#zero_parked_dispatched, 1, "the zero-bound drain starts the parked retry")
+  eq(zero_parked_dispatched[1] and zero_parked_dispatched[1].phase, "review",
+    "the parked retry resumed by the production drain keeps the failure's phase")
+  local zero_parked_task = state.load(zero_parked_root).tasks["T-20261128-0005pz"]
+  eq(zero_parked_task and zero_parked_task.status, "running",
+    "the parked retry is running after the zero-bound drain")
+  eq(zero_parked_task and zero_parked_task.slot_wait, nil,
+    "the wait is cleared when the zero-bound drain starts the retry")
+  eq(zero_parked_task and zero_parked_task.review and zero_parked_task.review.round, 0,
+    "the zero-bound drain still grants the parked review retry its fresh budget")
+  eq(zero_parked_task and zero_parked_task.review
+    and zero_parked_task.review.max_rounds, 2,
+    "the zero-bound drain keeps the configured review budget")
+  local zero_parked_retry_note, zero_parked_reset_note
+  for _, event in ipairs(zero_parked_notes) do
+    local text = tostring(event.text or "")
+    if text:find("automatic retry:", 1, true) then
+      zero_parked_retry_note = event
+    end
+    if text:find("review budget", 1, true) then
+      zero_parked_reset_note = event
+    end
+  end
+  eq(zero_parked_retry_note, nil,
+    "the zero-bound drain writes no second automatic retry note")
+  eq(type(zero_parked_reset_note), "table",
+    "the review budget reset is journaled by the zero-bound drain")
+
   -- 4c. A human relaunch parked `slot_wait` is dispatched, never counted as an
   --     automatic retry: it carries no counted attempt and no retry deadline.
   --     The audit trace must keep only genuine automatic retries, and the
