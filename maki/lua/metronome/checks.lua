@@ -129,15 +129,27 @@ end
 -- Run a helper command (ps, kill, sleep) and keep its bounded result. A
 -- helper that cannot be started or does not answer is reported as nil: the
 -- reaper degrades, it never raises inside a verdict.
+--
+-- A helper past its timeout is stopped, not trusted: maki reports a timed out
+-- jobwait as a table whose `exit_code` is nil (the same signal checks.run uses
+-- to detect a timed out check), so a hung `ps` or `kill` must be recognised by
+-- that field -- otherwise it would be handed back as a valid, empty result and
+-- the survivor scan would loop on stale output while the helper lingers.
 local function capture(argv, cwd, timeout_ms)
   local job, err = spawn(argv, cwd)
   if not job then
     return nil, err
   end
   local ok_wait, result = pcall(maki.fn.jobwait, job, timeout_ms or 10000)
-  if not ok_wait or type(result) ~= "table" then
+  local timed_out = not ok_wait
+    or type(result) ~= "table"
+    or result.exit_code == nil
+  if timed_out then
     pcall(maki.fn.jobstop, job)
-    return nil, ok_wait and "helper timed out" or tostring(result)
+    if not ok_wait then
+      return nil, tostring(result)
+    end
+    return nil, "helper timed out: " .. table.concat(argv, " ")
   end
   return result
 end
@@ -149,11 +161,17 @@ end
 -- therefore leaks an orphan per check, and sixteen parallel tasks turn that
 -- into an avalanche. The check is thus started as the leader of its OWN
 -- process group (`setsid --wait`), records its pid in a file, and every exit
--- path -- success, failure, timeout -- drains that whole group.
+-- path -- success, failure, timeout, cancellation -- drains that whole group.
 --
 -- `setsid` makes the invoked process the session and group leader, so the pid
 -- it records with `$$` is also the pgid to signal. The reaper is testable on
 -- its own (reap_group) and reports what it killed and what survived.
+--
+-- There is no silent degraded mode: a job pid is not a process-group id, so
+-- feeding it to `kill -- -<pid>` would either miss every descendant (the job
+-- is not a group leader) or signal an unrelated group that happens to use that
+-- number. Without `setsid --wait`, or when the leader file cannot be written,
+-- the check is refused with an explicit error instead of being run unreapably.
 
 local LEADER_PREFIX = 'printf "%s" "$$" > '
 local PID_DIR = "checks-pids"
@@ -165,9 +183,8 @@ end
 local setsid_supported = nil
 
 -- Old util-linux releases have no `--wait`: without it the wrapper would exit
--- immediately and the check's exit code would be lost. Probe once, and fall
--- back to a plain shell (the reaper then drains the job pid's descendants by
--- ppid walk, which is weaker but never wrong).
+-- immediately and the check's exit code would be lost. Probe once and remember
+-- the answer; `start` fails closed when the answer is no.
 local function supports_setsid(cwd)
   if setsid_supported == nil then
     local result = capture({ "setsid", "--wait", "true" }, cwd, 5000)
@@ -179,7 +196,8 @@ end
 local job_seq = 0
 
 -- A file per check, in the task's private state home when there is one: two
--- tasks never race for the same leader pid.
+-- tasks never race for the same leader pid. Returns `(path, err)`: a check
+-- whose group cannot be recorded cannot be drained, and must not be started.
 local function leader_file(cwd, state_home)
   local base = state_home
   if not is_non_empty(base) then
@@ -194,13 +212,13 @@ local function leader_file(cwd, state_home)
     base = cwd
   end
   if not is_non_empty(base) then
-    return nil
+    return nil, "no state directory to record the check's process group in"
   end
 
   local dir = fs.joinpath(base, PID_DIR)
-  local made = fs.mkdir(dir, { parents = true })
+  local made, mkerr = fs.mkdir(dir, { parents = true })
   if not made then
-    return nil
+    return nil, "cannot create " .. tostring(dir) .. ": " .. tostring(mkerr)
   end
 
   job_seq = job_seq + 1
@@ -217,30 +235,32 @@ local function leader_file(cwd, state_home)
   return fs.joinpath(dir, name)
 end
 
+-- Start a check as its own process-group leader and record its pgid. Anything
+-- that would make the group unnameable is refused here, before a single child
+-- exists: an unreapable check is a leak waiting to happen.
 local function start(check, cwd, state_home)
+  if not supports_setsid(cwd) then
+    return nil, "cannot isolate a check in its own process group: `setsid --wait` is unavailable"
+  end
+  local leader_path, lerr = leader_file(cwd, state_home)
+  if not leader_path then
+    return nil, "cannot record a check's process group: " .. tostring(lerr)
+  end
+
   local prefix = env_prefix(check, state_home)
   local argv = {}
   for i = 1, #prefix do
     argv[i] = prefix[i]
   end
-
-  local leader_path = nil
-  local script = check
-  if supports_setsid(cwd) then
-    leader_path = leader_file(cwd, state_home)
-    if leader_path then
-      script = LEADER_PREFIX .. sh_quote(leader_path) .. "; " .. check
-      argv[#argv + 1] = "setsid"
-      argv[#argv + 1] = "--wait"
-    end
-  end
-
+  argv[#argv + 1] = "setsid"
+  argv[#argv + 1] = "--wait"
   argv[#argv + 1] = "sh"
   argv[#argv + 1] = "-c"
-  argv[#argv + 1] = script
+  argv[#argv + 1] = LEADER_PREFIX .. sh_quote(leader_path) .. "; " .. check
 
   local job, err = spawn(argv, cwd)
   if not job then
+    pcall(fs.rm, leader_path)
     return nil, "cannot start check: " .. tostring(err)
   end
   return job, leader_path
@@ -316,6 +336,19 @@ local function signal_group(pgid, signal, cwd)
   }, cwd, 5000)
 end
 
+-- Signal individual pids. Used by the ppid-walk drain, which cannot rely on a
+-- group: it names every descendant before killing any of them.
+local function signal_pids(pids, signal, cwd)
+  if type(pids) ~= "table" or #pids == 0 then
+    return
+  end
+  local argv = { "kill", "-" .. signal }
+  for i = 1, #pids do
+    argv[#argv + 1] = tostring(pids[i])
+  end
+  capture(argv, cwd, 5000)
+end
+
 local function pause(cwd)
   capture({ "sleep", "0.05" }, cwd, 5000)
 end
@@ -375,6 +408,135 @@ function M.reap_group(pgid, opts)
   return report
 end
 
+-- Descendants of `root` by ppid walk, `root` included while it is alive.
+-- Needed as a second pass: a check may put a child in a session of its own
+-- (`setsid` inside the check), which leaves the group below but keeps the
+-- parentage, so only the tree still reaches it.
+local function tree_members(root, cwd)
+  local by_ppid, by_pid = {}, {}
+  for _, proc in ipairs(process_table(cwd)) do
+    by_pid[proc.pid] = proc
+    local children = by_ppid[proc.ppid]
+    if not children then
+      children = {}
+      by_ppid[proc.ppid] = children
+    end
+    children[#children + 1] = proc
+  end
+
+  local members = {}
+  local queue, seen = { root }, { [root] = true }
+  local i = 1
+  while i <= #queue do
+    local pid = queue[i]
+    i = i + 1
+    local proc = by_pid[pid]
+    if proc and is_live(proc) then
+      members[#members + 1] = proc
+    end
+    for _, child in ipairs(by_ppid[pid] or {}) do
+      if not seen[child.pid] then
+        seen[child.pid] = true
+        queue[#queue + 1] = child.pid
+      end
+    end
+  end
+  return members
+end
+
+-- Escapee drain: kill the live descendants of `root` by pid. Every pid is
+-- named before the first signal, so a child that is reparented when its parent
+-- dies is still killed; the walk is re-run after each signal to catch children
+-- forked in between.
+--
+-- Returns the same shape as reap_group, with `root` in place of `pgid`. The
+-- root itself (the job maki owns) is drained but never reported: what matters
+-- here is the descendant that outlived it.
+function M.reap_tree(root, opts)
+  opts = type(opts) == "table" and opts or {}
+  local cwd = opts.cwd or opts.worktree
+  local report = { root = root, mode = "tree", reaped = {}, survivors = {} }
+  if type(root) ~= "number" or root < 2 then
+    return report
+  end
+
+  local known = {}
+  local function collect()
+    for _, proc in ipairs(tree_members(root, cwd)) do
+      known[proc.pid] = proc
+    end
+    known[root] = nil
+  end
+
+  local function alive()
+    local by_pid = {}
+    for _, proc in ipairs(process_table(cwd)) do
+      by_pid[proc.pid] = proc
+    end
+    local list = {}
+    for pid, seen_as in pairs(known) do
+      local proc = by_pid[pid]
+      -- A pid seen here must still be the process first walked: the reaper
+      -- names pids once and may signal them after their parent died, so a pid
+      -- recycled by the system in between must never be mistaken for ours.
+      if proc and is_live(proc) and proc.command == seen_as.command then
+        list[#list + 1] = proc
+      end
+    end
+    table.sort(list, function(a, b)
+      return a.pid < b.pid
+    end)
+    return list
+  end
+
+  local function named(list)
+    local out = {}
+    for _, proc in ipairs(list) do
+      out[#out + 1] = {
+        pid = proc.pid,
+        command = proc.command,
+        task = opts.task_id,
+      }
+    end
+    return out
+  end
+
+  collect()
+  local found = alive()
+  if #found == 0 then
+    return report
+  end
+  report.reaped = named(found)
+
+  local term_grace = tonumber(opts.term_grace_ms) or 200
+  local kill_grace = tonumber(opts.kill_grace_ms) or 500
+
+  local function kill_pass(signal, budget_ms)
+    local waited = 0
+    local left = alive()
+    while #left > 0 and waited < budget_ms do
+      local pids = {}
+      for _, proc in ipairs(left) do
+        pids[#pids + 1] = proc.pid
+      end
+      signal_pids(pids, signal, cwd)
+      pause(cwd)
+      waited = waited + 50
+      collect()
+      left = alive()
+    end
+    return left
+  end
+
+  local left = kill_pass("TERM", term_grace)
+  if #left > 0 then
+    left = kill_pass("KILL", kill_grace)
+  end
+
+  report.survivors = named(left)
+  return report
+end
+
 -- Run every declared check, in order, and stop early when asked.
 --
 -- `opts.root` and `opts.task_id` scope the checks' XDG_STATE_HOME: passed both,
@@ -387,8 +549,13 @@ end
 -- check started survives it: the drain runs on success and on failure too.
 --
 -- `opts.is_cancelled`, when injected, is consulted before each check so a
--- cancelled task starts no new child; the remaining checks are skipped and the
--- verdict says so.
+-- cancelled task starts no new child; the checks not run are returned in
+-- `skipped` and the verdict says `cancelled` instead of blaming a check. The
+-- verdict is then never `ok`, so a cancelled task cannot be read as green.
+--
+-- The three outcome paths -- success, failure, timeout -- all go through the
+-- same drain, and a check that cannot be given its own process group is refused
+-- by `start` before it forks anything (see the process hygiene notes above).
 function M.run(checks, opts)
   opts = type(opts) == "table" and opts or {}
   if not is_non_empty(opts.worktree) then
@@ -404,6 +571,7 @@ function M.run(checks, opts)
 
   local results = {}
   local failed = {}
+  local skipped = {}
   local cancelled = false
 
   local function is_cancelled()
@@ -429,7 +597,12 @@ function M.run(checks, opts)
     end
 
     if is_cancelled() then
+      -- A cancelled task starts no new child: the remaining checks are named as
+      -- skipped, so the verdict says what was not run and why.
       cancelled = true
+      for j = i, #checks do
+        skipped[#skipped + 1] = checks[j]
+      end
       break
     end
 
@@ -445,28 +618,54 @@ function M.run(checks, opts)
     local timed_out = wait_error ~= nil
       or type(result) ~= "table"
       or result.exit_code == nil
-    if timed_out then
-      pcall(maki.fn.jobstop, job)
-    end
 
     -- Drain the whole group, not the direct pid: a check that forked a child
     -- (or a shell that backgrounded one) must not leak it past its verdict.
+    -- The pgid comes from the leader file only: `start` refuses to run a check
+    -- it cannot name a group for, so a missing pgid is a defect, not a reason
+    -- to signal a bare pid.
     local pgid = read_leader(leader_path)
-    if not pgid then
+    local reaped, survivors, unreapable = {}, {}, nil
+    if pgid then
+      local drained = M.reap_group(pgid, {
+        cwd = opts.worktree,
+        task_id = opts.task_id,
+        term_grace_ms = opts.term_grace_ms,
+        kill_grace_ms = opts.kill_grace_ms,
+      })
+      reaped = drained.reaped or {}
+      survivors = drained.survivors or {}
+    else
+      unreapable = "the check's process group could not be read back from "
+        .. tostring(leader_path)
+      survivors = { { pid = nil, command = check, task = opts.task_id } }
+    end
+
+    -- Second pass, only while the job is still ours (it never exited): a check
+    -- that puts a child in a session of its own escapes the group but keeps the
+    -- parentage, so the ppid walk rooted at the job is the only thing that still
+    -- reaches it. On the success path the job is gone and the walk would be
+    -- anchored on a pid the system may have reused, so it is not attempted.
+    if timed_out then
       local ok_info, info = pcall(maki.fn.jobinfo, job)
-      if ok_info and type(info) == "table" then
-        pgid = tonumber(info.pid)
+      local job_pid = ok_info and type(info) == "table" and tonumber(info.pid) or nil
+      if job_pid then
+        local escaped = M.reap_tree(job_pid, {
+          cwd = opts.worktree,
+          task_id = opts.task_id,
+          term_grace_ms = opts.term_grace_ms,
+          kill_grace_ms = opts.kill_grace_ms,
+        })
+        for _, item in ipairs(escaped.reaped or {}) do
+          reaped[#reaped + 1] = item
+        end
+        for _, item in ipairs(escaped.survivors or {}) do
+          survivors[#survivors + 1] = item
+        end
       end
     end
-    local drained = M.reap_group(pgid, {
-      cwd = opts.worktree,
-      task_id = opts.task_id,
-      term_grace_ms = opts.term_grace_ms,
-      kill_grace_ms = opts.kill_grace_ms,
-    })
-    if not timed_out then
-      pcall(maki.fn.jobstop, job)
-    end
+
+    pcall(maki.fn.jobstop, job)
     if is_non_empty(leader_path) then
       pcall(fs.rm, leader_path)
     end
@@ -475,10 +674,11 @@ function M.run(checks, opts)
     local stdout = type(result) == "table" and (result.stdout or "") or ""
     local stderr = type(result) == "table" and (result.stderr or "") or ""
 
-    local survivors = drained.survivors or {}
     local cause = nil
     if timed_out then
       cause = "timeout"
+    elseif unreapable then
+      cause = "unreapable"
     elseif #survivors > 0 then
       cause = "survivors"
     end
@@ -486,18 +686,21 @@ function M.run(checks, opts)
     local entry = {
       command = check,
       code = code,
-      ok = (not timed_out and code == 0 and #survivors == 0),
+      ok = (cause == nil and code == 0),
       stdout = truncate(stdout, max_output),
       stderr = truncate(stderr, max_output),
       timed_out = timed_out,
       cause = cause,
       pgid = pgid,
-      reaped = drained.reaped or {},
+      reaped = reaped,
       survivors = survivors,
       duration_ms = (os.time() - started) * 1000,
     }
     if wait_error then
       entry.error = wait_error
+    end
+    if unreapable then
+      entry.error = unreapable
     end
     results[#results + 1] = entry
     if not entry.ok then
@@ -514,6 +717,7 @@ function M.run(checks, opts)
     failed = failed,
     ran = #results,
     cancelled = cancelled or nil,
+    skipped = skipped,
   }
 end
 

@@ -131,6 +131,77 @@ return function()
   eq(wait_gone(pgid), true, "the probe group leader is gone")
   pcall(maki.fn.jobstop, job)
 
+  -- The ppid walk drains a plain job's descendants ------------------------
+  --
+  -- This is the second pass checks.run applies to a timed out check: a child
+  -- that puts itself in another session leaves the group but keeps its parent,
+  -- so the parentage is the only handle left. The walk must name every
+  -- descendant before killing any of them, otherwise a child reparented by its
+  -- parent's death would escape.
+
+  local tree_child_file = "tree-child.pid"
+  local tree_job = maki.fn.jobstart({
+    "sh",
+    "-c",
+    "sleep 30 & echo $! > " .. tree_child_file .. "; sleep 30",
+  }, { cwd = work, scope = "plugin" })
+  eq(tree_job ~= nil, true, "the plain job was started")
+  pause(200)
+  local info = maki.fn.jobinfo(tree_job)
+  local tree_root = type(info) == "table" and tonumber(info.pid) or nil
+  eq(type(tree_root), "number", "the plain job has a pid to walk from")
+  local tree_child = read_pid(tree_child_file)
+  eq(type(tree_child), "number", "the plain job forked a child")
+  local tree_report = checks.reap_tree(tree_root, { cwd = work, task_id = "T-20261128-h6" })
+  eq(type(tree_report), "table", "reap_tree returns a report")
+  eq(tree_report and tree_report.mode, "tree", "reap_tree says it walked a tree")
+  eq(wait_gone(tree_child), true, "the ppid walk killed the job's child")
+  eq(tree_report and #tree_report.survivors, 0, "nothing survives the ppid walk")
+  local named_child = false
+  for _, entry in ipairs(tree_report and tree_report.reaped or {}) do
+    eq(entry.task, "T-20261128-h6", "the walked descendant carries the task id")
+    if entry.pid == tree_child then
+      named_child = true
+      eq(type(entry.command), "string", "the walked descendant is named by command")
+    end
+  end
+  eq(named_child, true, "the ppid walk names the descendant it killed")
+  pcall(maki.fn.jobstop, tree_job)
+  eq(wait_gone(tree_root), true, "the plain job is gone after the drain")
+
+  -- A cancellation starts no new child and says what it skipped -----------
+  --
+  -- `is_cancelled` is the injectable half of the cancellation contract: a
+  -- cancelled task must not fork another shell, because a started check is a
+  -- child that outlives the verdict. The skipped checks are named in the
+  -- result, and the verdict is never ok.
+
+  local ran_marker = maki.fs.joinpath(work, "ran-check.marker")
+  local skipped_marker = maki.fs.joinpath(work, "skipped-check.marker")
+  local skipped_command = "echo skipped > " .. skipped_marker
+  local cancel_calls = 0
+  local cancelled_run, cancel_err = checks.run({
+    "echo ran > " .. ran_marker,
+    skipped_command,
+  }, {
+    worktree = work,
+    timeout_ms = 10000,
+    is_cancelled = function()
+      cancel_calls = cancel_calls + 1
+      return cancel_calls > 1
+    end,
+  })
+  eq(cancel_err, nil, "a cancelled run has no error: " .. tostring(cancel_err))
+  eq(cancelled_run and cancelled_run.ok, false, "a cancelled run is not ok")
+  eq(cancelled_run and cancelled_run.cancelled, true, "the verdict says cancelled")
+  eq(cancelled_run and cancelled_run.ran, 1, "only the first check ran")
+  eq(cancelled_run and #cancelled_run.failed, 0, "a cancellation is not a red check")
+  eq(cancelled_run and #cancelled_run.skipped, 1, "the skipped check is named")
+  eq(cancelled_run and cancelled_run.skipped[1], skipped_command,
+    "the verdict names the exact skipped command")
+  eq(type(maki.fs.read(ran_marker)), "string", "the first check did run")
+  eq(maki.fs.read(skipped_marker), nil, "the skipped check started no child")
+
   -- runner.reap is testable with injected collaborators ---------------------
 
   local closed = 0
