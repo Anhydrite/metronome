@@ -48,10 +48,53 @@ return function()
     { "auth", "remote: Permission denied (publickey)" },
     { "auth", "authentication failed for the API key" },
     { "nothing_to_commit", "nothing to commit, working tree clean" },
+    { "convergence_missing_change",
+      "convergence failed: declared file src/a.lua was not changed; if the task requires it to stay unchanged, move it to unchanged_files; otherwise change it" },
+    { "convergence_unexpected_change",
+      "convergence failed: file src/c.lua was changed but is not declared" },
+    { "convergence_unexpected_change",
+      "convergence failed: file src/b.lua is declared as a file that must not be modified" },
     { "unknown", "the model said something strange" },
   }
   for _, case in ipairs(cases) do
     eq(cause_of(case[2]), case[1], "classify " .. case[1] .. " from its message")
+  end
+
+  -- The convergence causes are in the closed set and never `unknown` --------
+
+  local in_set = {}
+  for _, cause in ipairs(recover.CAUSES) do
+    in_set[cause] = true
+  end
+  eq(in_set.convergence_missing_change, true,
+    "CAUSES contains convergence_missing_change")
+  eq(in_set.convergence_unexpected_change, true,
+    "CAUSES contains convergence_unexpected_change")
+
+  for _, cause in ipairs({ "convergence_missing_change", "convergence_unexpected_change" }) do
+    local message = cause == "convergence_missing_change"
+      and "convergence failed: declared file src/a.lua was not changed"
+      or "convergence failed: file src/b.lua is declared as a file that must not be modified"
+    local diagnosed = recover.classify(message)
+    eq(diagnosed.cause, cause, cause .. " is classified from its convergence message")
+    eq(diagnosed.transient, true, cause .. " is transient (bounded auto-retry)")
+    eq(diagnosed.retryable, true, cause .. " is retryable")
+    eq(diagnosed.remediable, true, cause .. " is remediable")
+    eq(type(diagnosed.remedy), "string", cause .. " carries a remedy")
+    eq(#(diagnosed.remedy or "") > 0, true, cause .. "'s remedy is non-empty")
+
+    local record = recover.record(message, nil, { phase = "converge", now = 0 })
+    eq(record.cause, cause, cause .. " survives record")
+    eq(record.transient, true, cause .. " stays transient in the record")
+    eq(recover.decide(record, { now = 0 }).action, "auto_retry",
+      cause .. " is auto-retried under the bound")
+    -- Once the bound is exhausted, the human reason names the remedy.
+    local last = { cause = cause, transient = true, attempts = 3,
+      remedy = diagnosed.remedy, phase = "converge" }
+    local decision = recover.decide(last, { now = 0 })
+    eq(decision.action, "human", cause .. " escalates after the budget")
+    eq(decision.reason:find(diagnosed.remedy, 1, true) ~= nil, true,
+      cause .. " escalation reason names the remedy")
   end
 
   -- The real incident: French git output from `git commit` on a clean tree.

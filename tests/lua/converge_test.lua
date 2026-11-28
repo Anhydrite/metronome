@@ -134,9 +134,8 @@ return function()
     eq(finding.severity, "blocking", "finding " .. tostring(finding.rule) .. " is blocking")
   end
   eq(by_rule.missing_file and by_rule.missing_file.message,
-    "declared file src/b.lua was not changed", "missing_file names the file")
-  eq(by_rule.unexpected_file and by_rule.unexpected_file.message,
-    "file src/c.lua was changed but is not declared", "unexpected_file names the file")
+    "declared file src/b.lua was not changed; if the task requires it to stay unchanged, move it to unchanged_files; otherwise change it",
+    "missing_file names the file, the contradiction and the resolution")
 
   local wt_ok = seed_worktree({ "src/a.lua" })
   local clean, clean_err = converge.analyze({ id = "T-clean", files = { "src/a.lua" } }, wt_ok, "main", { git = git })
@@ -150,6 +149,50 @@ return function()
   eq(none and #none.findings, 0, "nothing declared has no findings")
   eq(none and #none.comparison.missing + #none.comparison.unexpected, 0,
     "nothing declared has an empty comparison")
+
+  -- compare: the unchanged_files list ---------------------------------------
+
+  local ucmp = converge.compare({ "src/a.lua" }, { "src/a.lua", "src/b.lua", "src/c.lua" },
+    { "src/b.lua" })
+  eq(table.concat(ucmp.unchanged, ","), "src/b.lua", "compare records the unchanged list")
+  eq(table.concat(ucmp.violations, ","), "src/b.lua",
+    "a changed unchanged file is a named violation")
+  eq(table.concat(ucmp.unexpected, ","), "src/c.lua",
+    "a changed file in neither list stays unexpected")
+  eq(table.concat(ucmp.touched, ","), "src/a.lua", "declared and changed is touched")
+
+  -- analyze: unchanged_files is a prohibition ---------------------------------
+
+  -- A branch that changes a and not b converges.
+  local wt_keep_ok = seed_worktree({ "src/a.lua" })
+  local keep_ok, keep_ok_err = converge.analyze(
+    { id = "T-keep-ok", files = { "src/a.lua" }, unchanged_files = { "src/b.lua" } },
+    wt_keep_ok, "main", { git = git })
+  eq(keep_ok_err, nil, "unchanged analyze has no error: " .. tostring(keep_ok_err))
+  eq(keep_ok and keep_ok.ok, true, "changing files and leaving unchanged_files alone converges")
+  eq(keep_ok and #keep_ok.findings, 0, "a valid unchanged change has no finding")
+
+  -- A branch that changes b blocks with a named violation.
+  local wt_keep_bad = seed_worktree({ "src/a.lua", "src/b.lua" })
+  local keep_bad, keep_bad_err = converge.analyze(
+    { id = "T-keep-bad", files = { "src/a.lua" }, unchanged_files = { "src/b.lua" } },
+    wt_keep_bad, "main", { git = git })
+  eq(keep_bad_err, nil, "violating unchanged_files has no error: " .. tostring(keep_bad_err))
+  eq(keep_bad and keep_bad.ok, false, "changing a file declared unchanged blocks")
+  local keep_finding = nil
+  for _, finding in ipairs(keep_bad and keep_bad.findings or {}) do
+    if finding.rule == "unchanged_file" then
+      keep_finding = finding
+    end
+  end
+  eq(keep_finding and keep_finding.severity, "blocking", "the unchanged violation is blocking")
+  eq(keep_finding and keep_finding.file, "src/b.lua", "the violation names the file")
+  has(keep_finding and keep_finding.message or "", "src/b.lua",
+    "the violation message names the file")
+  has(keep_finding and keep_finding.message or "", "must not be modified",
+    "the violation says the file may not be modified")
+  eq(table.concat(keep_bad and keep_bad.comparison.violations or {}, ","), "src/b.lua",
+    "the comparison records the violation")
 
   -- prompt -------------------------------------------------------------------
 
@@ -170,6 +213,15 @@ return function()
   has(prompt, "Stay inside the declared files", "prompt states the scope rule")
   has(prompt, "conventional message", "prompt asks for a conventional commit")
   has(prompt, "Do not edit the checks or the rules", "prompt protects the checks and rules")
+
+  local keep_prompt = converge.prompt(
+    { id = "T-keep", files = { "src/a.lua" }, unchanged_files = { "src/b.lua" } },
+    sheet, keep_bad, {})
+  has(keep_prompt, "## Unchanged (must not be modified)",
+    "prompt has the unchanged files section")
+  has(keep_prompt, "file src/b.lua must not be modified",
+    "prompt lists the unchanged file with the prohibition")
+  has(keep_prompt, "must not be modified", "prompt states the prohibition")
 
   local fenced = converge.prompt(task, sheet, analysis, { fence = fence })
   has(fenced, '<<<METRONOME_UNTRUSTED kind="output"', "the diff stat is inside a sentinel block")
@@ -206,6 +258,55 @@ return function()
     end
     return opts
   end
+
+  -- run: typed causes -------------------------------------------------------
+
+  -- A missing declared file is a typed, transient failure with a remedy and a
+  -- diagnosis table the runtime can persist, never `unknown`.
+  local wt_typed_missing = seed_worktree({ "src/c.lua" })
+  local typed_missing = converge.run(run_opts(
+    { id = "T-typed-missing", title = "Missing", files = { "src/a.lua" } },
+    wt_typed_missing, nil))
+  eq(typed_missing and typed_missing.ok, false, "a missing declared file blocks")
+  eq(typed_missing and typed_missing.cause, "convergence_missing_change",
+    "a missing declared file has the convergence_missing_change cause")
+  eq(type(typed_missing and typed_missing.remedy), "string",
+    "a missing declared file carries a remedy")
+  eq(typed_missing and #(typed_missing.remedy or "") > 0, true, "the remedy is non-empty")
+  eq(type(typed_missing and typed_missing.diagnosis), "table", "the failure carries a diagnosis")
+  eq(typed_missing and typed_missing.diagnosis.cause, "convergence_missing_change",
+    "the diagnosis carries the typed cause")
+  eq(typed_missing and typed_missing.diagnosis.transient, true,
+    "the missing-change cause is transient (bounded auto-retry)")
+  has(typed_missing and typed_missing.error or "", "src/a.lua",
+    "the failure names the missing file")
+  has(typed_missing and typed_missing.error or "", "unchanged_files",
+    "the failure names the contradiction resolution")
+
+  -- A changed file in neither list stays an unexpected change, typed.
+  local wt_typed_unexpected = seed_worktree({ "src/a.lua", "src/c.lua" })
+  local typed_unexpected = converge.run(run_opts(
+    { id = "T-typed-unexpected", title = "Unexpected", files = { "src/a.lua" } },
+    wt_typed_unexpected, nil))
+  eq(typed_unexpected and typed_unexpected.cause, "convergence_unexpected_change",
+    "an undeclared change has the convergence_unexpected_change cause")
+  eq(typed_unexpected and typed_unexpected.diagnosis.transient, true,
+    "the unexpected-change cause is transient")
+  has(typed_unexpected and typed_unexpected.error or "", "src/c.lua",
+    "the failure names the unexpected file")
+
+  -- A changed unchanged_files entry is a typed unexpected change too.
+  local wt_typed_keep = seed_worktree({ "src/a.lua", "src/b.lua" })
+  local typed_keep = converge.run(run_opts(
+    { id = "T-typed-keep", title = "Keep", files = { "src/a.lua" },
+      unchanged_files = { "src/b.lua" } },
+    wt_typed_keep, nil))
+  eq(typed_keep and typed_keep.cause, "convergence_unexpected_change",
+    "a changed unchanged file has the unexpected-change cause")
+  has(typed_keep and typed_keep.error or "", "src/b.lua",
+    "the failure names the file that must not be modified")
+  has(typed_keep and typed_keep.error or "", "must not be modified",
+    "the failure says the unchanged file may not be modified")
 
   local wt_fix, id_fix = seed_worktree({ "src/a.lua", "src/c.lua" })
   local task_fix = {

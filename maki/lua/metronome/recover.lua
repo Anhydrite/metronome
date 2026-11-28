@@ -40,6 +40,8 @@ M.CAUSES = {
   "quota",
   "conflict",
   "checks_failed",
+  "convergence_missing_change",
+  "convergence_unexpected_change",
   "auth",
   "review_escalated",
   "unknown",
@@ -276,6 +278,33 @@ end
 -- Per-cause classification rules, in priority order. The first match wins, so
 -- the specific and benign patterns come before the broad ones.
 local RULES = {
+  {
+    cause = "convergence_missing_change",
+    -- A file declared in `files` was not changed. The message names the file
+    -- and the contradiction (the task may require it to stay unchanged) with
+    -- its resolution, so a bounded retry can hand it back to the implementer.
+    patterns = {
+      "convergence_missing_change",
+      "declared file",
+      "was not changed",
+      "missing change",
+    },
+    transient = true,
+    remedy = "change the declared file, or move it to unchanged_files if the task requires it to stay unchanged.",
+  },
+  {
+    cause = "convergence_unexpected_change",
+    -- A changed file was not declared, or a file declared as unchanged was
+    -- modified. Both are repairable by reverting or declaring the file.
+    patterns = {
+      "convergence_unexpected_change",
+      "is not declared",
+      "changed but is not declared",
+      "must not be modified",
+    },
+    transient = true,
+    remedy = "revert the change to the file that must not be modified or is out of scope, or declare it in the sheet.",
+  },
   {
     cause = "review_escalated",
     -- The review loop ran out of rounds and handed the task to a human. It is
@@ -751,7 +780,14 @@ function M.decide(failure, opts)
       delay_secs = 0,
       max_attempts = max_attempts,
       phase = phase,
-      reason = string.format("attempt budget exhausted (%d/%d)", attempts, max_attempts),
+      reason = (function()
+        local reason = string.format("attempt budget exhausted (%d/%d)", attempts, max_attempts)
+        if (cause == "convergence_missing_change" or cause == "convergence_unexpected_change")
+          and non_empty_string(failure.remedy) then
+          reason = reason .. "; " .. trim(failure.remedy)
+        end
+        return reason
+      end)(),
     }
   end
 
@@ -766,6 +802,10 @@ function M.decide(failure, opts)
     why = "the conflict must be resolved in the worktree"
   elseif cause == "checks_failed" then
     why = "the checks are red: the code must be fixed"
+  elseif cause == "convergence_missing_change" or cause == "convergence_unexpected_change" then
+    why = non_empty_string(failure.remedy)
+      and trim(failure.remedy)
+      or "the convergence failure must be repaired before any retry can succeed"
   else
     why = "this failure is not transient"
   end
