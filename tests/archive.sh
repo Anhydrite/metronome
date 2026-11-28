@@ -39,6 +39,7 @@ for item in \
   "scripts/validate.sh" \
   "scripts/e2e.sh" \
   "scripts/e2e-shop.sh" \
+  "scripts/e2e-stress.sh" \
   "scripts/e2e-tmux.sh" \
   "templates/config.toml" \
   "schemas/config.schema.json" \
@@ -48,9 +49,18 @@ for item in \
 done
 ok live
 
-# scripts/ holds exactly the five live scripts.
+# The stress harness ships its driver and its pure fixtures next to the script.
+for item in \
+  "tests/e2e/stress_driver.lua" \
+  "tests/e2e/stress_fixture.lua" \
+  "tests/e2e/stress_assert.lua"; do
+  [[ -e "$ROOT/$item" ]] || fail "stress harness file removed: $item"
+done
+ok stress
+
+# scripts/ holds exactly the six live scripts.
 count="$(find "$ROOT/scripts" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-[[ "$count" == "5" ]] || fail "scripts/ has $count files, expected 5"
+[[ "$count" == "6" ]] || fail "scripts/ has $count files, expected 6"
 ok scripts
 
 # The active docs no longer point at the retired layer.
