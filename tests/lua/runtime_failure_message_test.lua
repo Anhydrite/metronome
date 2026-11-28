@@ -21,6 +21,7 @@
 return function()
   local runtime = load_module("runtime")
   local recover_mod = load_module("recover")
+  local checks = load_module("checks")
 
   -- The journal is kept under the state dir metronome-tests tree so
   -- tests/run-lua.sh can scan the runtime.log this file writes for the generic
@@ -201,7 +202,7 @@ return function()
           return {}
         end,
       },
-      checks = {
+      checks = env.checks or {
         verify = function()
           return { ok = true }
         end,
@@ -274,9 +275,9 @@ return function()
   -- Submit the work and drain it on the caller's turn (`spawn` is synchronous),
   -- so the dispatched task has finished when `run_pending` returns.
   local function drive(env)
-    local rt = build(env)
+    local rt, rterr = build(env)
     if not rt then
-      fail("the runtime could not be built")
+      fail("the runtime could not be built: " .. tostring(rterr))
       return nil
     end
     rt.submit({ intention = "x", fast = false }, { session = "S1" })
@@ -456,7 +457,78 @@ return function()
     eq(failed_count, 1, "the runtime writes no second `failed` transition")
   end
 
-  -- (e) The generic text never reaches the journal or the log of this suite
+  -- (e) A red verify journals a reason that names the report it wrote ---------
+  --
+  -- Reproduced defect (T-20261128-001b): the verify branch returned before
+  -- `checks.write_report`, so the reason sent the operator to
+  -- `checks/<task>.json` -- a file that did not exist. This pins the same
+  -- contract as the other cases through this suite's helpers: ONE `failed`
+  -- transition, a non-mute reason, and the cited path openable on disk.
+  do
+    local tasks = { T1 = { id = "T1", status = "ready", title = "t", checks = { "false" } } }
+    local failed_entry = {
+      command = "false",
+      code = 1,
+      ok = false,
+      stdout = "",
+      stderr = "boom",
+    }
+    local env = {
+      state = fake_state(tasks),
+      pipeline = { tick = tick_dispatching({ "T1" }) },
+      checks = {
+        verify = function()
+          return {
+            ok = false,
+            ran = 1,
+            results = { failed_entry },
+            failed = { failed_entry },
+          }
+        end,
+        -- The real writer, so the cited path is a file the runtime created.
+        write_report = checks.write_report,
+      },
+    }
+    local _, drain = drive(env)
+    local result = type(drain) == "table" and drain or {}
+    local turn = type(drain) == "table" and type(drain.results) == "table"
+      and drain.results[1] or {}
+    eq(result.ok, false, "a red verify fails the task")
+    local reason = assert_same_reason(env, tasks, "red verify")
+    local cited = maki.fs.joinpath(root, "checks", "T1.json")
+    has(reason, "checks failed", "the reason keeps the checks failed wording")
+    has(reason, "read the checks report at ",
+      "the reason points the operator at the report")
+    eq(reason:find("no error details", 1, true), nil,
+      "the red-verify reason is not the generic text")
+
+    -- `recover.describe` bounds the journaled line to one 160-char message, so
+    -- a deep state root can clip the tail of the path there. The persisted
+    -- typed failure is where the full, openable path survives.
+    has(tasks.T1.failure and tasks.T1.failure.message, cited,
+      "the persisted failure message names the full report path")
+    has(tasks.T1.failure and tasks.T1.failure.remedy, cited,
+      "the persisted failure remedy names the full report path")
+    eq(turn.checks_report, cited, "the failure carries the report path")
+    has(turn.error, "read the checks report at " .. cited,
+      "the returned failure error cites the report's real path")
+
+    eq(maki.fs.read(cited) ~= nil, true, "the cited report exists on disk")
+    local decoded_ok, decoded = pcall(maki.json.decode, maki.fs.read(cited))
+    eq(decoded_ok, true, "the report the reason cites is valid JSON")
+    eq(decoded and decoded.ok, false, "the report records ok=false")
+    eq(decoded and decoded.path, cited, "the report cites its own absolute path")
+    eq(decoded and decoded.results and decoded.results[1] and decoded.results[1].code, 1,
+      "the report keeps the non-zero exit code")
+
+    local rendered = recover_mod.describe(tasks.T1.failure)
+    has(rendered, "read the checks report at ",
+      "the rendered remedy points at the report")
+    eq(rendered:find("read the checks report and fix the code", 1, true), nil,
+      "the remedy is not the generic sentence")
+  end
+
+  -- (f) The generic text never reaches the journal or the log of this suite
   do
     local text = log_text()
     eq(text:find("no error details", 1, true), nil,
