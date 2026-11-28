@@ -841,9 +841,9 @@ local function run_impl(opts)
     or (is_non_empty(task.base_ref) and task.base_ref or "main")
   local remote = is_non_empty(opts.remote) and opts.remote or "origin"
 
-  -- The head the branch holds before the rebase: a rebase that rewrote it must
-  -- be published before the merge, a rebase that was a no-op must not touch the
-  -- remote. Captured here because the rebase is the step that moves it.
+  -- The head the branch held before the rebase. It is only a fallback: the
+  -- publish decision below compares HEAD to the branch's remote-tracking ref,
+  -- because that comparison survives a retry (see the publish block).
   local head_before_rebase = type(git.head_sha) == "function"
     and git.head_sha(worktree) or nil
 
@@ -940,47 +940,89 @@ local function run_impl(opts)
   -- and on any base the merge lands work that was never rebased onto the fresh
   -- base the checks were just run against.
   --
-  -- So a rebase that actually moved the head republishes the branch, with the
+  -- So a branch whose remote is behind its local head is republished, with the
   -- same lease the rest of the pipeline uses for every rewritten branch: a
-  -- concurrent push is refused rather than silently overwritten. A rebase that
-  -- was a no-op publishes nothing, so a merge never creates or moves a remote
-  -- branch for nothing.
+  -- concurrent push is refused rather than silently overwritten. A branch whose
+  -- remote already holds this head publishes nothing, so a merge never creates
+  -- or moves a remote branch for nothing.
+  --
+  -- The requirement is read from what the REMOTE holds (`origin/<branch>`), not
+  -- from whether the rebase in this one call moved the head. The two differ
+  -- exactly when it matters: after a failed push the local branch is already
+  -- rebased while `origin/<branch>` still points at the old tip, and the retry's
+  -- rebase is a no-op. Keying on the remote is the only comparison that still
+  -- says "publish me" on that retry, so the retry can recover instead of looping
+  -- on the stale tip `gh` refuses.
   local rebase_publish = nil
-  if type(rebase) == "table" and not rebase.skipped
-    and is_non_empty(rebase.sha) and rebase.sha ~= head_before_rebase then
+  if type(rebase) == "table" and not rebase.skipped then
     local branch = is_non_empty(task.branch) and task.branch
       or (is_non_empty(opts.branch) and opts.branch or nil)
-    local perr
-    if not branch then
-      perr = "the rebase rewrote the branch but no branch name is known to publish it"
-    elseif type(git.push) ~= "function" then
-      perr = "the rebase rewrote " .. branch .. " but the git module cannot push it"
+    local head_sha = type(git.head_sha) == "function" and git.head_sha(worktree) or nil
+    if not is_non_empty(head_sha) and is_non_empty(rebase.sha) then
+      head_sha = rebase.sha
     end
-    if perr then
-      fail_task(state, root, id, perr)
-      return { ok = false, error = perr, rebase = rebase }
+    local remote_sha = nil
+    if is_non_empty(branch) and type(git.rev_parse) == "function" then
+      -- nil means the remote does not hold the branch yet: it has to be
+      -- published all the same.
+      remote_sha = git.rev_parse(worktree, remote .. "/" .. branch)
+    end
+    local needs_publish
+    if is_non_empty(branch) and type(git.rev_parse) == "function" then
+      needs_publish = is_non_empty(head_sha) and head_sha ~= remote_sha
+    else
+      -- Without a remote-tracking ref to read, fall back to "this rebase moved
+      -- the head" -- weaker, but it never publishes a no-op rebase.
+      needs_publish = is_non_empty(rebase.sha) and rebase.sha ~= head_before_rebase
     end
 
-    local pushed, push_err, push_diag = git.push(worktree, branch, {
-      remote = remote,
-      force = true,
-      timeout_ms = opts.timeout_ms,
-    })
-    if not pushed then
-      -- The merge would run on the stale tip: that is a real failure, and the
-      -- git diagnosis travels with it so a ref lock is replayed, not condemned.
-      local message = string.format("cannot publish the rebased branch %s: %s",
-        branch, tostring(push_err))
-      fail_task(state, root, id, message)
-      return {
-        ok = false,
-        error = message,
-        rebase = rebase,
-        push = push_diag,
-        diagnosis = push_diag,
-      }
+    if needs_publish then
+      local perr
+      if not branch then
+        perr = "the branch is behind its remote but no branch name is known to publish it"
+      elseif type(git.push) ~= "function" then
+        perr = "the branch " .. branch .. " is behind its remote but the git module cannot push it"
+      end
+      if perr then
+        fail_task(state, root, id, perr)
+        return { ok = false, error = perr, rebase = rebase }
+      end
+
+      local pushed, push_err, push_diag = git.push(worktree, branch, {
+        remote = remote,
+        force = true,
+      })
+      if not pushed then
+        -- The merge would run on the stale tip, so this turn cannot succeed --
+        -- but it is not a broken task. The local branch is already rebased and
+        -- `origin/<branch>` still holds the old tip, so the next attempt
+        -- republishes (the decision above reads the remote) and the merge
+        -- proceeds. Journaling a permanent "merge failed" here would outlive
+        -- that retry and condemn a task that merges on the next turn, so the
+        -- typed git diagnosis travels in the result instead and the failure
+        -- policy owns the retry.
+        local message = string.format("cannot publish the rebased branch %s: %s",
+          branch, tostring(push_err))
+        local diag = type(push_diag) == "table" and push_diag or nil
+        local diagnosis = {
+          cause = (diag and diag.cause) or "git_error",
+          message = message,
+          remedy = (diag and diag.hint)
+            or "retry: the branch is already rebased, so the next attempt republishes it.",
+          transient = diag ~= nil and diag.transient == true,
+          retryable = true,
+          remediable = true,
+        }
+        return {
+          ok = false,
+          error = message,
+          rebase = rebase,
+          push = push_diag,
+          diagnosis = diagnosis,
+        }
+      end
+      rebase_publish = { ok = true, branch = branch, sha = head_sha }
     end
-    rebase_publish = { ok = true, branch = branch }
   end
 
   -- Merge the PR.

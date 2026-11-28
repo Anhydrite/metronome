@@ -410,6 +410,20 @@ return function()
     eq(res and res.checks and res.checks.ok, true,
       "merge " .. i .. ": the declared checks are green on the merged base")
 
+    if i == 1 then
+      -- The first branch was cut from the very tip it rebases onto: its rebase
+      -- is a no-op and nothing may be pushed. A regression that republishes the
+      -- branch on every merge would show up right here.
+      eq(res and res.publish, nil, "merge 1: a no-op rebase publishes nothing")
+    else
+      -- The base moved under this branch, so its rebase rewrote the head: it
+      -- must be published before `gh` merges the tip it holds.
+      eq(res and res.publish and res.publish.ok, true,
+        "merge " .. i .. ": the rebased branch was published before the merge")
+      eq(res and res.publish and res.publish.branch, task.branch,
+        "merge " .. i .. ": the publish names the task branch")
+    end
+
     local after = state.load(root).tasks[task.id]
     eq(after and after.status, "merged", "merge " .. i .. ": the task is merged")
     assert_no_failed(task.id, "merge " .. i)
@@ -542,6 +556,90 @@ return function()
   eq(journal:find("cannot be repaired automatically", 1, true), nil,
     "no conflict was escalated to a human")
 
+  -- A transient push failure does not condemn the task -------------------------
+
+  -- Publishing the rebased branch can fail -- a ref lock from a concurrent git
+  -- process, or the lease refusing a racing push. That is not a failed task: the
+  -- local branch is already rebased and `origin/<branch>` still holds the old
+  -- tip, so the retry must republish. The publish decision therefore reads the
+  -- remote, not the head this one call moved: on the retry the rebase is a
+  -- no-op, and only the remote comparison still says "publish me".
+
+  local wt7, id7, branch7 = seed_branch(nil, { "task-7.lua" })
+  seed_task(id7, wt7, 7)
+
+  -- Move the base under branch seven, so its rebase really rewrites the head and
+  -- the branch genuinely has to be republished.
+  code, out = sh({ "git", "-C", hub, "checkout", "-q", "-B", "main", "origin/main" }, base_dir)
+  eq(code, 0, "hub is on main for the push case: " .. out:sub(1, 120))
+  maki.fs.write(maki.fs.joinpath(hub, "moved-on.txt"), "base moved\n")
+  sh({ "git", "-C", hub, "add", "-A" }, base_dir)
+  code, out = sh({ "git", "-C", hub, "commit", "-q", "-m", "feat: the base moves under branch seven" },
+    base_dir)
+  eq(code, 0, "the base movement is committed: " .. out:sub(1, 120))
+  code, out = sh({ "git", "-C", hub, "push", "-q", "origin", "main" }, base_dir)
+  eq(code, 0, "the base movement is pushed: " .. out:sub(1, 120))
+
+  -- A git module whose first push is refused by the lease, then behaves: the
+  -- retry has no second rebase to move the head, only the remote comparison.
+  local push_calls = 0
+  local flaky_git = {}
+  for k, v in pairs(git) do
+    flaky_git[k] = v
+  end
+  flaky_git.push = function(wt, name, push_opts)
+    push_calls = push_calls + 1
+    if push_calls == 1 then
+      return nil,
+        "push failed [push_rejected]: the remote rejected the push — "
+          .. "fetch and rebase the task branch, then push again (exit 1: rejected)",
+        {
+          what = "push",
+          cause = "push_rejected",
+          code = 1,
+          message = "the remote rejected the push",
+          hint = "fetch and rebase the task branch, then push again",
+          detail = "rejected",
+        }
+    end
+    return git.push(wt, name, push_opts)
+  end
+
+  local refused = run_merge(id7, wt7, 7, { git = flaky_git })
+  eq(type(refused), "table", "the refused publish returns a result")
+  eq(refused and refused.ok, false, "a refused publish is not a success")
+  has(tostring(refused and refused.error), "cannot publish",
+    "the refusal names the publish step")
+  eq(refused and refused.diagnosis and refused.diagnosis.cause, "push_rejected",
+    "the refusal carries the typed git diagnosis")
+  eq(refused and refused.diagnosis and refused.diagnosis.retryable, true,
+    "the refusal is retryable, not condemned")
+  eq(push_calls, 1, "the push was attempted once")
+
+  -- No permanent failure: the task stays in merging for the retry, with no
+  -- "merge failed" note left behind.
+  assert_no_failed(id7, "the refused publish")
+  eq(state.load(root).tasks[id7].status, "merging",
+    "the refused publish leaves the task in merging for the retry")
+  assert_no_rebase_residue(wt7, "the refused publish")
+
+  -- The retry: the rebase is a no-op now, yet `origin/metronome/…/id7` still
+  -- holds the pre-rebase tip -- publishing has to happen anyway.
+  local recovered = run_merge(id7, wt7, 7)
+  eq(recovered and recovered.ok, true,
+    "the retry republished the branch and merged: "
+      .. tostring(recovered and recovered.error))
+  eq(recovered and recovered.publish and recovered.publish.ok, true,
+    "the retry published the rebased branch")
+  eq(recovered and recovered.publish and recovered.publish.branch, branch7,
+    "the retry published the right branch")
+  eq(type(recovered and recovered.merge), "table",
+    "the retry really merged the pull request")
+  eq(state.load(root).tasks[id7].status, "merged", "the retried task is merged")
+  assert_no_failed(id7, "the retried publish")
+  assert_no_rebase_residue(wt7, "the retried publish")
+  eq(count_lines(merged_log), 6, "the seventh pull request was really merged")
+
   -- A red merged base is attributed to the task that broke it, with its cause -
 
   -- Branch six merges cleanly, but one of its declared checks fails on the
@@ -590,7 +688,7 @@ return function()
     eq(state.load(root).tasks[branches[i].id].status, "merged",
       "a sibling's red base does not unmerge task " .. i)
   end
-  eq(count_lines(merged_log), 6, "the sixth pull request was really merged")
+  eq(count_lines(merged_log), 7, "the seventh pull request was really merged")
 
   -- The temp dir stays: tests/run-lua.sh owns the cleanup of its workspace.
 end
