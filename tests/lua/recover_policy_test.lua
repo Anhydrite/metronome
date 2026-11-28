@@ -418,6 +418,88 @@ return function()
   has(tostring(skipped_reason), pipeline.WAIT_SLOT,
     "the second retry is reported as waiting for a free slot")
 
+  -- 4b. A retry the runtime parked for want of a slot is still a retry when the
+  --     drain finally starts it: it resumes in the phase the failure named and
+  --     is granted its remedy (the fresh review budget), even though it enters
+  --     the candidate list through the `slot_wait` path.
+  local parked_root = tmp_root("recover-policy-parked-retry")
+  local parked_failure = {
+    cause = "review_escalated",
+    message = "review escalated after 2/2 rounds",
+    remedy = "grant a fresh review budget and run one more review round.",
+    transient = false,
+    attempts = 1,
+    at = 1000,
+    next_retry_at = 1030,
+    phase = "review",
+  }
+  state.create(parked_root, {
+    id = "T-20261128-0005p",
+    title = "parked review retry",
+    status = "failed",
+    files = { "src/p.lua" },
+    branch = "metronome/p",
+    worktree = "/tmp/wt-p",
+    phase = "implement",
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T20:00:00Z",
+    review = {
+      round = 2,
+      max_rounds = 2,
+      findings = { { severity = "blocking", message = "fix the finding" } },
+    },
+    failure = parked_failure,
+  })
+  local parked_dispatched = {}
+  local parked_notes = {}
+  local parked_state = {}
+  for key, value in pairs(state) do
+    parked_state[key] = value
+  end
+  parked_state.append = function(root, event)
+    parked_notes[#parked_notes + 1] = event
+    return state.append(root, event)
+  end
+  local parked_tick = pipeline.tick({
+    state = parked_state,
+    root = parked_root,
+    stall = false,
+    max_parallel = 1,
+    now = 2000,
+    max_attempts = 3,
+    recover = recover,
+    apply = true,
+    dispatch = function(task, phase)
+      parked_dispatched[#parked_dispatched + 1] = { id = task.id, phase = phase }
+    end,
+  })
+  eq(parked_tick and parked_tick.ok, true, "the drain starts the parked retry")
+  eq(#parked_dispatched, 1, "the parked retry is dispatched exactly once")
+  eq(parked_dispatched[1] and parked_dispatched[1].phase, "review",
+    "the parked retry resumes in the phase the failure named")
+  local parked_note
+  for _, event in ipairs(parked_notes) do
+    if tostring(event.text or ""):find("automatic retry:", 1, true) then
+      parked_note = event
+    end
+  end
+  eq(type(parked_note), "table", "starting the parked retry appends a journal note")
+  eq(parked_note and parked_note.task_id, "T-20261128-0005p",
+    "the parked retry note names the task id")
+  has(tostring(parked_note and parked_note.text), "cause=review_escalated",
+    "the parked retry note names the typed cause")
+  has(tostring(parked_note and parked_note.text), "attempt=1/3",
+    "the parked retry note names the attempt and the bound")
+  has(tostring(parked_note and parked_note.text), "delay=30s",
+    "the parked retry note names the backoff it waited")
+  local parked_task = state.load(parked_root).tasks["T-20261128-0005p"]
+  eq(parked_task and parked_task.status, "running", "the parked retry is running")
+  eq(parked_task and parked_task.slot_wait, nil, "the wait is cleared when the retry starts")
+  eq(parked_task and parked_task.review and parked_task.review.round, 0,
+    "the parked review retry is granted its fresh review budget")
+  eq(parked_task and parked_task.review and parked_task.review.max_rounds, 2,
+    "the parked review retry keeps the configured review budget")
+
   -- 5. A spent task stays relaunchable from its checkpoint ----------------
 
   local spent = {

@@ -806,7 +806,16 @@ local function tick_once(opts)
   -- The field is what marks it parked, so it must be picked here — and nowhere
   -- else — once a slot is free.
   local retries = M.retry_ready(loaded.tasks, schedule_opts)
+  -- A retry is a retry whatever its parking flag: a due automatic retry that
+  -- the runtime had to park for want of a slot keeps `slot_wait = true`, and
+  -- the drain starting it must still grant its remedy (the review budget
+  -- reset) and resume in the phase the failure named. Its retry trace was
+  -- already journaled by `schedule_retry` when it was scheduled. The flag only
+  -- decides *where* the candidate enters the list below.
   local retry_ids = {}
+  for _, task in ipairs(retries) do
+    retry_ids[task.id] = true
+  end
   local candidates = {}
   for _, task in ipairs(M.collect(loaded.tasks)) do
     if task.slot_wait and not NO_DISPATCH[task.status] then
@@ -816,8 +825,9 @@ local function tick_once(opts)
     end
   end
   for _, task in ipairs(retries) do
+    -- A parked retry is already a candidate through the branch above; adding
+    -- it twice would let one task take two slots in the same tick.
     if not task.slot_wait then
-      retry_ids[task.id] = true
       candidates[#candidates + 1] = task
     end
   end
@@ -878,7 +888,9 @@ local function tick_once(opts)
         -- The retry really started: leave the machine-readable trace an
         -- external verifier reads to prove a failed task was retried instead
         -- of inferring it from a silent gap. Journaled after the move, so a
-        -- note never announces a retry the state refused.
+        -- note never announces a retry the state refused. A parked retry was
+        -- also announced when it was scheduled; this second note marks the
+        -- moment it actually entered the pipeline, with the same fields.
         if retry_ids[task.id] then
           local text = retry_note_text(task, phase, schedule_opts)
           journal_note(state, root, text, task.id)
