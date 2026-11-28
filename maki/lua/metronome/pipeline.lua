@@ -38,6 +38,15 @@ local M = {}
 -- metronome_status — read one wording, not three.
 M.WAIT_SLOT = "waiting for a free slot"
 
+-- The named reason for "another drain got there first". Two ticks over one
+-- projection both select the same tasks; only the one whose transition lands
+-- dispatches, and the loser must say why it skipped instead of spawning the
+-- same worktree a second time. `running -> running` is a legal no-op move (a
+-- resume uses it to re-emit the phase), so without this reason the loser would
+-- look like a normal dispatch: invisible to `max_parallel`, which would still
+-- count one task per id.
+M.LOST_DISPATCH = "dispatch lost to another drain"
+
 local ACTIVE = {
   running = true,
   verifying = true,
@@ -767,7 +776,27 @@ function M.tick(opts)
       end
       local moved = nil
       local merr = nil
+      local lost = nil
+      -- Compare-and-set, exactly like `resume`: the candidate list comes from a
+      -- projection read once, before the loop. A second drain holding the same
+      -- read may have moved the task since — and `running -> running` is a
+      -- legal no-op, so the transition alone would not refuse it. Without this
+      -- re-read the loser dispatches the same worktree a second time, doubling
+      -- the load on a task the cap already counted once. Re-read before *every*
+      -- step, so a walk (merging -> failed -> running) is not overtaken midway.
+      local expected = task.status
       for index, to in ipairs(path) do
+        local current_state = state.load(root)
+        local current = type(current_state) == "table"
+          and current_state.tasks and current_state.tasks[task.id] or nil
+        if not current then
+          lost = string.format("%s (status of %s is unreadable)", M.LOST_DISPATCH, task.id)
+          break
+        end
+        if current.status ~= expected then
+          lost = string.format("%s (status already %s)", M.LOST_DISPATCH, current.status)
+          break
+        end
         local extra = { phase = phase }
         if index == #path and task.slot_wait then
           extra.fields = { slot_wait = false }
@@ -776,8 +805,14 @@ function M.tick(opts)
         if not moved then
           break
         end
+        expected = to
       end
-      if not moved then
+      if lost then
+        -- The task is not ours to start any more, and it is not a fault: the
+        -- drain that won is running it. Report the skip by name so the panel
+        -- explains the empty dispatch instead of hiding it.
+        skipped[#skipped + 1] = { id = task.id, reason = lost }
+      elseif not moved then
         -- A task that cannot move is reported, never fatal: the tick succeeded
         -- and the next one can try again.
         skipped[#skipped + 1] = { id = task.id, reason = merr }

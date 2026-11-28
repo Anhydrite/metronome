@@ -1,0 +1,416 @@
+-- Tests for the scheduler's slot accounting at scale (T-20261128-0014).
+--
+-- The stress case these cases pin: sixteen heavy tasks, sixteen slots, and the
+-- cap must hold at every step — during a plain drain, while parked (`slot_wait`)
+-- retries and resumes compete for the same budget, and when two drains overlap
+-- on one projection. A drain that loses a transition to another drain must
+-- report a skip reason, never dispatch the same worktree a second time.
+--
+-- The `slot_wait` cases matter because a parked task keeps its original status:
+-- a task interrupted in `reviewing` is still `reviewing` while it waits, so a
+-- naive count would charge it a slot twice — once as active, once as a
+-- candidate — and starve the very slot it is waiting for.
+--
+-- The concurrent case is simulated deterministically: the second drain holds the
+-- projection it read before the first one ran (a stale snapshot), then acts on
+-- the shared journal. The pipeline is the single dispatch authority, so it must
+-- notice the projection moved and lose the dispatch with a named reason.
+
+return function()
+  local pipeline = load_module("pipeline")
+  local state = load_module("state")
+
+  local CAP = 16
+
+  local ACTIVE = {
+    running = true,
+    verifying = true,
+    reviewing = true,
+    merging = true,
+    deploying = true,
+  }
+
+  local function tmp_root(label)
+    return test_dir(label)
+  end
+
+  -- A heavy task: a couple of files that name its blast radius, so it is
+  -- eligible for the parallel path (a task with no declared files runs alone).
+  local function task(id, status, extra)
+    local t = {
+      id = id,
+      title = id,
+      status = status,
+      files = { "src/" .. id .. "/main.lua", "docs/" .. id .. ".md" },
+    }
+    for k, v in pairs(extra or {}) do
+      t[k] = v
+    end
+    return t
+  end
+
+  local function create(root, t)
+    local made, err = state.create(root, t)
+    if not made then
+      fail("cannot create " .. tostring(t.id) .. ": " .. tostring(err))
+    end
+    return made
+  end
+
+  -- The tasks that hold a slot: active and not parked. This is the number the
+  -- acceptance of this task pins against `max_parallel` at every tick.
+  local function actives(tasks)
+    local list = {}
+    for _, t in ipairs(pipeline.collect(tasks)) do
+      if ACTIVE[t.status] and not t.slot_wait then
+        list[#list + 1] = t
+      end
+    end
+    return list
+  end
+
+  local function find_skip(skipped, id)
+    for _, entry in ipairs(skipped or {}) do
+      if entry.id == id then
+        return entry
+      end
+    end
+    return nil
+  end
+
+  -- One tick starts exactly max_parallel tasks, the seventeenth waits ---------
+  --
+  -- Sixteen eligible tasks and sixteen slots: one tick must start every one of
+  -- them and park the seventeenth with a named reason. A tick that starts fewer
+  -- wastes the machine; one that starts more breaks the cap the checks rely on.
+
+  local bulk_root = tmp_root("pipeline-cap-16")
+  local bulk_ids = {}
+  for i = 1, 17 do
+    local id = string.format("T-20261128-p%02d", i)
+    bulk_ids[#bulk_ids + 1] = id
+    create(bulk_root, task(id, "ready"))
+  end
+
+  local dry = pipeline.tick({
+    state = state,
+    root = bulk_root,
+    max_parallel = CAP,
+    stall = false,
+    apply = false,
+  })
+  eq(dry.ok, true, "a dry tick over seventeen tasks succeeds")
+  eq(#dry.started, CAP, "one tick selects exactly max_parallel tasks")
+  eq(#dry.skipped, 1, "the seventeenth task is reported as skipped")
+  local last_skip = find_skip(dry.skipped, bulk_ids[17])
+  eq(last_skip ~= nil, true, "the seventeenth task carries a skip reason")
+  eq(
+    type(last_skip) == "table" and last_skip.reason:find(pipeline.WAIT_SLOT, 1, true) ~= nil,
+    true,
+    "the seventeenth task waits for a free slot, by name"
+  )
+
+  local bulk_dispatched = {}
+  local live = pipeline.run({
+    state = state,
+    root = bulk_root,
+    max_parallel = CAP,
+    stall = false,
+    dispatch = function(t)
+      bulk_dispatched[#bulk_dispatched + 1] = t.id
+    end,
+  })
+  eq(live.ok, true, "a live tick over seventeen tasks succeeds")
+  eq(#live.started, CAP, "a live tick starts exactly max_parallel tasks")
+  eq(#bulk_dispatched, CAP, "a live tick dispatches exactly max_parallel tasks")
+  eq(#actives(state.load(bulk_root).tasks), CAP, "exactly max_parallel tasks hold a slot")
+  local seen = {}
+  local duplicates = 0
+  for _, id in ipairs(bulk_dispatched) do
+    if seen[id] then
+      duplicates = duplicates + 1
+    end
+    seen[id] = true
+  end
+  eq(duplicates, 0, "no task is dispatched twice in one tick")
+  eq(state.load(bulk_root).tasks[bulk_ids[17]].status, "ready",
+    "the seventeenth task is still queued")
+
+  -- A second tick at a full cap starts nothing -------------------------------
+
+  local full_tick = pipeline.run({
+    state = state,
+    root = bulk_root,
+    max_parallel = CAP,
+    stall = false,
+    dispatch = function(t)
+      fail("a full pipeline dispatched " .. tostring(t.id))
+    end,
+  })
+  eq(#full_tick.started, 0, "a tick at the cap starts nothing")
+  eq(find_skip(full_tick.skipped, bulk_ids[17]) ~= nil, true,
+    "the queued task still reports why it waits")
+
+  -- Shared files are not a serialisation reason ------------------------------
+  --
+  -- Four tasks naming the same files each have their own worktree; conflicts
+  -- resolve at merge. They must start in parallel, or the stress case can never
+  -- produce the merge conflicts it is meant to repair.
+
+  local shared_root = tmp_root("pipeline-cap-shared")
+  local shared = { "src/shared/heavy.lua", "src/shared/core.lua", "docs/shared.md" }
+  for i = 1, 4 do
+    create(shared_root, task(string.format("T-20261128-c%02d", i), "ready", { files = shared }))
+  end
+  local shared_started = pipeline.schedule(
+    state.load(shared_root).tasks,
+    {},
+    { max_parallel = CAP }
+  )
+  eq(#shared_started, 4, "tasks sharing declared files start in parallel")
+
+  -- A task with no declared files still runs alone ---------------------------
+  --
+  -- The runs-alone rule is unchanged: an undeclared blast radius waits for an
+  -- empty pipeline and yields to every task that names its files.
+
+  local alone_root = tmp_root("pipeline-cap-alone")
+  create(alone_root, task("T-20261128-a01", "ready", { files = {} }))
+  create(alone_root, task("T-20261128-a02", "ready"))
+  local alone_started, alone_skipped = pipeline.schedule(
+    state.load(alone_root).tasks,
+    {},
+    { max_parallel = CAP }
+  )
+  eq(#alone_started, 1, "only the declared task starts on a busy-capable queue")
+  eq(alone_started[1].id, "T-20261128-a02", "the declared task is the one selected")
+  local alone_entry = find_skip(alone_skipped, "T-20261128-a01")
+  eq(alone_entry ~= nil, true, "the undeclared task is reported as skipped")
+  eq(
+    type(alone_entry) == "table" and alone_entry.reason:find("runs alone", 1, true) ~= nil,
+    true,
+    "the undeclared task waits because it runs alone"
+  )
+
+  local empty_root = tmp_root("pipeline-cap-alone-empty")
+  create(empty_root, task("T-20261128-a03", "ready", { files = {} }))
+  local solo, _ = pipeline.schedule(state.load(empty_root).tasks, {}, { max_parallel = CAP })
+  eq(#solo, 1, "an undeclared task starts on an empty pipeline")
+
+  -- A parked retry or resume is never counted twice --------------------------
+  --
+  -- Both tasks fit in two slots: the parked `reviewing` one holds no slot (it
+  -- was parked precisely to give it back), so it must not shrink the budget the
+  -- ready task competes for.
+
+  local parked_root = tmp_root("pipeline-cap-parked")
+  create(parked_root, task("T-20261128-w01", "reviewing", {
+    slot_wait = true,
+    slot_wait_since = "2026-11-28T10:00:00Z",
+  }))
+  create(parked_root, task("T-20261128-w02", "ready"))
+
+  local parked_tasks = state.load(parked_root).tasks
+  local in_flight, cap, free = pipeline.slots(parked_tasks, { max_parallel = 2 })
+  eq(in_flight, 0, "a parked task in an active status holds no slot")
+  eq(cap, 2, "the cap is the configured one")
+  eq(free, 2, "a parked task does not consume its own slot twice")
+
+  local parked_dispatched = {}
+  local parked_tick = pipeline.run({
+    state = state,
+    root = parked_root,
+    max_parallel = 2,
+    stall = false,
+    dispatch = function(t)
+      parked_dispatched[#parked_dispatched + 1] = t.id
+    end,
+  })
+  eq(parked_tick.ok, true, "a tick over a parked and a ready task succeeds")
+  eq(#parked_tick.started, 2, "both fit in the two slots")
+  eq(#parked_dispatched, 2, "both are dispatched once")
+  eq(#actives(state.load(parked_root).tasks), 2, "the two dispatched tasks hold the cap")
+  eq(state.load(parked_root).tasks["T-20261128-w01"].slot_wait, nil,
+    "the parked task's wait is cleared by the dispatch")
+
+  -- Step-by-step sweep: the cap holds at every tick --------------------------
+  --
+  -- Twenty candidates (ready tasks plus parked retries and resumes) compete for
+  -- sixteen slots. At each tick the tasks already in flight plus the ones the
+  -- tick starts must fit under the cap, no id is dispatched twice, and the queue
+  -- keeps draining as slots free.
+
+  local sweep_root = tmp_root("pipeline-cap-sweep")
+  local sweep_id = 0
+  local function next_sweep_id()
+    sweep_id = sweep_id + 1
+    return string.format("T-20261128-s%02d", sweep_id)
+  end
+  for _ = 1, 10 do
+    create(sweep_root, task(next_sweep_id(), "ready"))
+  end
+  local parked_statuses = { "failed", "reviewing", "verifying", "merging", "running", "stalled" }
+  for i = 1, 10 do
+    create(sweep_root, task(next_sweep_id(), parked_statuses[(i % #parked_statuses) + 1], {
+      slot_wait = true,
+      slot_wait_since = "2026-11-28T11:00:00Z",
+    }))
+  end
+
+  local dispatched_once = {}
+  local total_dispatched = 0
+  local double_dispatch = false
+  for step = 1, 6 do
+    local before = #actives(state.load(sweep_root).tasks)
+    eq(before <= CAP, true, string.format("tick %d starts under the cap (%d)", step, before))
+
+    local batch = {}
+    local swept = pipeline.run({
+      state = state,
+      root = sweep_root,
+      max_parallel = CAP,
+      stall = false,
+      dispatch = function(t)
+        batch[#batch + 1] = t.id
+        if dispatched_once[t.id] then
+          double_dispatch = true
+        end
+        dispatched_once[t.id] = true
+      end,
+    })
+    eq(swept.ok, true, string.format("tick %d succeeds", step))
+    eq(#swept.started, #batch, string.format("tick %d dispatches every task it starts", step))
+    eq(
+      before + #batch <= CAP,
+      true,
+      string.format("tick %d never overbooks the cap (%d + %d > %d)", step, before, #batch, CAP)
+    )
+    eq(
+      #actives(state.load(sweep_root).tasks) <= CAP,
+      true,
+      string.format("tick %d leaves at most max_parallel tasks active", step)
+    )
+    total_dispatched = total_dispatched + #batch
+
+    -- Free half the slots: the queue must keep draining, and the freed slots
+    -- must admit exactly as many parked tasks as they free.
+    local rank = 0
+    for _, t in ipairs(actives(state.load(sweep_root).tasks)) do
+      rank = rank + 1
+      if rank % 2 == 0 then
+        state.transition(sweep_root, t.id, "abandoned", { reason = "sweep" })
+      end
+    end
+  end
+  eq(double_dispatch, false, "the sweep never dispatches the same task twice")
+  eq(total_dispatched <= 20, true, "the sweep dispatches each candidate at most once")
+  eq(#actives(state.load(sweep_root).tasks) <= CAP, true,
+    "the pipeline settles under the cap after the sweep")
+
+  -- Two concurrent drains never dispatch more than the cap -------------------
+  --
+  -- Drain A takes the sixteen slots. Drain B selected from the projection it
+  -- read before A ran, so every task it picked already holds a slot. `running ->
+  -- running` is a legal no-op, so without a compare-and-set the second drain
+  -- would dispatch all sixteen worktrees a second time — invisible to
+  -- `max_parallel`, because the count would still read sixteen.
+
+  local conc_root = tmp_root("pipeline-cap-concurrent")
+  local conc_ids = {}
+  for i = 1, 17 do
+    local id = string.format("T-20261128-k%02d", i)
+    conc_ids[#conc_ids + 1] = id
+    create(conc_root, task(id, "ready"))
+  end
+  local stale = state.load(conc_root)
+
+  local dispatched_a = {}
+  local drain_a = pipeline.run({
+    state = state,
+    root = conc_root,
+    max_parallel = CAP,
+    stall = false,
+    dispatch = function(t)
+      dispatched_a[#dispatched_a + 1] = t.id
+    end,
+  })
+  eq(#drain_a.started, CAP, "the first drain selects sixteen tasks")
+  eq(#dispatched_a, CAP, "the first drain takes every slot")
+
+  -- The stale reader: its decision load returns the snapshot taken before A,
+  -- every later read (the compare-and-set) sees the shared journal.
+  local reads = 0
+  local stale_state = {
+    load = function(r)
+      reads = reads + 1
+      if reads == 1 then
+        return stale
+      end
+      return state.load(r)
+    end,
+    transition = function(r, id, to, extra)
+      return state.transition(r, id, to, extra)
+    end,
+  }
+
+  local dispatched_b = {}
+  local drain_b = pipeline.tick({
+    state = stale_state,
+    root = conc_root,
+    max_parallel = CAP,
+    stall = false,
+    apply = true,
+    dispatch = function(t)
+      dispatched_b[#dispatched_b + 1] = t.id
+    end,
+  })
+  eq(drain_b.ok, true, "the second drain completes")
+  eq(#drain_b.started, CAP, "the second drain selected sixteen tasks from its stale read")
+  eq(#dispatched_b, 0, "the second drain dispatches nothing: it lost every transition")
+  eq(#dispatched_a + #dispatched_b, CAP, "the two drains dispatch exactly max_parallel tasks in total")
+  eq(#actives(state.load(conc_root).tasks), CAP, "the journal holds exactly max_parallel in flight")
+
+  local lost = 0
+  for _, entry in ipairs(drain_b.skipped) do
+    if type(entry.reason) == "string"
+      and entry.reason:find(pipeline.LOST_DISPATCH, 1, true) ~= nil then
+      lost = lost + 1
+    end
+  end
+  eq(lost, CAP, "every lost dispatch is reported with a named reason")
+  for _, id in ipairs(dispatched_b) do
+    fail("the second drain re-dispatched " .. tostring(id))
+  end
+
+  -- The task the second drain left queued still waits by name ----------------
+  local still_ready = 0
+  for _, id in ipairs(conc_ids) do
+    if state.load(conc_root).tasks[id].status == "ready" then
+      still_ready = still_ready + 1
+    end
+  end
+  eq(still_ready, 1, "exactly one task is still queued after the two drains")
+
+  -- A slot frees: the queued task is admitted, and only it -------------------
+  local freed = 0
+  for _, id in ipairs(conc_ids) do
+    local current = state.load(conc_root).tasks[id]
+    if current.status == "running" and freed == 0 then
+      state.transition(conc_root, id, "abandoned", { reason = "freed a slot" })
+      freed = freed + 1
+    end
+  end
+  local next_batch = {}
+  local after_free = pipeline.run({
+    state = state,
+    root = conc_root,
+    max_parallel = CAP,
+    stall = false,
+    dispatch = function(t)
+      next_batch[#next_batch + 1] = t.id
+    end,
+  })
+  eq(#next_batch, 1, "the freed slot admits exactly one queued task")
+  eq(#actives(state.load(conc_root).tasks), CAP, "the pipeline is back at the cap")
+  eq(#after_free.skipped, 0, "nothing is reported skipped once the queue is empty")
+end
