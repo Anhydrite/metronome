@@ -30,6 +30,7 @@ local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
 local fence = load_module("fence")
+local recover = load_module("recover")
 
 local out = {}
 local failed = false
@@ -154,6 +155,47 @@ check(#dispatched == 1, "scheduler: the task is dispatched")
 local main_id = tick.started[1] and tick.started[1].id
 check(main_id ~= nil, "scheduler: the task has an id")
 
+-- Transient failure + automatic retry ----------------------------------------
+--
+-- The autonomy proof needs a failure that the pipeline repairs on its own, not
+-- a human. A network failure is classified transient, so the recovery policy
+-- plans a bounded retry; the scheduler must select the task again, move it back
+-- to `running` through the legal `failed -> running` edge and leave the
+-- machine-readable `automatic retry:` note an external verifier reads.
+if main_id then
+  local now = os.time()
+  local failure = recover.record(
+    "fatal: unable to access 'https://example/e2e': connection reset by peer",
+    nil, { phase = "implement", now = now, max_attempts = 3 })
+  check(failure.cause == "network", "retry: the injected failure is transient", failure.cause)
+
+  local failed_task, fail_err = state.transition(STATE_ROOT, main_id, "failed", {
+    phase = "implement",
+    failure = failure,
+    reason = failure.message,
+  })
+  check(failed_task ~= nil, "retry: the transient failure is journaled", fail_err)
+
+  local restart = pipeline.tick({
+    state = state,
+    root = STATE_ROOT,
+    max_parallel = 1,
+    stall = false,
+    apply = true,
+    max_attempts = 3,
+    now = failure.next_retry_at or now,
+    dispatch = function() end,
+  })
+  check(restart.ok, "retry: the scheduler tick survives the failure", restart.error)
+  check(#restart.retrying >= 1, "retry: the failed task is a retry candidate", #restart.retrying)
+  check(state.load(STATE_ROOT).tasks[main_id].status == "running",
+    "retry: the failed task runs again without a human")
+
+  local journal = read(maki.fs.joinpath(STATE_ROOT, "state.jsonl")) or ""
+  check(journal:find("automatic retry:", 1, true) ~= nil,
+    "retry: the journal records the automatic retry")
+end
+
 -- Implementation -------------------------------------------------------------
 
 local impl, worktree, branch = nil, nil, nil
@@ -207,7 +249,9 @@ if main_id and worktree then
   check(verified ~= nil and verified.ok, "checks: the declared check passes",
     verified and verified.error)
   if verified then
-    checks.write_report(STATE_ROOT, main_id, verified, {})
+    local report = checks.write_report(STATE_ROOT, main_id, verified, {})
+    check(report ~= nil, "checks: the report is written on this run", report)
+    check(report ~= nil and read(report) ~= nil, "checks: the report file exists")
   end
 end
 
@@ -318,6 +362,9 @@ if main_id then
   })
   check(deployed.ok, "deploy: the plan runs", deployed.error)
   check(state.load(STATE_ROOT).tasks[main_id].status == "deployed", "deploy: the task is deployed")
+  local after = state.load(STATE_ROOT)
+  check(after.deploy == nil or after.deploy.lock == nil,
+    "deploy: no deploy lock is left held after the run")
 end
 
 -- Protected paths ------------------------------------------------------------

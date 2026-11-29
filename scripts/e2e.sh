@@ -162,4 +162,29 @@ if ! grep -q '"status":"deployed"' "$E2E_STATE/state.jsonl"; then
 fi
 echo "ok[journal]: the task reached deployed"
 
+# The autonomy proof: a transient failure must have been repaired on its own.
+if ! grep -q 'automatic retry:' "$E2E_STATE/state.jsonl"; then
+  echo "FAIL: the journal has no automatic retry record" >&2
+  exit 1
+fi
+echo "ok[journal]: an automatic retry was attempted"
+
+# Deploy cleanup: no git lock or interrupted rebase may survive the run.
+if [[ -e "$E2E_REPO/.git/index.lock" ]]; then
+  echo "FAIL: the run left a git index.lock behind" >&2
+  exit 1
+fi
+if [[ -e "$E2E_REPO/.git/REBASE_HEAD" ]]; then
+  echo "FAIL: the run left an interrupted rebase behind" >&2
+  exit 1
+fi
+echo "ok[cleanup]: no git lock or interrupted rebase is left behind"
+
+# The guard: no task may finish failed without an automatic retry attempted.
+if ! "$ROOT/tests/retry-proof.sh" "$E2E_STATE/state.jsonl"; then
+  echo "FAIL: the journal has a task that ended failed with no retry attempted" >&2
+  exit 1
+fi
+echo "ok[retry-proof]: every failed task was retried automatically"
+
 echo "PASS"
