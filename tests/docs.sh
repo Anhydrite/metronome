@@ -24,7 +24,7 @@ ok() {
 
 need() {
   local file="$1" needle="$2" label="$3"
-  grep -qF "$needle" "$file" || fail "$label: missing '$needle' in ${file#"$ROOT/"}"
+  grep -qF -- "$needle" "$file" || fail "$label: missing '$needle' in ${file#"$ROOT/"}"
 }
 
 # README ---------------------------------------------------------------------
@@ -53,6 +53,17 @@ for needle in "preflight" "git identity" "declared checks" "origin" \
   "jsonschema" "/metronome config"; do
   need "$README" "$needle" "readme preflight"
 done
+# The stress harness is a first-class E2E proof and must be listed with the
+# others, with its 16/16 contract and its time bound. Both documented entrypoints
+# must also exist and be executable: a doc that points at a harness nobody wired
+# is the drift this check exists to prevent.
+STRESS="$ROOT/scripts/e2e-stress.sh"
+[[ -x "$STRESS" ]] || fail "scripts/e2e-stress.sh is missing or not executable"
+STRESS_TEST="$ROOT/tests/stress-e2e.sh"
+[[ -x "$STRESS_TEST" ]] || fail "tests/stress-e2e.sh is missing or not executable"
+for needle in "scripts/e2e-stress.sh" "tests/stress-e2e.sh" "16/16" "--timeout" "300s"; do
+  need "$README" "$needle" "readme stress"
+done
 ok readme
 
 # docs/architecture.md -------------------------------------------------------
@@ -71,6 +82,12 @@ while IFS= read -r module; do
   name="$(basename "$module" .lua)"
   grep -qF "$name" "$ARCH" || fail "architecture does not name the module '$name'"
 done < <(find "$ROOT/maki/lua/metronome" -type f -name '*.lua' | sort)
+
+# The stress harness is an architecture-level guarantee: its fixture, driver and
+# pure assertions must be named, or the description silently falls behind.
+for filename in "stress_fixture.lua" "stress_driver.lua" "stress_assert.lua"; do
+  need "$ARCH" "tests/e2e/$filename" "architecture stress"
+done
 ok architecture
 
 # docs/configuration.md ------------------------------------------------------
@@ -103,6 +120,13 @@ ok configuration
 for needle in "preflight" "refused when the preflight fails" \
   "relay the reported check, command and remedy verbatim"; do
   need "$PROMPT" "$needle" "system-prompt"
+done
+# The non-loosening rule: a red stress run is fixed at the root with a red test
+# first, never by weakening the harness or patching a sheet, a check or a
+# protected path.
+for needle in "loosen the stress harness" "red test first" \
+  "hand-patch a task sheet"; do
+  need "$PROMPT" "$needle" "system-prompt stress"
 done
 ok system-prompt
 

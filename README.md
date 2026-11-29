@@ -184,7 +184,11 @@ metronome/
 ./scripts/e2e.sh        # full lifecycle on a throwaway repository
 ./scripts/e2e-shop.sh   # e-commerce scenario: products, accounts, orders, retry loop
 ./scripts/e2e-tmux.sh   # realistic proof: a real repo, a tmux session, a deployed task
+./scripts/e2e-stress.sh # 16 parallel intentions over a throwaway repo, bounded in time
+tests/stress-e2e.sh     # full-scale CI gate around scripts/e2e-stress.sh
 tests/run-lua.sh        # Lua unit and integration suite
 ```
 
 `scripts/validate.sh` refuses drift between `roles.lua`, the prompts, the config schema and the template. `scripts/e2e.sh` creates a throwaway repo, a bare remote and a fake `gh`, then drives init, submit, questions, implementation, review, merge, deploy, resume and the protected-path guard end to end.
+
+`scripts/e2e-stress.sh` is the parallel stress proof: it generates 16 independent intentions (20 to 60 files each, at least four deliberately sharing the same files so real merge conflicts occur), runs them under `project.max_parallel = 16` with unattended merge and deploy, follows the journal until every task is terminal, and requires **16/16 merged (or deployed)** with 0 failed, 0 stalled, 0 abandoned, every PR actually merged (judged by the verified fake `gh` and the pushed remote), a green base after each merge, no orphan process, no git residue and no overrun of `max_parallel`. The whole run is bounded: `--timeout` is a hard wall-clock budget (default 300s) shared by the base phase and the run phase, and model turns are scripted so a CI run costs nothing. Any deviation exits non-zero with `FAIL: TASK <id>: <cause>`, naming the failing task and the cause. `tests/stress-e2e.sh` is the real-execution entrypoint beside the other E2E proofs: it runs `scripts/e2e-stress.sh` at full scale (16 tasks, `--keep`) and judges the harness's own `PASS` line together with the artifacts it leaves behind, so the 16/16 contract and the `--timeout` bound are exercised by the same command CI runs.

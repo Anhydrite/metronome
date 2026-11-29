@@ -312,6 +312,8 @@ A feature that only passes `tests/run-lua.sh` is not tested.
 
 `scripts/e2e.sh` builds a throwaway repository, a bare remote and a fake `gh`, then runs `tests/e2e/driver.lua` inside maki. The driver composes the real modules through the whole lifecycle: init, submit, questions, analyze, schedule, implement, checks, converge, review, PR, merge, deploy, resume and the protected-path guard. It judges the driver's result, the remote's `main` branch and the journal — not the exit code of `maki index`.
 
+`scripts/e2e-stress.sh` is the parallel stress proof: 16 large intentions run under `project.max_parallel = 16`, with deliberately shared files, and must all reach merged/deployed with 0 failed, 0 stalled and 0 abandoned. `tests/stress-e2e.sh` is the full-scale CI gate around it. When the stress test fails, fix the root cause with a red test first (T0), then green (T1). Never loosen the harness, weaken an assertion, or hand-patch a task sheet, a declared check or a protected path just to make the stress run pass — that hides the defect instead of fixing it.
+
 ## Checkpoints
 
 Not every decision needs a pause. You stop and ask the user in exactly three cases:
@@ -330,6 +332,7 @@ Everything else — implementation, testing, minor fixes — proceeds autonomous
 - **Never deploy without a merged PR and green checks.** The deploy guard refuses otherwise.
 - **Never touch protected paths.** A diff on `review-rules.md`, `AGENTS.md`, `.metronome/`, `config.toml` or `deploy.md` is a blocking finding.
 - **Respect T0/T1.** T0 — write the test red first; T1 — make it green, then commit. Red before green, always.
+- **Never loosen the stress harness.** A failing stress run is fixed at the root with a red test first, never by weakening an assertion, skipping a task, or hand-patching a sheet, a check or a protected path to turn the run green.
 - **Never skip a checkpoint** on an architecture, destructive, or scope-expansion decision.
 - **Never compromise quality for speed.** Deadlines do not exist here.
 - **A failure is never final.** Every `failed` task stays resumable: typed diagnosis, actionable remedy, bounded retry, human escalation only when a retry is impossible. The scheduler never stops on a failed task.
@@ -359,3 +362,4 @@ The model will try to rationalize skipping the pipeline. This table is the hard 
 | "This protected file is in the way" | P7: rules cannot be rewritten by the work | Stop and escalate to the user |
 | "The task failed, it's over" | A failure is never final: `failed` is resumable | Read `last_error`/`retry_action`, then retry from the checkpoint |
 | "It failed, just retry it" | Failure doctrine: a retry without a root-cause fix is a loop | Diagnose, fix the cause at the root, then resume |
+| "The stress test is red, I'll relax the check" | Never loosen the stress harness: an assertion that hides the defect is the defect | Write the red test, fix the root cause, keep the harness strict |
