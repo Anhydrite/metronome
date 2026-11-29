@@ -50,6 +50,15 @@ local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function contains(list, value)
+  for _, item in ipairs(list or {}) do
+    if item == value then
+      return true
+    end
+  end
+  return false
+end
+
 local function entry_name(entry)
   return entry.name or entry[1]
 end
@@ -536,6 +545,704 @@ function M.validate_task(task, opts)
   return M.validate_projection(M.task_projection(task, opts), opts)
 end
 
+-- Check commands --------------------------------------------------------------
+--
+-- A check is a shell command the implementer really runs. The validator below
+-- is lexical and pure: it judges the shape of the command, never whether its
+-- program is installed here. A program word that does not resolve on this
+-- machine may still be legitimate on the deploy machine, so it is a
+-- non-blocking warning (see M.check_findings); the real failure is diagnosed
+-- at execution, through the checks report.
+--
+-- What is refused is a command that cannot possibly be a check: empty or
+-- whitespace-only text, an assignment with no program, prose, a composition
+-- with unbalanced quoting/parentheses, or a background job that reads a
+-- variable the same command never assigns (the classic `PORT=0 server & …
+-- $PORT` composition).
+
+-- Leading words that make a command prose rather than a program. A path or a
+-- name that merely contains one of these ("./check.sh") is still a program.
+local PROSE_LEADERS = {
+  ["a"] = true, ["an"] = true, ["the"] = true, ["this"] = true, ["that"] = true,
+  ["these"] = true, ["those"] = true, ["all"] = true, ["every"] = true,
+  ["each"] = true, ["when"] = true, ["if"] = true, ["then"] = true,
+  ["there"] = true, ["it"] = true, ["we"] = true, ["you"] = true,
+  ["must"] = true, ["should"] = true, ["ensure"] = true, ["verify"] = true,
+  ["check"] = true, ["assert"] = true, ["no"] = true, ["not"] = true,
+  ["and"] = true, ["or"] = true,
+  ["le"] = true, ["la"] = true, ["les"] = true, ["un"] = true, ["une"] = true,
+  ["des"] = true, ["du"] = true, ["ce"] = true, ["cette"] = true,
+  ["ces"] = true, ["il"] = true, ["elle"] = true, ["on"] = true,
+  ["doit"] = true, ["doivent"] = true, ["tout"] = true, ["tous"] = true,
+  ["vérifier"] = true, ["verifier"] = true,
+}
+
+-- Grammatical words that betray a sentence rather than a command. They only
+-- count inside a run of bare words: a flag, a path, an assignment or a quote
+-- breaks the run, so `grep -r the src` and `go test ./...` stay commands.
+--
+-- The set is split by strength, because a false refusal would quarantine a
+-- legitimate check, which is worse than letting a rare sentence through:
+--
+-- * STRONG words are pronouns, modals and auxiliaries. They have no place as
+--   a bare argument of a real invocation, so one of them in a run of three or
+--   more bare words is enough to make it prose (`server must start`,
+--   `pytest must succeed`, `make it work`).
+-- * WEAK words are determiners, prepositions and conjugations. Real programs
+--   take them as plain arguments all the time (`make all test`,
+--   `grep the src`, `echo the result`), so they never make prose on their own:
+--   a single stop-word, or several as plain arguments of a longer real
+--   invocation (`make all of install`), stays a command.
+-- * PREDICATE words are verbs/copulas of a sentence (`sure`, `passes`,
+--   `works`). Combined with another grammatical word they betray prose
+--   (`make sure the build passes`) while staying legal as a lone argument
+--   (`grep sure file`).
+local PROSE_STRONG = {
+  ["it"] = true, ["we"] = true, ["you"] = true, ["they"] = true,
+  ["he"] = true, ["she"] = true, ["this"] = true, ["that"] = true,
+  ["these"] = true, ["those"] = true, ["must"] = true, ["should"] = true,
+  ["shall"] = true, ["will"] = true, ["would"] = true, ["can"] = true,
+  ["could"] = true, ["is"] = true, ["are"] = true, ["was"] = true,
+  ["were"] = true, ["be"] = true, ["been"] = true, ["being"] = true,
+  ["has"] = true, ["have"] = true, ["had"] = true, ["does"] = true,
+  ["did"] = true, ["il"] = true, ["elle"] = true, ["doit"] = true,
+  ["doivent"] = true, ["est"] = true, ["sont"] = true,
+}
+
+local PROSE_WEAK = {
+  ["the"] = true, ["all"] = true, ["every"] = true, ["each"] = true,
+  ["and"] = true, ["or"] = true, ["not"] = true, ["of"] = true,
+  ["to"] = true, ["in"] = true, ["on"] = true, ["at"] = true,
+  ["for"] = true, ["with"] = true, ["from"] = true, ["by"] = true,
+  ["as"] = true, ["when"] = true, ["if"] = true, ["then"] = true,
+  ["there"] = true,
+  ["le"] = true, ["la"] = true, ["les"] = true, ["des"] = true,
+  ["du"] = true, ["ce"] = true, ["cette"] = true, ["ces"] = true,
+  ["et"] = true, ["ou"] = true, ["ne"] = true, ["pas"] = true,
+  ["pour"] = true, ["dans"] = true, ["sur"] = true, ["avec"] = true,
+  ["sans"] = true, ["quand"] = true, ["si"] = true, ["alors"] = true,
+}
+
+-- Sentence verbs/copulas. A bare argument may legitimately be one of them
+-- (`grep sure file`), so one alone never makes prose; paired with a weak word
+-- or another predicate it does (`make sure the build passes`).
+local PROSE_PREDICATES = {
+  ["sure"] = true, ["ensure"] = true, ["verify"] = true,
+  ["passes"] = true, ["starts"] = true, ["works"] = true,
+  ["exists"] = true, ["succeeds"] = true, ["fails"] = true,
+}
+
+-- English/French verbs that open a sentence, never a program call. A run that
+-- starts with one of them and continues with a determiner is a sentence
+-- (`run the tests`, `start the server`). The set deliberately omits programs
+-- whose bare arguments look like determiners (`make all test`, `grep the
+-- src`): a false refusal is worse than letting a rare sentence through.
+local PROSE_VERBS = {
+  ["run"] = true, ["ensure"] = true, ["verify"] = true, ["check"] = true,
+  ["assert"] = true, ["confirm"] = true, ["validate"] = true,
+  ["execute"] = true, ["launch"] = true, ["start"] = true, ["stop"] = true,
+  ["install"] = true, ["create"] = true, ["remove"] = true,
+  ["delete"] = true, ["update"] = true, ["rename"] = true, ["print"] = true,
+  ["vérifier"] = true, ["verifier"] = true, ["lancer"] = true,
+  ["démarrer"] = true, ["demarrer"] = true,
+}
+
+local PROSE_DETERMINERS = {
+  ["the"] = true, ["a"] = true, ["an"] = true, ["this"] = true,
+  ["that"] = true, ["these"] = true, ["those"] = true, ["all"] = true,
+  ["every"] = true, ["each"] = true, ["my"] = true, ["our"] = true,
+  ["your"] = true, ["its"] = true, ["their"] = true, ["some"] = true,
+  ["any"] = true, ["no"] = true, ["le"] = true, ["la"] = true,
+  ["les"] = true, ["un"] = true, ["une"] = true, ["des"] = true,
+  ["ce"] = true, ["cette"] = true, ["ces"] = true,
+}
+
+-- Shell keywords and builtins that open a real, executable composition. They
+-- are programs the shell itself runs (`if …; then …; fi`, `for x in …; do …;
+-- done`), so they must not be mistaken for prose just because they are
+-- grammatical words. `[` / `[[` are the test builtins and belong here too.
+local SHELL_KEYWORDS = {
+  ["if"] = true, ["then"] = true, ["else"] = true, ["elif"] = true,
+  ["fi"] = true, ["for"] = true, ["while"] = true, ["until"] = true,
+  ["do"] = true, ["done"] = true, ["case"] = true, ["esac"] = true,
+  ["in"] = true, ["function"] = true, ["time"] = true, ["exec"] = true,
+  ["command"] = true, ["builtin"] = true, ["eval"] = true, ["source"] = true,
+  ["{"] = true, ["}"] = true, ["!"] = true, ["["] = true, ["[["] = true,
+}
+
+local SHELL_SEP = "\0sep"
+
+-- A bare word is plain letters (optionally hyphenated): no flag, path,
+-- assignment, variable or punctuation. Only bare words can form a sentence.
+local function is_bare_word(word)
+  return type(word) == "string" and word:match("^[%a][%a%-]*$") ~= nil
+end
+
+-- True when the command reads like a sentence rather than a program call: a
+-- run of bare words where the word right after the program is grammatical
+-- ("run the tests", "server must start", "make sure the build passes"), or a
+-- run made mostly of grammatical words. A run is reset by any non-bare token,
+-- so trailing sentence marks and paths (`go test ./...`, `pytest .`) never
+-- make a command prose on their own.
+--
+-- The judgement is deliberately conservative: a grammatical word used as a
+-- plain argument of a longer real invocation (`make all test`, `grep the src`,
+-- `echo the result`, `echo all of the args`) is a command, not prose. A
+-- false refusal parks a valid sheet in qualifying, which is worse than letting
+-- a rare sentence through.
+local function looks_like_prose(words, program_index)
+  if not program_index then
+    return false
+  end
+  local run, runs = {}, {}
+  for i = program_index, #words do
+    local word = words[i]
+    if is_bare_word(word) then
+      run[#run + 1] = word
+    else
+      if #run > 0 then
+        runs[#runs + 1] = run
+      end
+      run = {}
+    end
+  end
+  if #run > 0 then
+    runs[#runs + 1] = run
+  end
+  for index, words_run in ipairs(runs) do
+    -- A two-word run is program + argument (`make all`, `echo on`,
+    -- `git branch all`), never a sentence: many programs take a bare word
+    -- that happens to be grammatical. Only a longer run can be a sentence.
+    if #words_run >= 3 then
+      local strong, weak, predicate = 0, 0, 0
+      for _, word in ipairs(words_run) do
+        local lower = word:lower()
+        -- A shell keyword is syntax, not grammar: it proves the segment is a
+        -- real composition (`for f in src; do …; done`), so it never counts
+        -- as a prose stop-word.
+        if not SHELL_KEYWORDS[lower] then
+          if PROSE_STRONG[lower] then
+            strong = strong + 1
+          elseif PROSE_PREDICATES[lower] then
+            predicate = predicate + 1
+          elseif PROSE_WEAK[lower] then
+            weak = weak + 1
+          end
+        end
+      end
+      -- A pronoun or a modal has no place as a bare argument of a real
+      -- invocation, whatever the run.
+      if strong > 0 then
+        return true
+      end
+      -- A predicate reads as prose only when another grammatical word backs
+      -- it up: `make sure the build passes` (sure + passes + the) is a
+      -- sentence, `grep sure file` (sure alone) is a real search.
+      if predicate >= 2 or (predicate >= 1 and weak >= 1) then
+        return true
+      end
+      if index == 1 then
+        -- The run holding the program word: open it like a sentence
+        -- (`all tests pass`, `run the tests`). A real program followed by a
+        -- determiner is not in the verb set (`grep the src`, `echo the
+        -- result`), so a legitimate check is never refused on that alone.
+        local opener = words_run[1]:lower()
+        local next_word = words_run[2]:lower()
+        if PROSE_DETERMINERS[opener] then
+          return true
+        end
+        if PROSE_VERBS[opener] and PROSE_DETERMINERS[next_word] then
+          return true
+        end
+      elseif weak >= 3 then
+        -- A later run only follows a flag, a path or an assignment, so one or
+        -- two grammatical arguments are a real invocation (`grep -rn all of`);
+        -- a long run of them is a sentence (`eslint --fix all of the files`).
+        return true
+      end
+    end
+  end
+  return false
+end
+
+-- A program word is a bare executable name, a path, a shell keyword/builtin, a
+-- variable expansion (`$MAKE test`) or a subshell whose leading parentheses
+-- are glued to the inner program (`(cd src && make)`). Capitalised words and
+-- accented words are prose: shell programs are lowercase by convention, and
+-- anything with a path separator stays legal ("./Build.sh" exists). A name may
+-- start with a digit (`7z`, `2to3`) but a pure number is an argument, not a
+-- program.
+local function is_program_word(word)
+  if type(word) ~= "string" or word == "" then
+    return false
+  end
+  -- A grouping/subshell opener is glued to what follows it: judge the inner
+  -- program (`(cd`) and accept a bare opener (`(` alone closes elsewhere).
+  local stripped = word:gsub("^%(+", "")
+  if stripped ~= word then
+    if stripped == "" or stripped:match("^%)") then
+      return true
+    end
+    word = stripped
+  end
+  if SHELL_KEYWORDS[word] or SHELL_KEYWORDS[word:lower()] then
+    return true
+  end
+  -- A variable expansion is a dynamically chosen program; its name is only
+  -- known at execution time, so the shape is executable.
+  if word:match("^%$[%a_{]") then
+    return true
+  end
+  if not word:match("^[%w_./~+][%w_./~+%-]*$") then
+    return false
+  end
+  -- Reject a bare number: it is an argument, never a program.
+  if not word:find("%a") then
+    return false
+  end
+  if word:match("^[A-Z]") and not word:find("/", 1, true) then
+    return false
+  end
+  if PROSE_LEADERS[word:lower()] then
+    return false
+  end
+  return true
+end
+
+-- Walk the raw command and report its shell structure: quotes and parentheses
+-- must balance, and an unquoted `&` that is neither `&&` nor a redirection is
+-- a background separator. Returns (info, nil) or (nil, reason).
+local function scan_shell(text)
+  local quote = nil
+  local escaped = false
+  local depth = 0
+  local background = false
+  local i, n = 1, #text
+  while i <= n do
+    local c = text:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif quote == "'" then
+      if c == "'" then
+        quote = nil
+      end
+    elseif quote == '"' then
+      if c == "\\" then
+        escaped = true
+      elseif c == '"' then
+        quote = nil
+      end
+    elseif c == "\\" then
+      escaped = true
+    elseif c == "'" or c == '"' then
+      quote = c
+    elseif c == "`" then
+      local close = text:find("`", i + 1, true)
+      if not close then
+        return nil, "unbalanced backtick"
+      end
+      i = close
+    elseif c == "(" then
+      depth = depth + 1
+    elseif c == ")" then
+      depth = depth - 1
+      if depth < 0 then
+        return nil, "unbalanced parenthesis"
+      end
+    elseif c == "&" then
+      local prev = text:sub(i - 1, i - 1)
+      local nxt = text:sub(i + 1, i + 1)
+      if prev ~= "&" and nxt ~= "&" and prev ~= "<" and prev ~= ">" and nxt ~= ">" then
+        background = true
+      end
+    end
+    i = i + 1
+  end
+  if quote then
+    return nil, "unbalanced quote"
+  end
+  if depth > 0 then
+    return nil, "unbalanced parenthesis"
+  end
+  return { background = background }
+end
+
+-- Split a command into words the way the shell roughly does: quotes group
+-- words, unquoted `;`, `|` and `&` separate them. The separator keeps a token
+-- so a check that starts with an operator is visible.
+local function shell_words(text)
+  local words, cur, have = {}, {}, false
+  local quote = nil
+  local escaped = false
+  local i, n = 1, #text
+  local function flush()
+    if have then
+      words[#words + 1] = table.concat(cur)
+      cur, have = {}, false
+    end
+  end
+  while i <= n do
+    local c = text:sub(i, i)
+    if escaped then
+      cur[#cur + 1] = c
+      have = true
+      escaped = false
+    elseif quote == "'" then
+      if c == "'" then
+        quote = nil
+      else
+        cur[#cur + 1] = c
+      end
+      have = true
+    elseif quote == '"' then
+      if c == "\\" then
+        escaped = true
+      elseif c == '"' then
+        quote = nil
+      else
+        cur[#cur + 1] = c
+      end
+      have = true
+    elseif c == "\\" then
+      escaped = true
+      have = true
+    elseif c == "'" or c == '"' then
+      quote = c
+      have = true
+    elseif c == " " or c == "\t" or c == "\n" then
+      flush()
+    elseif c == ";" or c == "|" or c == "&" then
+      flush()
+      if text:sub(i, i + 1) == "&&" or text:sub(i, i + 1) == "||" then
+        i = i + 1
+      end
+      words[#words + 1] = SHELL_SEP
+    else
+      cur[#cur + 1] = c
+      have = true
+    end
+    i = i + 1
+  end
+  flush()
+  return words
+end
+
+-- Split a command into simple commands, marking the backgrounded ones (`cmd &`).
+-- Quotes, escapes and substitutions keep their content in one segment, and a
+-- redirection (`>&`, `&>`, `2>&1`) is not a separator.
+local function split_segments(text)
+  local segments = {}
+  local start = 1
+  local quote, escaped, depth = nil, false, 0
+  local i, n = 1, #text
+  local function push(finish, background)
+    local chunk = text:sub(start, finish)
+    if trim(chunk) ~= "" then
+      segments[#segments + 1] = { text = chunk, background = background or false }
+    end
+    start = finish + 1
+  end
+  while i <= n do
+    local c = text:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif quote == "'" then
+      if c == "'" then
+        quote = nil
+      end
+    elseif quote == '"' then
+      if c == "\\" then
+        escaped = true
+      elseif c == '"' then
+        quote = nil
+      end
+    elseif c == "\\" then
+      escaped = true
+    elseif c == "'" or c == '"' then
+      quote = c
+    elseif c == "(" then
+      depth = depth + 1
+    elseif c == ")" then
+      depth = depth - 1
+    elseif depth == 0 then
+      if c == ";" or c == "\n" then
+        push(i - 1, false)
+      elseif c == "|" then
+        if text:sub(i, i + 1) == "||" then
+          i = i + 1
+        end
+        push(i - 1, false)
+      elseif c == "&" then
+        local prev, nxt = text:sub(i - 1, i - 1), text:sub(i + 1, i + 1)
+        if nxt == "&" then
+          push(i - 1, false)
+          i = i + 1
+        elseif prev == "<" or prev == ">" or nxt == ">" then
+          -- A redirection, not a background separator.
+        else
+          -- The background flag belongs to the segment before the `&`.
+          push(i - 1, true)
+        end
+      end
+    end
+    i = i + 1
+  end
+  push(n, false)
+  return segments
+end
+
+-- Variables the command dereferences, in first-seen order. Single-quoted text
+-- is literal, so it is skipped; positional and special parameters are exempt
+-- because no command can assign them.
+local function dereferenced_vars(text)
+  local seen, order = {}, {}
+  local quote = nil
+  local escaped = false
+  local i, n = 1, #text
+  while i <= n do
+    local c = text:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif quote == "'" then
+      if c == "'" then
+        quote = nil
+      end
+    elseif quote == '"' then
+      if c == "\\" then
+        escaped = true
+      elseif c == '"' then
+        quote = nil
+      end
+    elseif c == "\\" then
+      escaped = true
+    elseif c == "'" then
+      quote = "'"
+    elseif c == '"' then
+      quote = '"'
+    elseif c == "$" then
+      local nxt = text:sub(i + 1, i + 1)
+      if nxt ~= "(" then
+        local name
+        if nxt == "{" then
+          name = text:match("^%${([%a_][%w_]*)", i)
+        else
+          name = text:match("^%$([%a_][%w_]*)", i)
+        end
+        if name and not seen[name] then
+          seen[name] = true
+          order[#order + 1] = name
+        end
+      end
+    end
+    i = i + 1
+  end
+  return order
+end
+
+-- A positive verdict on one check command: (true, nil) or (false, reason).
+-- The first program word is returned as a third value for callers that want to
+-- resolve it against the worktree.
+function M.validate_check(command)
+  if type(command) ~= "string" then
+    return false, "check is not a string"
+  end
+  local text = trim(command)
+  if text == "" then
+    return false, "check is empty"
+  end
+  if text:sub(1, 1) == "#" then
+    return false, "check is only a comment"
+  end
+
+  local info, serr = scan_shell(text)
+  if not info then
+    return false, serr
+  end
+
+  -- Prose detection: a sentence, not a command. It runs on the token stream
+  -- so flags, paths and quotes can prove the check is a real command.
+  local words = shell_words(text)
+  local program = nil
+  local saw_assignment = false
+  for _, word in ipairs(words) do
+    if word == SHELL_SEP then
+      if not program then
+        return false, "command starts with a shell operator"
+      end
+    elseif not program then
+      if word:match("^[%a_][%w_]*=") then
+        saw_assignment = true
+      elseif word:match("^%d*[<>]") then
+        -- A leading redirection is not the program word.
+      else
+        program = word
+        if not is_program_word(program) then
+          return false, "no program word in check (prose, not a command)"
+        end
+      end
+    end
+  end
+
+  if not program then
+    if saw_assignment then
+      return false, "check assigns variables but runs no program"
+    end
+    return false, "check has no program word"
+  end
+
+  -- Prose detection runs on every simple command, not only the first: a
+  -- composition can hide a sentence after a shell operator (`echo ok && all
+  -- tests pass`). A segment whose program word is a shell keyword, a subshell
+  -- or the test builtin is a real composition, never prose.
+  for _, segment in ipairs(split_segments(text)) do
+    local seg_words = shell_words(segment.text)
+    local seg_program, seg_index = nil, nil
+    for index, word in ipairs(seg_words) do
+      if word ~= SHELL_SEP
+        and not word:match("^[%a_][%w_]*=")
+        and not word:match("^%d*[<>]") then
+        seg_program, seg_index = word, index
+        break
+      end
+    end
+    if seg_program and is_bare_word(seg_program)
+      and not SHELL_KEYWORDS[seg_program:lower()]
+      and PROSE_LEADERS[seg_program:lower()] then
+      return false, "no program word in check (prose, not a command)"
+    end
+    if looks_like_prose(seg_words, seg_index) then
+      return false, "no program word in check (prose, not a command)"
+    end
+  end
+
+  -- A background composition is where a temporary environment assignment is
+  -- lost: `PORT=0 server & curl localhost:$PORT` reads an empty port, because
+  -- the assignment applied to the background job only. When the command
+  -- backgrounds anything, every dereference must be satisfied by a local
+  -- assignment (same simple command) or by an assignment that really persists
+  -- (a bare `PORT=0` segment, or `export`).
+  if info.background then
+    local persistent = {}
+    local segments = {}
+    for _, segment in ipairs(split_segments(text)) do
+      local assigned = {}
+      local program_found = false
+      local exported = false
+      for _, word in ipairs(shell_words(segment.text)) do
+        local name = word:match("^([%a_][%w_]*)=")
+        if name then
+          assigned[name] = true
+        elseif word == "export" then
+          exported = true
+        elseif word ~= SHELL_SEP and not word:match("^%d*[<>]") then
+          program_found = true
+        end
+      end
+      if exported or not program_found then
+        for name in pairs(assigned) do
+          persistent[name] = true
+        end
+      end
+      segments[#segments + 1] = { text = segment.text, assigned = assigned }
+    end
+
+    for _, segment in ipairs(segments) do
+      for _, name in ipairs(dereferenced_vars(segment.text)) do
+        if not segment.assigned[name] and not persistent[name] then
+          return false, string.format(
+            "background job reads $%s but the check never assigns %s", name, name
+          )
+        end
+      end
+    end
+  end
+
+  return true, nil, program
+end
+
+-- Findings for a list of checks. The blocking ones must quarantine the sheet;
+-- a program word that `opts.resolve_program(program)` reports as absent is a
+-- non-blocking warning instead, because it may exist on the deploy machine.
+function M.check_findings(checks, opts)
+  opts = type(opts) == "table" and opts or {}
+  local blocking, warnings = {}, {}
+  if type(checks) ~= "table" then
+    return blocking, warnings
+  end
+  for _, command in ipairs(checks) do
+    if type(command) == "string" then
+      local valid, reason, program = M.validate_check(command)
+      if not valid then
+        blocking[#blocking + 1] = {
+          severity = "blocking",
+          rule = "unexecutable_check",
+          message = string.format('non-executable check "%s": %s', trim(command), tostring(reason)),
+        }
+      elseif type(opts.resolve_program) == "function" and program then
+        local resolved = opts.resolve_program(program)
+        if resolved == false then
+          warnings[#warnings + 1] = {
+            severity = "minor",
+            rule = "unresolved_program",
+            message = string.format(
+              'check "%s" names program "%s", which does not resolve here; '
+                .. "it will be diagnosed at execution",
+              trim(command), program
+            ),
+          }
+        end
+      end
+    end
+  end
+  return blocking, warnings
+end
+
+-- The default program resolver for a real qualification run: a bare name is
+-- probed on PATH, a path is left alone (it may be relative to the worktree at
+-- execution time). The probe is `command -v "$1"`, exactly the mechanism
+-- preflight and the checks report use, so "resolves here" means the same
+-- thing everywhere; the program is passed as `$1`, never spliced into the
+-- script, so a name with shell metacharacters cannot inject into it. The
+-- verdict is only ever used for a non-blocking warning, so an inconclusive
+-- probe stays silent (nil).
+local function probe_program(program)
+  local args = { "sh", "-c", 'command -v "$1"', "sh", program }
+  local job_opts = { tail = 50 }
+  local ok_start, job, serr = pcall(maki.fn.jobstart, args, job_opts)
+  if not ok_start then
+    serr = job
+    job = nil
+  end
+  if not job and tostring(serr):find("no active task", 1, true) then
+    job_opts.scope = "plugin"
+    local ok_retry, retry_job, retry_err = pcall(maki.fn.jobstart, args, job_opts)
+    if ok_retry then
+      job, serr = retry_job, retry_err
+    else
+      job, serr = nil, retry_job
+    end
+  end
+  if not job then
+    return nil
+  end
+  local result = maki.fn.jobwait(job, 10000)
+  if type(result) ~= "table" or type(result.exit_code) ~= "number" then
+    pcall(maki.fn.jobstop, job)
+    return nil
+  end
+  return result.exit_code == 0
+end
+
+local function default_resolve_program(program)
+  if type(program) ~= "string" or program == "" then
+    return nil
+  end
+  if program:find("[/\\]") then
+    return nil
+  end
+  return probe_program(program)
+end
+
 -- Normalization --------------------------------------------------------------
 
 local function non_empty_strings(value)
@@ -592,6 +1299,10 @@ function M.normalize(parsed, opts)
   -- `validate = false` is the explicit opt-out, even with a validator.
   local should_validate = opts.validate == true
     or (type(opts.validator) == "function" and opts.validate ~= false)
+
+  -- Non-blocking check findings (rule=unresolved_program), aggregated for the
+  -- caller so a check naming a tool absent from this worktree is visible.
+  local warnings = {}
 
   local function normalize_questions(list, index)
     local out = {}
@@ -674,6 +1385,29 @@ function M.normalize(parsed, opts)
     if type(raw.id) == "string" and raw.id:match(ID_PATTERN) then
       task.id = raw.id
     end
+
+    -- A check that cannot be executed as written is not a percentage of a
+    -- failed run: it is a sheet that must never be dispatched. The task keeps
+    -- the analysis quarantine contract ({reason, rules, findings}) so a human
+    -- sees the offending command verbatim and the panel reads one shape.
+    local blocking_checks, check_warnings = M.check_findings(checks, opts)
+    if #blocking_checks > 0 then
+      task.quarantine = {
+        reason = "unexecutable_check",
+        rules = { "unexecutable_check" },
+        findings = blocking_checks,
+      }
+    end
+    -- A program word that merely does not resolve here is not blocking: the
+    -- check may be legitimate on the deploy machine. The warning is carried
+    -- on the task and in the batch result so a caller can surface it instead
+    -- of losing it (the resolver itself is injected through opts).
+    if #check_warnings > 0 then
+      task.warnings = check_warnings
+      for _, warning in ipairs(check_warnings) do
+        warnings[#warnings + 1] = warning
+      end
+    end
     tasks[i] = task
 
     -- A schema refusal is the same kind of outcome as broken JSON: it makes
@@ -733,6 +1467,7 @@ function M.normalize(parsed, opts)
     tasks = tasks,
     questions = kept,
     truncated_questions = total - #kept,
+    warnings = warnings,
   }
 end
 
@@ -849,6 +1584,10 @@ function M.run(opts)
       tools_dir = opts.tools_dir,
       tmp_dir = opts.tmp_dir,
       timeout_ms = opts.timeout_ms,
+      -- Wire the resolver: a program word missing from this machine is a
+      -- non-blocking warning, never a refusal (it may exist on the deploy
+      -- machine). An injected resolver wins.
+      resolve_program = opts.resolve_program or default_resolve_program,
     })
     if parsed then
       return {
@@ -856,6 +1595,7 @@ function M.run(opts)
         tasks = parsed.tasks,
         questions = parsed.questions,
         truncated_questions = parsed.truncated_questions,
+        warnings = parsed.warnings,
         attempts = attempt,
         cost = total_cost,
         text = result.text,
@@ -991,6 +1731,8 @@ function M.apply(state, root, result, opts)
   end
 
   local created = {}
+  -- Ids of tasks left in qualifying because one of their checks cannot run.
+  local quarantined = {}
   local current = state.load(root)
 
   -- Preassign every id before creating any record so a dependency expressed
@@ -1097,6 +1839,16 @@ function M.apply(state, root, result, opts)
     if #questions > 0 then
       record.questions = questions
     end
+    -- A sheet whose check cannot be executed keeps the quarantine marker the
+    -- qualifier computed, in the same shape the analysis gate writes.
+    if type(task.quarantine) == "table" then
+      record.quarantine = {
+        reason = task.quarantine.reason,
+        rules = task.quarantine.rules,
+        findings = task.quarantine.findings,
+        since = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+      }
+    end
     -- A subtask of a multi-task intention is cut from the epic branch, never
     -- from the project base: its PR must target the epic branch.
     if epic and epic.branch then
@@ -1121,9 +1873,22 @@ function M.apply(state, root, result, opts)
     end
 
     local target = #questions > 0 and "awaiting_answers" or "ready"
-    local settled, serr = state.transition(root, id, target, { phase = "qualify" })
-    if not settled then
-      return nil, serr
+    -- A quarantined sheet is never moved to ready: it would be dispatched with
+    -- a check that cannot run. It stays in qualifying, carrying the marker,
+    -- exactly like a task the analysis gate blocked.
+    if type(record.quarantine) == "table" then
+      target = #questions > 0 and "awaiting_answers" or nil
+    end
+    local settled = moved
+    if target then
+      local next_task, serr = state.transition(root, id, target, { phase = "qualify" })
+      if not next_task then
+        return nil, serr
+      end
+      settled = next_task
+    end
+    if type(record.quarantine) == "table" then
+      quarantined[#quarantined + 1] = id
     end
 
     -- The sheet is rendered from the persisted projection, not from an ad-hoc
@@ -1205,6 +1970,30 @@ function M.apply(state, root, result, opts)
     if #checks > 0 then
       record.checks = checks
     end
+    -- The epic carries the union of its subtasks' checks, so a broken check
+    -- would ride along: it is quarantined for the same reason and stays in
+    -- qualifying rather than dispatching an unexecutable check.
+    if #quarantined > 0 then
+      local findings, rules = {}, {}
+      for _, task in ipairs(created) do
+        if type(task.quarantine) == "table" then
+          for _, finding in ipairs(task.quarantine.findings or {}) do
+            findings[#findings + 1] = finding
+          end
+          for _, rule in ipairs(task.quarantine.rules or {}) do
+            if not contains(rules, rule) then
+              rules[#rules + 1] = rule
+            end
+          end
+        end
+      end
+      record.quarantine = {
+        reason = "unexecutable_check",
+        rules = rules,
+        findings = findings,
+        since = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+      }
+    end
 
     local epic_record, eerr = state.create(root, record)
     if not epic_record then
@@ -1215,9 +2004,15 @@ function M.apply(state, root, result, opts)
       return nil, terr
     end
     -- The epic asks nothing: its scope is exactly the subtasks it depends on.
-    local settled, serr = state.transition(root, epic_id, "ready", { phase = "qualify" })
-    if not settled then
-      return nil, serr
+    local settled = moved
+    if record.quarantine == nil then
+      local next_task, serr = state.transition(root, epic_id, "ready", { phase = "qualify" })
+      if not next_task then
+        return nil, serr
+      end
+      settled = next_task
+    else
+      quarantined[#quarantined + 1] = epic_id
     end
 
     -- Same renderer as a subtask: the epic sheet comes from its projection.
@@ -1234,6 +2029,8 @@ function M.apply(state, root, result, opts)
     epic = epic_task,
     questions = result.questions or {},
     truncated_questions = result.truncated_questions or 0,
+    warnings = result.warnings or {},
+    quarantined = quarantined,
   }
 end
 
