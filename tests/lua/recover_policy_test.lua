@@ -44,8 +44,11 @@ return function()
     { "quota", "HTTP 429 Too Many Requests" },
     { "conflict", "CONFLICT (content): Merge conflict in maki/init.lua" },
     { "checks_failed", "checks failed: bash tests/run-lua.sh exited 1" },
+    { "convergence_missing_change", "convergence failed: declared file src/a.lua was not changed" },
+    { "convergence_unexpected_change", "convergence failed: file src/c.lua was changed but is not declared" },
     { "auth", "HTTP 401 Unauthorized" },
     { "review_escalated", "review escalated after 3 round(s)" },
+    { "review_stuck", "review stuck: a gating finding survived the correction" },
     { "unknown", "the model said something strange" },
   }
 
@@ -60,7 +63,9 @@ return function()
   end
 
   -- Terminal causes never retry; everything else does, with a positive backoff.
-  local terminal = { auth = true, nothing_to_commit = true }
+  -- `review_stuck` is not terminal but its escalation is a human arbitration,
+  -- so the policy returns `human` too (the relaunch it grants is manual).
+  local terminal = { auth = true, nothing_to_commit = true, review_stuck = true }
   for _, sample in ipairs(samples) do
     local cause, err = sample[1], sample[2]
     local diagnosis = recover.classify(err)

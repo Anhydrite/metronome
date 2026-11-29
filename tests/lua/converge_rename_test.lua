@@ -182,8 +182,9 @@ return function()
     end
   end
   eq(absent and absent.rule, "missing_file", "an absent file is a plain missing_file")
-  eq(absent and absent.message, "declared file docs/absent.md was not changed",
-    "the plain missing message is unchanged")
+  eq(absent and absent.message,
+    "declared file docs/absent.md was not changed; if the task requires it to stay unchanged, move it to unchanged_files; otherwise change it",
+    "the missing message names the file and its resolution")
 
   -- run: the observed move reaches the implementer turn ---------------------
 

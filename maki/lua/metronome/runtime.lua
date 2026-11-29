@@ -2200,29 +2200,48 @@ function M.new(deps)
           -- checks.verify writes the report itself and builds an error that
           -- names the written path, the failing command and its output: relay
           -- it verbatim, so the journal and the retry carry the diagnosis
-          -- instead of a generic "checks failed".
-          local reason = nil
-          if type(verified) == "table" and is_non_empty(verified.error) then
-            reason = verified.error
-          elseif is_non_empty(verify_err) then
-            reason = verify_err
-          else
-            reason = "checks failed"
+          -- instead of a generic "checks failed". An older checks module (or a
+          -- verify that raised before producing a result) has no relayable
+          -- error: the runtime writes the report here and builds the
+          -- "checks failed" wording the deploy guard and recover.classify know.
+          local result = type(verified) == "table" and verified or { ok = false }
+          local relayed = is_non_empty(result.error) and result.error or nil
+          if not relayed and is_non_empty(verify_err) then
+            relayed = verify_err
           end
           if not rerun_ran then
             -- The verdict itself is unavailable: name that, so the retry's
             -- message never claims a red the code was blamed for and the
             -- operator can see the worktree was preserved.
-            reason = reason .. " (the checks re-run returned no verdict: the red is"
+            local note = " (the checks re-run returned no verdict: the red is"
               .. " unconfirmed and the worktree was left as committed, no rollback)"
+            relayed = (relayed or "checks failed") .. note
+          end
+          local report_path, report_err = write_checks_report(paths.root, task_id, result)
+          local fields = red_checks_failure("checks failed", result, report_path, report_err, {
+            journal = fs.joinpath(paths.root, "state.jsonl"),
+            runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+          })
+          local error_text = relayed
+          if is_non_empty(report_path) then
+            if error_text then
+              error_text = error_text .. "\nread the checks report at " .. report_path
+            else
+              error_text = fields.error
+            end
+          elseif not error_text then
+            error_text = fields.error
           end
           return nil, {
             ok = false,
             phase = "verify",
-            error = reason,
-            checks_report = type(verified) == "table" and verified.report_path or nil,
+            error = error_text,
+            checks_report = is_non_empty(report_path) and report_path or nil,
+            -- A relayed verdict already carries the command's diagnosis in its
+            -- own message; only the generic fallback needs the typed fields.
+            diagnosis = (not relayed) and fields.diagnosis or nil,
             impl = impl,
-            report_path = type(verified) == "table" and verified.report_path or nil,
+            report_path = is_non_empty(report_path) and report_path or nil,
           }
         end
       end
