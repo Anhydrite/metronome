@@ -590,8 +590,13 @@ local PROSE_LEADERS = {
 --   `pytest must succeed`, `make it work`).
 -- * WEAK words are determiners, prepositions and conjugations. Real programs
 --   take them as plain arguments all the time (`make all test`,
---   `grep the src`, `echo the result`), so they only make prose in pairs
---   (`make sure the build passes`, `eslint --fix all of the files`).
+--   `grep the src`, `echo the result`), so they never make prose on their own:
+--   a single stop-word, or several as plain arguments of a longer real
+--   invocation (`make all of install`), stays a command.
+-- * PREDICATE words are verbs/copulas of a sentence (`sure`, `passes`,
+--   `works`). Combined with another grammatical word they betray prose
+--   (`make sure the build passes`) while staying legal as a lone argument
+--   (`grep sure file`).
 local PROSE_STRONG = {
   ["it"] = true, ["we"] = true, ["you"] = true, ["they"] = true,
   ["he"] = true, ["she"] = true, ["this"] = true, ["that"] = true,
@@ -610,14 +615,21 @@ local PROSE_WEAK = {
   ["to"] = true, ["in"] = true, ["on"] = true, ["at"] = true,
   ["for"] = true, ["with"] = true, ["from"] = true, ["by"] = true,
   ["as"] = true, ["when"] = true, ["if"] = true, ["then"] = true,
-  ["there"] = true, ["sure"] = true, ["ensure"] = true,
-  ["verify"] = true, ["passes"] = true, ["starts"] = true,
-  ["works"] = true, ["exists"] = true,
+  ["there"] = true,
   ["le"] = true, ["la"] = true, ["les"] = true, ["des"] = true,
   ["du"] = true, ["ce"] = true, ["cette"] = true, ["ces"] = true,
   ["et"] = true, ["ou"] = true, ["ne"] = true, ["pas"] = true,
   ["pour"] = true, ["dans"] = true, ["sur"] = true, ["avec"] = true,
   ["sans"] = true, ["quand"] = true, ["si"] = true, ["alors"] = true,
+}
+
+-- Sentence verbs/copulas. A bare argument may legitimately be one of them
+-- (`grep sure file`), so one alone never makes prose; paired with a weak word
+-- or another predicate it does (`make sure the build passes`).
+local PROSE_PREDICATES = {
+  ["sure"] = true, ["ensure"] = true, ["verify"] = true,
+  ["passes"] = true, ["starts"] = true, ["works"] = true,
+  ["exists"] = true, ["succeeds"] = true, ["fails"] = true,
 }
 
 -- English/French verbs that open a sentence, never a program call. A run that
@@ -669,9 +681,15 @@ end
 -- True when the command reads like a sentence rather than a program call: a
 -- run of bare words where the word right after the program is grammatical
 -- ("run the tests", "server must start", "make sure the build passes"), or a
--- run holding two grammatical words. A run is reset by any non-bare token, so
--- trailing sentence marks and paths (`go test ./...`, `pytest .`) never make a
--- command prose on their own.
+-- run made mostly of grammatical words. A run is reset by any non-bare token,
+-- so trailing sentence marks and paths (`go test ./...`, `pytest .`) never
+-- make a command prose on their own.
+--
+-- The judgement is deliberately conservative: a grammatical word used as a
+-- plain argument of a longer real invocation (`make all test`, `grep the src`,
+-- `echo the result`, `echo all of the args`) is a command, not prose. A
+-- false refusal parks a valid sheet in qualifying, which is worse than letting
+-- a rare sentence through.
 local function looks_like_prose(words, program_index)
   if not program_index then
     return false
@@ -691,12 +709,12 @@ local function looks_like_prose(words, program_index)
   if #run > 0 then
     runs[#runs + 1] = run
   end
-  for _, words_run in ipairs(runs) do
+  for index, words_run in ipairs(runs) do
     -- A two-word run is program + argument (`make all`, `echo on`,
     -- `git branch all`), never a sentence: many programs take a bare word
     -- that happens to be grammatical. Only a longer run can be a sentence.
     if #words_run >= 3 then
-      local strong, weak = 0, 0
+      local strong, weak, predicate = 0, 0, 0
       for _, word in ipairs(words_run) do
         local lower = word:lower()
         -- A shell keyword is syntax, not grammar: it proves the segment is a
@@ -705,23 +723,41 @@ local function looks_like_prose(words, program_index)
         if not SHELL_KEYWORDS[lower] then
           if PROSE_STRONG[lower] then
             strong = strong + 1
+          elseif PROSE_PREDICATES[lower] then
+            predicate = predicate + 1
           elseif PROSE_WEAK[lower] then
             weak = weak + 1
           end
         end
       end
       -- A pronoun or a modal has no place as a bare argument of a real
-      -- invocation; two determiners/prepositions together read as a sentence.
-      if strong > 0 or weak >= 2 then
+      -- invocation, whatever the run.
+      if strong > 0 then
         return true
       end
-      -- Sentence shape: a verb-like opener followed by a determiner
-      -- (`run the tests`, `start the server`). A real program followed by a
-      -- determiner is not in the verb set (`grep the src`, `echo the result`),
-      -- so a legitimate check is never refused on that shape alone.
-      local opener = words_run[1]:lower()
-      local next_word = words_run[2]:lower()
-      if PROSE_VERBS[opener] and PROSE_DETERMINERS[next_word] then
+      -- A predicate reads as prose only when another grammatical word backs
+      -- it up: `make sure the build passes` (sure + passes + the) is a
+      -- sentence, `grep sure file` (sure alone) is a real search.
+      if predicate >= 2 or (predicate >= 1 and weak >= 1) then
+        return true
+      end
+      if index == 1 then
+        -- The run holding the program word: open it like a sentence
+        -- (`all tests pass`, `run the tests`). A real program followed by a
+        -- determiner is not in the verb set (`grep the src`, `echo the
+        -- result`), so a legitimate check is never refused on that alone.
+        local opener = words_run[1]:lower()
+        local next_word = words_run[2]:lower()
+        if PROSE_DETERMINERS[opener] then
+          return true
+        end
+        if PROSE_VERBS[opener] and PROSE_DETERMINERS[next_word] then
+          return true
+        end
+      elseif weak >= 3 then
+        -- A later run only follows a flag, a path or an assignment, so one or
+        -- two grammatical arguments are a real invocation (`grep -rn all of`);
+        -- a long run of them is a sentence (`eslint --fix all of the files`).
         return true
       end
     end

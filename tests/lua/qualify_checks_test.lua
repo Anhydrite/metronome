@@ -88,8 +88,12 @@ return function()
     -- argument, not a sentence: these must never be refused as prose.
     { "make all test", "a grammatical make target followed by another target" },
     { "make all install", "two grammatical make targets" },
+    { "make all of install", "several grammatical words as plain make targets" },
     { "grep the src", "a three-word grep for a grammatical pattern" },
     { "echo the result", "an echo of a grammatical word" },
+    { "grep in the src", "a preposition and article as grep arguments" },
+    { "echo all of the args", "a run of determiners as plain echo arguments" },
+    { "grep sure file", "a predicate word used as a lone pattern" },
     -- A program name may start with a digit or be a variable expansion: both
     -- are executable shapes, not prose.
     { "7z x file.7z", "a program name starting with a digit" },
@@ -262,6 +266,38 @@ return function()
     "an executable composition is not quarantined")
   eq(composed and composed.tasks[1] and composed.tasks[1].checks[1], "[ -f deploy.md ]",
     "the composition is kept unchanged")
+
+  -- The reviewer's false-positive cases must never quarantine a real sheet:
+  -- a grammatical word as a bare argument of a longer invocation (`make all
+  -- test`, `grep the src`, `echo the result`) is an argument, and a program
+  -- name starting with a digit is executable. normalize must keep the sheet as
+  -- is, not park it in qualifying.
+  local reviewer_checks = {
+    "make all test",
+    "make all install",
+    "grep the src",
+    "echo the result",
+    "7z x file.7z",
+    "2to3 -w .",
+  }
+  local accepted, acerr = q.normalize({
+    tasks = {
+      {
+        title = "reviewer cases",
+        intent = "run the build",
+        files = { "Makefile" },
+        checks = reviewer_checks,
+      },
+    },
+  })
+  eq(acerr, nil, "normalize accepts the reviewer's legitimate commands")
+  local accepted_task = accepted and accepted.tasks[1]
+  eq(accepted_task and accepted_task.quarantine, nil,
+    "a grammatical argument of a longer command does not quarantine the sheet")
+  for i, check in ipairs(reviewer_checks) do
+    eq(accepted_task and accepted_task.checks[i], check,
+      "the legitimate check is kept unchanged: " .. check)
+  end
 
   -- Prose hidden in a second segment quarantines the sheet and is cited
   -- verbatim, exactly like prose in the first segment.
