@@ -1556,8 +1556,27 @@ function M.new(deps)
       end
       checks_result = cres
     end
+    -- The report is the durable half of the verdict: write it on green AND on
+    -- red, before the deploy guard reads it. A red post-merge run returns after
+    -- the write, so its error can name the file a human will read.
+    local checks_report_path = nil
     if checks_result and type(deps.checks.write_report) == "function" then
-      deps.checks.write_report(paths.root, task_id, checks_result)
+      checks_report_path = deps.checks.write_report(paths.root, task_id, checks_result)
+    end
+    if checks_result and checks_result.ok == false then
+      local reason = "post-merge checks failed"
+      if is_non_empty(checks_result.error) then
+        reason = checks_result.error
+      end
+      if is_non_empty(checks_report_path) then
+        reason = reason .. "\nreport: " .. checks_report_path
+      end
+      return {
+        ok = false,
+        error = reason,
+        checks = checks_result,
+        report_path = checks_report_path,
+      }
     end
 
     if cfg.deploy and cfg.deploy.auto_deploy then
@@ -2051,37 +2070,188 @@ function M.new(deps)
       end
 
       local checks = task.checks or cfg.checks.default
-      local verified = deps.checks.verify({
+      local timeout_ms = (cfg.checks.timeout_secs or 600) * 1000
+      local verified, verify_err = deps.checks.verify({
         checks = checks,
         worktree = worktree,
-        timeout_ms = (cfg.checks.timeout_secs or 600) * 1000,
+        timeout_ms = timeout_ms,
         rollback = false,
         -- Scope the checks' XDG_STATE_HOME to this task: parallel tasks must
         -- not share the state their checks write to.
         root = paths.root,
         task_id = task_id,
       })
-      if not verified or not verified.ok then
-        -- The report is written for a red verdict too, and before the failure:
-        -- the message sends the operator to a path that must already exist. A
-        -- result with no `ok` at all is red, and `error` becomes its cause.
-        local result = type(verified) == "table" and verified
-          or { ok = false, error = "checks failed" }
-        local report_path, report_err = write_checks_report(paths.root, task_id, result)
-        local fields = red_checks_failure("checks failed", result, report_path, report_err, {
-          journal = fs.joinpath(paths.root, "state.jsonl"),
-          runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+      -- A red gate is repaired the way the operator described it: the checks are
+      -- re-run exactly once in a separate, freshly scoped environment against
+      -- the SAME edited tree. A red that was flaky or caused by a concurrent
+      -- run goes green on that state, and no model turn is spent on a false
+      -- red. The worktree is rolled back to the last checkpoint only once the
+      -- red is confirmed, immediately before the implementer is relaunched with
+      -- the checks report as feedback: rolling back first would re-run the
+      -- checks on the pre-turn tree, silently discard the turn's commit and
+      -- mask the real diagnosis. Never a re-run loop, never a model turn on a
+      -- transient false red.
+      local function rollback_to_checkpoint()
+        if type(deps.checks.rollback) ~= "function" then
+          return nil
+        end
+        local ok, rolled = pcall(deps.checks.rollback, {
+          git = deps.git,
+          state = deps.state,
+          root = paths.root,
+          task_id = task_id,
+          worktree = worktree,
         })
-        return nil, {
-          ok = false,
-          phase = "verify",
-          error = fields.error,
-          checks_report = fields.checks_report,
-          diagnosis = fields.diagnosis,
-          impl = impl,
-        }
+        if not ok or type(rolled) ~= "table" or rolled.ok ~= true then
+          return nil
+        end
+        return rolled
       end
-      deps.checks.write_report(paths.root, task_id, verified, {})
+      local function rerun_checks_once()
+        if type(deps.checks.verify) ~= "function" or type(verified) ~= "table" then
+          return nil
+        end
+        local isolated = {
+          checks = checks,
+          worktree = worktree,
+          timeout_ms = timeout_ms,
+          rollback = false,
+          -- The whole point of the alternate root is to scope the checks'
+          -- XDG_STATE_HOME away from the other tasks: it must be per task, or
+          -- two concurrent re-runs share the very state home they isolate.
+          root = fs.joinpath(paths.runs, "checks-rerun", tostring(task_id)),
+          task_id = task_id,
+        }
+        local ok, again = pcall(deps.checks.verify, isolated)
+        if not ok or type(again) ~= "table" then
+          return nil
+        end
+        return again
+      end
+      if not verified or not verified.ok then
+        -- The isolated re-run runs against the same (edited) tree that just
+        -- failed: only that can tell a genuine flake from a real red.
+        local rerun = rerun_checks_once()
+        local rerun_ran = type(rerun) == "table"
+        local rerun_green = rerun_ran and rerun.ok == true
+        -- A red is *confirmed* only when the re-run really ran and stayed red.
+        -- A nil re-run (checks.verify raised, or the first verify never
+        -- returned a result: a mkdir failure, an invalid check entry, a job
+        -- start error) proves nothing about the code, so it must never take
+        -- the destructive path: rolling back on it would hard-reset the
+        -- branch and discard the implementer's already-committed turn on a
+        -- non-check incident. The worktree is left untouched then.
+        local rerun_red = rerun_ran and rerun.ok == false
+        -- A confirmed red is rolled back to the checkpoint right before the
+        -- implementer is relaunched, so the task stays relaunchable from a
+        -- clean state. A green re-run keeps the turn's commit: nothing to undo.
+        local rolled = nil
+        if rerun_red then
+          rolled = rollback_to_checkpoint()
+        end
+        if type(deps.state.append) == "function" then
+          local where = type(rolled) == "table" and is_non_empty(rolled.checkpoint)
+            and ("rolled back to the checkpoint " .. tostring(rolled.checkpoint))
+            or "the checkpoint rollback was not available"
+          local text
+          if rerun_green then
+            text = "checks re-run once in a separate environment against the edited tree: green, the red was a false one (flaky or concurrency), continuing"
+          elseif rerun_red then
+            text = "checks re-run once in a separate environment against the edited tree: still red, "
+              .. where .. ", the implementer is relaunched with the report"
+          else
+            -- The incident left no red behind and undid nothing: say so, so an
+            -- external verifier never reads a silent gap as a clean rollback.
+            text = "checks infrastructure error: the isolated re-run returned no verdict, "
+              .. "the red is unconfirmed and the worktree was left as committed (no rollback), "
+              .. "the task is retried"
+          end
+          -- `state.append` refuses a note by returning `nil, err` without
+          -- raising: the pcall status alone would hide a refused trace.
+          local appended_ok, appended, append_err = pcall(deps.state.append, paths.root, {
+            kind = "note",
+            task_id = task_id,
+            text = text,
+          })
+          if not appended_ok or appended == nil then
+            log(paths, "task " .. tostring(task_id)
+              .. ": cannot journal the checks re-run verdict: "
+              .. tostring(appended_ok and append_err or appended))
+          end
+        end
+        if rerun_green then
+          -- The declarative half of the verdict is the report the deploy guard
+          -- and the reviewer read: paths.root/checks/<task>.json. The isolated
+          -- re-run wrote its own report under its alternate root, so that file
+          -- still holds the earlier red payload. Rewrite the canonical one
+          -- green here, or the deploy of a task that is in fact green is
+          -- refused and the reviewer's evidence contradicts the verdict.
+          verified = rerun
+          verified.report_path = nil
+          if type(deps.checks.write_report) == "function" then
+            local canonical = deps.checks.write_report(paths.root, task_id, rerun, {})
+            if is_non_empty(canonical) then
+              verified.report_path = canonical
+            end
+          end
+          log(paths, "task " .. tostring(task_id)
+            .. ": checks were red once, green on an isolated re-run: continuing")
+        else
+          -- checks.verify writes the report itself and builds an error that
+          -- names the written path, the failing command and its output: relay
+          -- it verbatim, so the journal and the retry carry the diagnosis
+          -- instead of a generic "checks failed". An older checks module (or a
+          -- verify that raised before producing a result) has no relayable
+          -- error: the runtime writes the report here and builds the
+          -- "checks failed" wording the deploy guard and recover.classify know.
+          local result = type(verified) == "table" and verified or { ok = false }
+          local relayed = is_non_empty(result.error) and result.error or nil
+          if not relayed and is_non_empty(verify_err) then
+            relayed = verify_err
+          end
+          if not rerun_ran then
+            -- The verdict itself is unavailable: name that, so the retry's
+            -- message never claims a red the code was blamed for and the
+            -- operator can see the worktree was preserved.
+            local note = " (the checks re-run returned no verdict: the red is"
+              .. " unconfirmed and the worktree was left as committed, no rollback)"
+            relayed = (relayed or "checks failed") .. note
+          end
+          local report_path, report_err = write_checks_report(paths.root, task_id, result)
+          local fields = red_checks_failure("checks failed", result, report_path, report_err, {
+            journal = fs.joinpath(paths.root, "state.jsonl"),
+            runs = paths.runs and fs.joinpath(paths.runs, task_id) or nil,
+          })
+          local error_text = relayed
+          if is_non_empty(report_path) then
+            if error_text then
+              error_text = error_text .. "\nread the checks report at " .. report_path
+            else
+              error_text = fields.error
+            end
+          elseif not error_text then
+            error_text = fields.error
+          end
+          return nil, {
+            ok = false,
+            phase = "verify",
+            error = error_text,
+            checks_report = is_non_empty(report_path) and report_path or nil,
+            -- A relayed verdict already carries the command's diagnosis in its
+            -- own message; only the generic fallback needs the typed fields.
+            diagnosis = (not relayed) and fields.diagnosis or nil,
+            impl = impl,
+            report_path = is_non_empty(report_path) and report_path or nil,
+          }
+        end
+      end
+      -- A checks module from an older caller may not write the report itself:
+      -- keep the green write so the deploy guard always finds the file. The real
+      -- checks.verify returns report_path, so its own write is not duplicated.
+      if type(deps.checks.write_report) == "function"
+        and not (type(verified) == "table" and is_non_empty(verified.report_path)) then
+        deps.checks.write_report(paths.root, task_id, verified, {})
+      end
 
       -- The worktree is cut from origin/<base>, so the diff must be read
       -- against the same ref, refreshed by the rebase above. The local base
@@ -2114,6 +2284,18 @@ function M.new(deps)
     if type(task.review) == "table" and type(task.review.findings) == "table"
       and #task.review.findings > 0 then
       initial_feedback = task.review.findings
+    end
+    -- A retry after a red check is the same idea: the implementer must fix the
+    -- code, not re-run the same red gate blind. The persisted message names the
+    -- failing command, its output and the report actually written, so it is a
+    -- complete work list. Never a loop of bare re-runs: one implementer turn per
+    -- bounded attempt, and only after the isolated re-run confirmed the red.
+    if initial_feedback == nil and type(task.failure) == "table"
+      and task.failure.cause == "checks_failed" then
+      initial_feedback = { {
+        severity = "blocking",
+        message = tostring(task.failure.message or "the checks are red"),
+      } }
     end
 
     -- A merge conflict is repaired here, not by relaunching the merge: a
@@ -2766,8 +2948,15 @@ function M.new(deps)
 
   -- The retry bounds for this project: the optional `[recover]` section first,
   -- recover's defaults otherwise. `auto_retry = false` keeps the escalation to
-  -- a human even for a transient cause, for a project that does not want the
+  -- a human even for an automatic cause, for a project that does not want the
   -- scheduler spending a budget on a durably broken environment.
+  --
+  -- The one recovery policy the scheduler runs: every cause but the terminal
+  -- ones is retried with a backoff while its budget is not spent (a red check, a
+  -- conflict and an unknown included — their retry re-runs the step that repairs
+  -- them), and only a spent budget escalates, with the cause, the remedy and the
+  -- attempts/max count. There is no other variant, so the options carry no
+  -- "unified" flag: `recover.decide` and `recover.policy` are the same decision.
   recover_opts = function(cfg)
     local section = type(cfg) == "table" and type(cfg.recover) == "table" and cfg.recover or nil
     local out = {}
@@ -2835,7 +3024,9 @@ function M.new(deps)
         -- runtime's decision may differ (project bounds, `auto_retry = false`),
         -- so name what will really happen when the two disagree.
         if type(decision.action) == "string" then
-          local eff_ok, eff = pcall(recover.decide, failure)
+          local eff_ok, eff = pcall(function()
+            return recover.policy(failure)
+          end)
           if eff_ok and type(eff) == "table" and eff.action ~= decision.action then
             local effective = decision.action == "auto_retry"
               and "automatic retry" or decision.action
@@ -2892,12 +3083,18 @@ function M.new(deps)
     failure.remediable = diagnosis.remediable ~= false
     local recover = recover_module()
     local at = tonumber(failure.at) or os.time()
-    if failure.transient then
+    -- A cause the unified policy retries gets its backoff deadline: a transient
+    -- one, and a repairable one (a red check, a conflict, an unknown) whose
+    -- retry re-runs the step that repairs it. A terminal cause schedules
+    -- nothing — only a human can unblock it.
+    local automatic = failure.transient
+      or (recover and type(recover.automatic) == "function"
+        and recover.automatic(failure.cause))
+    if automatic then
       local backoff = recover and type(recover.backoff_secs) == "function"
         and recover.backoff_secs(failure.attempts, opts) or 0
       failure.next_retry_at = at + backoff
     else
-      -- A permanent cause schedules nothing: only a human can unblock it.
       failure.next_retry_at = at
     end
     return failure
@@ -4460,7 +4657,9 @@ function M.new(deps)
       end
     end
     local decision
-    if recover and type(recover.decide) == "function" then
+    if recover and type(recover.policy) == "function" then
+      decision = recover.policy(failure, ropts)
+    elseif recover and type(recover.decide) == "function" then
       decision = recover.decide(failure, ropts)
     end
     if type(decision) ~= "table" then
@@ -4570,6 +4769,12 @@ function M.new(deps)
   -- Enqueue one bounded re-dispatch of a task that failed transiently. The
   -- backoff comes from the policy; the retry itself is a plain scheduler job,
   -- so `run_pending` spawns it like any other dispatch and never blocks on it.
+  --
+  -- Every automatic retry is journaled before it is scheduled, in one machine
+  -- readable note naming the task, the typed cause, the attempt number and the
+  -- delay: the runtime.log line alone would not survive a reload, and an
+  -- external verifier has to be able to prove a failed task was really retried
+  -- instead of inferring it from a silent gap.
   schedule_retry = function(opts, paths, cfg, runner, session, task_id, failure, decision)
     local delay = tonumber(decision.delay_secs) or 0
     local phase = (type(failure) == "table" and failure.phase)
@@ -4579,6 +4784,26 @@ function M.new(deps)
     local attempt = tonumber(type(failure) == "table" and failure.attempts) or 1
     retry_attempts[task_id] = attempt
     local cause = tostring(type(failure) == "table" and failure.cause or "transient")
+    if type(deps.state.append) == "function" then
+      -- `state.append` signals a refused note by returning `nil, err` without
+      -- raising: the pcall status alone would report a refused note as
+      -- journaled and leave the retry trace missing. Inspect the returned
+      -- state, exactly like the pipeline's `journal_note`, so an external
+      -- verifier's "the retry was attempted" trace is trustworthy.
+      local appended_ok, appended, append_err = pcall(deps.state.append, paths.root, {
+        kind = "note",
+        task_id = task_id,
+        text = string.format(
+          "automatic retry: cause=%s attempt=%d/%d delay=%ds phase=%s",
+          cause, attempt, tonumber(type(decision) == "table" and decision.max_attempts) or 0,
+          math.floor(delay), tostring(phase)),
+      })
+      if not appended_ok or appended == nil then
+        log(paths, "automatic retry of " .. tostring(task_id)
+          .. " could not be journaled: "
+          .. tostring(appended_ok and append_err or appended))
+      end
+    end
     local function job()
       -- One dispatch per failure: if a human retry, a `/reload` resume or an
       -- earlier scheduled job already moved the task back to `running`, this
@@ -4639,6 +4864,32 @@ function M.new(deps)
       -- The marker carries no `cancel`: it only proves the task is live.
       local marker = { automatic_retry = true }
       task_handles[task_id] = marker
+      -- A review escalation's remedy is a fresh review round budget, exactly
+      -- like a human relaunch: retrying the same attempt with the counter
+      -- already spent would escalate again on its very first round, spending
+      -- every attempt of the budget on an empty loop. `recover` owns the reset,
+      -- so the automatic and the human retry grant it in the same words, and
+      -- the reset lands before the task crosses to `running` (the next review
+      -- must compute round 1, not round 4).
+      if cause == "review_escalated" then
+        local rec = recover_module()
+        if rec and type(rec.review_budget_reset) == "function" then
+          local loaded_now = deps.state.load(paths.root)
+          local review_task = loaded_now and loaded_now.tasks and loaded_now.tasks[task_id]
+          local reset_ok, reset = pcall(rec.review_budget_reset, review_task)
+          if reset_ok and type(reset) == "table" then
+            pcall(deps.state.set_fields, paths.root, task_id, { review = reset.review })
+            if type(deps.state.append) == "function" then
+              pcall(deps.state.append, paths.root, {
+                kind = "note",
+                task_id = task_id,
+                text = reset.note,
+              })
+            end
+            log(paths, "task " .. tostring(task_id) .. ": " .. tostring(reset.note))
+          end
+        end
+      end
       -- The legal `failed -> running` edge is the resume: it also settles the
       -- attempt deadline so the next failure counts from this attempt. The
       -- dispatch also clears any residual wait atomically with the move.
@@ -5394,7 +5645,12 @@ function M.new(deps)
     end
     local recover = recover_module()
     local decision
-    if recover and type(recover.decide) == "function" then
+    if recover and type(recover.policy) == "function" then
+      local ok, decided = pcall(recover.policy, failure, opts)
+      if ok and type(decided) == "table" then
+        decision = decided
+      end
+    elseif recover and type(recover.decide) == "function" then
       local ok, decided = pcall(recover.decide, failure, opts)
       if ok and type(decided) == "table" then
         decision = decided
@@ -5402,7 +5658,7 @@ function M.new(deps)
     end
     local action = decision and decision.action
       or (failure.transient and "auto_retry" or "human")
-    -- `auto_retry = false` is the project saying a transient cause still needs
+    -- `auto_retry = false` is the project saying an automatic cause still needs
     -- a human; report that, not a retry the scheduler will not perform.
     if action == "auto_retry" and opts.auto_retry == false then
       action = "human"

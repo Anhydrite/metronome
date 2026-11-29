@@ -775,6 +775,9 @@ return function()
   local coalesce_calls = 0
   local coalesced = deploy.drain(drain_opts({
     confirmed = true,
+    -- The coalescing of the *flag* is what this case asserts; the follow-up
+    -- being carried by the same call is covered by deploy_cleanup_test.
+    follow_up = false,
     resolve = function(pending)
       if pending.base == "coalesce-1" then
         return id_coalesce

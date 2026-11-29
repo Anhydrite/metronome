@@ -15,6 +15,8 @@ local WORKTREES = maki.uv.os_getenv("E2E_WORKTREES")
 local RUNS = maki.uv.os_getenv("E2E_RUNS")
 local CONFIG_PATH = maki.uv.os_getenv("E2E_CONFIG")
 local RESULT = maki.uv.os_getenv("E2E_RESULT")
+local PORT = tonumber(maki.uv.os_getenv("E2E_PORT") or "")
+local NEG_STATE = maki.uv.os_getenv("E2E_NEG_STATE")
 
 local state = load_module("state")
 local git = load_module("git")
@@ -30,6 +32,7 @@ local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
 local fence = load_module("fence")
+local recover = load_module("recover")
 
 local out = {}
 local failed = false
@@ -154,6 +157,50 @@ check(#dispatched == 1, "scheduler: the task is dispatched")
 local main_id = tick.started[1] and tick.started[1].id
 check(main_id ~= nil, "scheduler: the task has an id")
 
+-- Transient failure + automatic retry ----------------------------------------
+--
+-- The autonomy proof needs a failure that the pipeline repairs on its own, not
+-- a human. A network failure is classified transient, so the recovery policy
+-- plans a bounded retry; the scheduler must select the task again, move it back
+-- to `running` through the legal `failed -> running` edge and leave the
+-- machine-readable `automatic retry:` note an external verifier reads.
+if main_id then
+  local now = os.time()
+  local failure = recover.record(
+    "fatal: unable to access 'https://example/e2e': connection reset by peer",
+    nil, { phase = "implement", now = now, max_attempts = 3 })
+  check(failure.cause == "network", "retry: the injected failure is transient", failure.cause)
+
+  local failed_task, fail_err = state.transition(STATE_ROOT, main_id, "failed", {
+    phase = "implement",
+    failure = failure,
+    reason = failure.message,
+  })
+  check(failed_task ~= nil, "retry: the transient failure is journaled", fail_err)
+
+  local restart = pipeline.tick({
+    state = state,
+    root = STATE_ROOT,
+    max_parallel = 1,
+    stall = false,
+    apply = true,
+    max_attempts = 3,
+    now = failure.next_retry_at or now,
+    dispatch = function() end,
+  })
+  check(restart.ok, "retry: the scheduler tick survives the failure", restart.error)
+  check(#restart.retrying >= 1, "retry: the failed task is a retry candidate", #restart.retrying)
+  check(state.load(STATE_ROOT).tasks[main_id].status == "running",
+    "retry: the failed task runs again without a human")
+
+  local journal = read(maki.fs.joinpath(STATE_ROOT, "state.jsonl")) or ""
+  -- Match the exact prefix the guard accepts, not a loose substring: a note
+  -- worded `task <id>: automatic retry …` would satisfy a bare `automatic
+  -- retry:` search and silently disable the guard's detection.
+  check(journal:find("automatic retry: cause=", 1, true) ~= nil,
+    "retry: the journal records the automatic retry")
+end
+
 -- Implementation -------------------------------------------------------------
 
 local impl, worktree, branch = nil, nil, nil
@@ -207,7 +254,9 @@ if main_id and worktree then
   check(verified ~= nil and verified.ok, "checks: the declared check passes",
     verified and verified.error)
   if verified then
-    checks.write_report(STATE_ROOT, main_id, verified, {})
+    local report = checks.write_report(STATE_ROOT, main_id, verified, {})
+    check(report ~= nil, "checks: the report is written on this run", report)
+    check(report ~= nil and read(report) ~= nil, "checks: the report file exists")
   end
 end
 
@@ -298,7 +347,11 @@ if main_id and worktree then
 end
 
 -- Deploy ---------------------------------------------------------------------
-
+--
+-- The plan carries a real `sh` block that starts a server on the port it
+-- declares. `script = true` runs those commands for real (no model), so the
+-- deploy paths this proof is about — a child process launched, a port bound,
+-- then the systematic cleanup — are actually traversed rather than narrated.
 if main_id then
   local deployed = deploy.run({
     task = main_id,
@@ -306,18 +359,52 @@ if main_id then
     state = state,
     repo = REPO,
     plan_path = maki.fs.joinpath(REPO, "deploy.md"),
-    runner = function()
-      return { ok = true, text = "deployed" }
-    end,
+    script = true,
     confirm = false,
     confirmed = true,
     session_opts = SESSION,
     state_root = RUNS,
     ctx = "e2e",
     checks = checks,
+    timeout_ms = 60000,
   })
   check(deployed.ok, "deploy: the plan runs", deployed.error)
   check(state.load(STATE_ROOT).tasks[main_id].status == "deployed", "deploy: the task is deployed")
+  local after = state.load(STATE_ROOT)
+  check(after.deploy == nil or after.deploy.lock == nil,
+    "deploy: no deploy lock is left held after the run")
+
+  -- The cleanup must prove it dealt with what the plan spawned: the process
+  -- group it recorded and the port the server bound.
+  local cleanup = deployed.cleanup
+  check(type(cleanup) == "table", "deploy: the cleanup summary is returned")
+  if type(cleanup) == "table" then
+    check(cleanup.ok == true, "deploy: the cleanup reported no error", cleanup.text)
+    local released = false
+    for _, port in ipairs(type(cleanup.ports) == "table" and cleanup.ports or {}) do
+      if PORT ~= nil and tonumber(port) == PORT then
+        released = true
+      end
+    end
+    check(released, "deploy: the spawned server's port was released", cleanup.text)
+    check(#(type(cleanup.processes) == "table" and cleanup.processes or {}) >= 1,
+      "deploy: the spawned process group was killed", cleanup.text)
+  end
+  if deployed.log then
+    local log_text = read(deployed.log) or ""
+    check(log_text:find("## Cleanup", 1, true) ~= nil,
+      "deploy: the log records the cleanup summary")
+    if PORT ~= nil then
+      check(log_text:find("ports: " .. tostring(PORT), 1, true) ~= nil,
+        "deploy: the log names the released port", log_text)
+    end
+  end
+end
+
+-- Worktree cleanup: a run that leaves a checkout behind has not finished.
+if main_id and worktree and maki.fs.metadata(worktree) then
+  local removed, remove_err = git.worktree_remove(REPO, worktree, { force = true })
+  check(removed, "cleanup: the task worktree is removed", remove_err)
 end
 
 -- Protected paths ------------------------------------------------------------
@@ -361,6 +448,45 @@ if created then
       "protected: the change is blocking", guarded and guarded.error)
     check(state.load(STATE_ROOT).tasks[protected_id].status == "changes_requested",
       "protected: the task is sent back")
+    if maki.fs.metadata(pwt) then
+      local removed, remove_err = git.worktree_remove(REPO, pwt, { force = true })
+      check(removed, "cleanup: the protected task worktree is removed", remove_err)
+    end
+  end
+end
+
+-- Retry proof on real produced data ------------------------------------------
+--
+-- The main scenario recovers on its own, so its journal is clean and the guard
+-- would only exercise its all-pass mode. Drive the real state module to
+-- journal a task that ends `failed` with a terminal cause (credentials), which
+-- no automatic retry can clear: the guard must turn red on that journal and
+-- name the task. This is the failing verdict, proven against produced data.
+if NEG_STATE then
+  local unrecovered_id = "T-20261114-e900"
+  local neg_created, neg_create_err = state.create(NEG_STATE, {
+    id = unrecovered_id,
+    title = "Unrecoverable credentials failure",
+    status = "running",
+    files = { "notes.md" },
+    checks = { "true" },
+  })
+  check(neg_created ~= nil, "retry-proof: the unrecovered task is created", neg_create_err)
+
+  if neg_created then
+    local neg_failure = recover.record(
+      "fatal: Authentication failed for 'https://example/e2e'",
+      nil, { phase = "implement", now = os.time(), max_attempts = 3 })
+    check(neg_failure.cause == "auth",
+      "retry-proof: the negative failure is terminal", neg_failure.cause)
+    local neg_failed, neg_fail_err = state.transition(NEG_STATE, unrecovered_id, "failed", {
+      phase = "implement",
+      failure = neg_failure,
+      reason = neg_failure.message,
+    })
+    check(neg_failed ~= nil, "retry-proof: the unrecovered failure is journaled", neg_fail_err)
+    check(state.load(NEG_STATE).tasks[unrecovered_id].status == "failed",
+      "retry-proof: the negative task ends failed")
   end
 end
 

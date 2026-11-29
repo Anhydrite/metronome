@@ -1170,7 +1170,8 @@ return function()
     attempts = 1,
     phase = "review",
   })
-  eq(decision.action, "human", "a review escalation goes to a human, never to an automatic retry")
+  eq(decision.action, "auto_retry",
+    "a review escalation is retried automatically while its budget is not spent")
 
   -- The base directory is deliberately kept: tests/run-lua.sh validates the
   -- journal this test wrote.

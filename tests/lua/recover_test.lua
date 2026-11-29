@@ -174,8 +174,8 @@ return function()
   eq(sc.transient, false, "a structured conflict is not transient")
   eq(sc.retryable, false, "a structured conflict is not retryable")
   eq(sc.remediable, true, "a structured conflict is remediable")
-  eq(recover.decide(recover.record(structured, nil, { now = 0 })).action, "human",
-    "a structured conflict escalates to a human")
+  eq(recover.decide(recover.record(structured, nil, { now = 0 })).action, "auto_retry",
+    "a structured conflict is retried automatically, its repair is the conflict fix")
 
   -- `conflict` as the bare file table (no conflict_files field).
   local as_table = recover.classify({
@@ -319,11 +319,13 @@ return function()
   local d2 = recover.decide(f2, { now = 1000 })
   eq(d2.action, "auto_retry", "attempt 2 of 3 is still under the bound")
 
-  -- auth and unknown escalate immediately, whatever the attempt count.
+  -- auth escalates immediately, whatever the attempt count; an unknown is
+  -- retried once from the checkpoint before it escalates.
   local auth_fail = recover.record("HTTP 401 Unauthorized", nil, { now = 0 })
   eq(recover.decide(auth_fail, { now = 0 }).action, "human", "auth escalates at once")
   local unknown_fail = recover.record("something inexplicable", nil, { now = 0 })
-  eq(recover.decide(unknown_fail, { now = 0 }).action, "human", "unknown escalates at once")
+  eq(recover.decide(unknown_fail, { now = 0 }).action, "auto_retry",
+    "unknown is retried automatically under the bound")
   local benign_fail = recover.record("nothing to commit, working tree clean", nil, { now = 0 })
   eq(recover.decide(benign_fail, { now = 0 }).action, "none", "a benign diagnostic is none")
 

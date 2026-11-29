@@ -1549,6 +1549,191 @@ function M.reset_hard(worktree, sha)
   return M.head_sha(worktree)
 end
 
+-- Residue cleanup ------------------------------------------------------------
+
+-- A deploy or a repair can be interrupted between two git calls: a killed
+-- process leaves `.git/index.lock`, a conflicted rebase leaves `.git/REBASE_HEAD`
+-- and a `rebase-merge`/`rebase-apply` directory behind. Those residues wedge
+-- every later git call on the same worktree, so they are removed
+-- systematically before the next turn -- never diagnosed by hand.
+--
+-- The paths are looked up through `git rev-parse --absolute-git-dir`, because
+-- in a linked worktree `.git` is a file pointing at the real git directory.
+-- Every step is best-effort: the caller gets the list of what was cleaned, and
+-- a broken repository is reported as an `error` entry instead of a raise.
+
+local function trim_text(s)
+  return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function path_exists(path)
+  return fs.metadata(path) ~= nil
+end
+
+local function remove_path(path, recursive)
+  pcall(fs.rm, path, { recursive = recursive and true or false, force = true })
+  return not path_exists(path)
+end
+
+-- A lock file is only residue when nobody is holding it. `git` keeps the
+-- `index.lock` file descriptor open for the whole duration of the operation
+-- (add, commit, merge, rebase), so a live holder is visible to `fuser`/`lsof`;
+-- deleting a lock that a concurrent merge owns would break the very operation
+-- the scheduler is trying to finish. When no probe tool is available the file
+-- age decides, and a lock younger than LOCK_STALE_AGE_S is left alone.
+local LOCK_STALE_AGE_S = 60
+
+local function probe_holder_pids(path)
+  local pids = {}
+  local probes = {
+    { "lsof", "-t", "--", path },
+    { "fuser", path },
+  }
+  for _, argv in ipairs(probes) do
+    local result = run(argv)
+    -- Exit 127 (from the `env` prefix) means the probe tool itself is missing.
+    -- Exit 0 means it found holders; exit 1 with a clean stderr means it ran
+    -- and found none. Any other outcome (a permission error, an unexpected
+    -- exit) is not authoritative: the caller falls back to the age threshold
+    -- rather than declaring a lock stale on a failed probe.
+    if result and result.code ~= 127 then
+      local answered = result.code == 0
+        or (result.code == 1 and trim_text(result.stderr) == "")
+      if answered then
+        for value in result.stdout:gmatch("%d+") do
+          pids[#pids + 1] = tonumber(value)
+        end
+        return pids, true
+      end
+    end
+  end
+  return pids, false
+end
+
+local function file_age_s(path)
+  local result = run({ "stat", "-c", "%Y", path })
+  if not (result and result.ok) then
+    return nil
+  end
+  local mtime = tonumber(trim_text(result.stdout))
+  if not mtime then
+    return nil
+  end
+  return os.time() - mtime
+end
+
+-- (stale, why): a lock with a live holder is never stale, whatever its age.
+local function lock_is_stale(path, opts)
+  local pids, probed = probe_holder_pids(path)
+  for _, pid in ipairs(pids) do
+    if pid and pid > 0 and path_exists("/proc/" .. tostring(pid)) then
+      return false, "held by live process " .. tostring(pid)
+    end
+  end
+  if probed then
+    return true, nil
+  end
+  local age = file_age_s(path)
+  local max_age = tonumber(opts.lock_max_age_s) or LOCK_STALE_AGE_S
+  if age ~= nil and age >= max_age then
+    return true, nil
+  end
+  return false, "no live holder and lock is younger than " .. tostring(max_age) .. "s"
+end
+
+local function residue_git_dir(worktree, opts)
+  if type(opts.git_dir) == "string" and opts.git_dir ~= "" then
+    return opts.git_dir
+  end
+  local result = run({ "git", "-C", worktree, "rev-parse", "--absolute-git-dir" })
+  if result and result.ok then
+    local dir = trim_text(result.stdout)
+    if dir ~= "" then
+      return dir
+    end
+  end
+  return fs.joinpath(worktree, ".git")
+end
+
+function M.cleanup_residue(worktree, opts)
+  opts = type(opts) == "table" and opts or {}
+  local cleaned = {}
+  local skipped = {}
+  local errors = {}
+
+  local function failed(item, reason)
+    errors[#errors + 1] = item .. ": " .. tostring(reason)
+  end
+
+  local called, err = pcall(function()
+    if type(worktree) ~= "string" or worktree == "" then
+      error("cleanup_residue needs a worktree")
+    end
+
+    local git_dir = residue_git_dir(worktree, opts)
+
+    -- One of the two directories exists while a rebase is in progress. `git
+    -- rebase --abort` is asked first, because it restores the branch (and
+    -- releases whatever lock the rebase itself holds); a directory git no
+    -- longer recognises is residue and is removed directly so the worktree is
+    -- usable again either way.
+    for _, name in ipairs({ "rebase-merge", "rebase-apply" }) do
+      local rebase_dir = fs.joinpath(git_dir, name)
+      if path_exists(rebase_dir) then
+        local result = run({ "git", "-C", worktree, "rebase", "--abort" })
+        if not (result and result.ok) or path_exists(rebase_dir) then
+          if remove_path(rebase_dir, true) then
+            cleaned[#cleaned + 1] = "rebase:" .. name
+          else
+            failed("rebase:" .. name, "could not be aborted or removed")
+          end
+        else
+          cleaned[#cleaned + 1] = "rebase:" .. name
+        end
+        break
+      end
+    end
+
+    -- REBASE_HEAD is left behind by an interrupted rebase; the abort above may
+    -- already have removed it.
+    local rebase_head = fs.joinpath(git_dir, "REBASE_HEAD")
+    if path_exists(rebase_head) then
+      if remove_path(rebase_head) then
+        cleaned[#cleaned + 1] = "REBASE_HEAD"
+      else
+        failed("REBASE_HEAD", "could not be removed")
+      end
+    end
+
+    -- The index lock is only residue when no git process holds it: a lock owned
+    -- by a concurrent commit/merge in the same repository must survive.
+    local index_lock = fs.joinpath(git_dir, "index.lock")
+    if path_exists(index_lock) then
+      local stale, why = lock_is_stale(index_lock, opts)
+      if stale then
+        if remove_path(index_lock) then
+          cleaned[#cleaned + 1] = "index.lock"
+        else
+          failed("index.lock", "could not be removed")
+        end
+      else
+        skipped[#skipped + 1] = "index.lock (" .. tostring(why) .. ")"
+      end
+    end
+  end)
+
+  if not called then
+    errors[#errors + 1] = tostring(err)
+  end
+  if #errors > 0 then
+    cleaned.error = table.concat(errors, "; ")
+  end
+  if #skipped > 0 then
+    cleaned.skipped = skipped
+  end
+  return cleaned
+end
+
 -- The conflict markers git leaves in an unmerged file: a hunk starts at
 -- `<<<<<<<` and closes at `>>>>>>>`. Reading the file is the only way to show
 -- the caller the exact lines the repair must decide between; `git diff` on an
@@ -1763,12 +1948,78 @@ function M.push(worktree, branch, opts)
   return true
 end
 
+-- Split git's NUL-separated `--name-status -z` stream into tokens. Paths may
+-- contain spaces, tabs or quotes, so a NUL is the only safe separator; a line
+-- parser would misread a rename whose paths happen to look like a status line.
+local function split_nul(text)
+  local tokens = {}
+  local start = 1
+  while true do
+    local at = text:find("\0", start, true)
+    if not at then
+      if start <= #text then
+        tokens[#tokens + 1] = text:sub(start)
+      end
+      return tokens
+    end
+    tokens[#tokens + 1] = text:sub(start, at - 1)
+    start = at + 1
+  end
+end
+
+-- The status letter(s) of one `--name-status` record, e.g. "M", "D", "R100".
+local function status_kind(status)
+  return tostring(status):sub(1, 1)
+end
+
+-- Parse `--name-status -z` output into records.
+--
+-- A rename/copy record carries the source then the destination; every other
+-- record carries a single path. The record keeps the raw status ("R100") so a
+-- caller can quote exactly what git observed.
+local function parse_name_status(text)
+  local tokens = split_nul(text)
+  local records = {}
+  local i = 1
+  while i <= #tokens do
+    local status = tokens[i]
+    if status == "" then
+      i = i + 1
+    else
+      local kind = status_kind(status)
+      if kind == "R" or kind == "C" then
+        records[#records + 1] = {
+          status = status,
+          from = tokens[i + 1],
+          to = tokens[i + 2],
+          path = tokens[i + 2],
+        }
+        i = i + 3
+      else
+        records[#records + 1] = {
+          status = status,
+          path = tokens[i + 1],
+        }
+        i = i + 2
+      end
+    end
+  end
+  return records
+end
+
 -- Files a branch would change against its base, so the scheduler can refuse
 -- overlapping work before it starts.
 --
 -- `opts.three_dot = true` asks for `<base>...HEAD`: the merge base compared to
 -- the branch head. That is the range convergence needs, because it ignores
 -- commits made on the base after the branch was cut.
+--
+-- Rename detection (`-M`) is on so a move is reported as one record rather
+-- than a deletion plus an addition. The first return value stays the flat,
+-- sorted list of paths the scheduler has always consumed -- a rename con-
+-- tributes both its source and its destination, so the overlap check sees the
+-- whole move. The third return value is the raw record list, where a rename
+-- keeps `from`/`to`; callers that only need names ignore it.
 function M.changed_files(worktree, base_ref, opts)
   opts = type(opts) == "table" and opts or {}
   local range = base_ref or "HEAD"
@@ -1776,21 +2027,30 @@ function M.changed_files(worktree, base_ref, opts)
     range = range .. "...HEAD"
   end
   local result, err = run({
-    "git", "-C", worktree, "diff", "--name-only", range,
+    "git", "-C", worktree, "diff", "--name-status", "-M", "-z", range,
   })
   if not result then
     return nil, err
   end
   if not result.ok then
-    return fail("diff --name-only", result)
+    return fail("diff --name-status", result)
   end
-  local files = {}
-  for line in result.stdout:gmatch("[^\n]+") do
-    if line ~= "" then
-      files[#files + 1] = line
+  local records = parse_name_status(result.stdout or "")
+  local seen, files = {}, {}
+  for _, record in ipairs(records) do
+    local paths = { record.path }
+    if record.from then
+      paths = { record.from, record.to }
+    end
+    for _, path in ipairs(paths) do
+      if type(path) == "string" and path ~= "" and not seen[path] then
+        seen[path] = true
+        files[#files + 1] = path
+      end
     end
   end
-  return files
+  table.sort(files)
+  return files, nil, records
 end
 
 -- The files a ref contains, read from git rather than from the working tree.
