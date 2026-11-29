@@ -64,6 +64,13 @@ STRESS_TEST="$ROOT/tests/stress-e2e.sh"
 for needle in "scripts/e2e-stress.sh" "tests/stress-e2e.sh" "16/16" "--timeout" "300s"; do
   need "$README" "$needle" "readme stress"
 done
+# Each entrypoint must appear as its own entry in the E2E block, not only as a
+# substring of the other name in prose: `scripts/e2e-stress.sh` does not imply
+# `tests/stress-e2e.sh`, so a line-anchored check keeps both listings honest.
+grep -qE '^\./scripts/e2e-stress\.sh([[:space:]]|$)' "$README" ||
+  fail "README.md must list ./scripts/e2e-stress.sh beside the other E2E proofs"
+grep -qE '^tests/stress-e2e\.sh([[:space:]]|$)' "$README" ||
+  fail "README.md must list tests/stress-e2e.sh beside the other E2E proofs"
 ok readme
 
 # docs/architecture.md -------------------------------------------------------
