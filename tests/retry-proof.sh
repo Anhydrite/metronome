@@ -7,14 +7,25 @@
 #   tests/retry-proof.sh --help
 #
 # The guard reads a journal (one JSON event per line) and, for every task whose
-# last recorded status is `failed`, requires at least one `automatic retry:`
-# note for that task that came after its first failure. A task that finishes
+# last recorded status is `failed`, requires at least one trace of an automatic
+# retry for that task written after its first failure. A task that finishes
 # failed with no retry attempted is exactly the "stuck on a human" incident this
 # proof exists to catch, so it is named together with its last cause and the
 # run is turned red.
 #
+# A retry is proven by either of the two shapes the production code emits:
+#   * the `automatic retry:` note `pipeline.tick`/`runtime` append before
+#     scheduling the attempt; or
+#   * a `failed -> running` status transition, which is the runtime's own
+#     resume: the scheduled retry job moves the task back to `running` through
+#     the legal edge. Keying only on the note would report a real production
+#     retry as a silent failure whenever the note shape drifts or the note
+#     could not be written.
+# Reading both means the guard stays honest on a real journal, whatever the
+# dispatch authority that carried the retry.
+#
 # A task that exhausted its bounded retries is *not* a violation: it did have a
-# retry attempted, and the note proves it. Only the silent failure is a
+# retry attempted, and that trace proves it. Only the silent failure is a
 # violation.
 #
 # `--self-test` proves both verdicts on synthetic journals, in a temporary
@@ -29,7 +40,8 @@ Usage: $0 <state.jsonl>
        $0 --self-test
 
   <state.jsonl>  Verify a journal: every task ending 'failed' must carry an
-                 'automatic retry:' note written after its first failure.
+                 automatic-retry trace written after its first failure (an
+                 'automatic retry:' note, or a 'failed -> running' move).
   --self-test    Prove the passing and failing verdicts on synthetic journals.
   --help         Show this help.
 EOF
@@ -53,7 +65,7 @@ path = sys.argv[1]
 status = {}          # task id -> last recorded status
 last_cause = {}      # task id -> last typed cause or failure reason seen
 first_failed = {}    # task id -> line index of the first `failed` status
-retries = {}         # task id -> line indices of automatic-retry notes
+retries = {}         # task id -> line indices proving a retry was attempted
 
 with open(path, encoding="utf-8") as fh:
     for index, line in enumerate(fh):
@@ -75,6 +87,12 @@ with open(path, encoding="utf-8") as fh:
         if kind == "status":
             new_status = event.get("status")
             if isinstance(new_status, str):
+                # The runtime's own retry resumes a failed task through the
+                # legal `failed -> running` edge. The move is the proof the
+                # retry really ran, whether or not the accompanying note was
+                # written, so it counts beside the note shape below.
+                if new_status == "running" and status.get(task_id) == "failed":
+                    retries.setdefault(task_id, []).append(index)
                 status[task_id] = new_status
                 if new_status == "failed":
                     first_failed.setdefault(task_id, index)
@@ -130,6 +148,7 @@ self_test() {
   tmp="$(mktemp -d)"
 
   local good="$tmp/good.jsonl"
+  local prod="$tmp/prod.jsonl"
   local bad="$tmp/bad.jsonl"
   local stale="$tmp/stale.jsonl"
 
@@ -141,6 +160,17 @@ self_test() {
 {"kind":"status","task_id":"T-GOOD","status":"failed","reason":"network: connection reset","at":"2026-01-01T00:00:01Z"}
 {"kind":"status","task_id":"T-OTHER","status":"deployed","at":"2026-01-01T00:00:02Z"}
 {"kind":"note","task_id":"T-GOOD","text":"automatic retry: cause=network attempt=1/3 delay=30s phase=implement","at":"2026-01-01T00:00:31Z"}
+JSON
+
+  # A production-shaped journal: the runtime journaled no note here, it only
+  # moved the failed task back to `running` through the legal edge. That move is
+  # the retry, and the guard must accept it instead of crying wolf.
+  cat >"$prod" <<'JSON'
+{"kind":"status","task_id":"T-PROD","status":"running","at":"2026-01-01T00:00:00Z"}
+{"kind":"status","task_id":"T-PROD","status":"failed","reason":"network: connection reset","at":"2026-01-01T00:00:01Z"}
+{"kind":"status","task_id":"T-PROD","status":"running","at":"2026-01-01T00:00:31Z"}
+{"kind":"status","task_id":"T-PROD","status":"failed","reason":"network: connection reset","at":"2026-01-01T00:01:01Z"}
+{"kind":"status","task_id":"T-DEPLOYED","status":"deployed","at":"2026-01-01T00:01:02Z"}
 JSON
 
   # A task that ends failed with no retry at all: the guard must fail, naming
@@ -168,6 +198,14 @@ JSON
   else
     echo "FAIL[self-test]: a retried failure was rejected" >&2
     cat "$tmp/good.err" >&2
+    failures=$((failures + 1))
+  fi
+
+  if verify "$prod" >/dev/null 2>"$tmp/prod.err"; then
+    echo "ok[self-test]: a failed->running retry move counts as a retry"
+  else
+    echo "FAIL[self-test]: a runtime retry with no note was rejected" >&2
+    cat "$tmp/prod.err" >&2
     failures=$((failures + 1))
   fi
 

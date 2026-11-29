@@ -53,6 +53,7 @@ E2E_DIR="$TMP/e2e"
 E2E_REPO="$E2E_DIR/repo"
 E2E_REMOTE="$E2E_DIR/remote.git"
 E2E_STATE="$E2E_DIR/state"
+E2E_NEG_STATE="$E2E_DIR/negative"
 E2E_TASKS="$E2E_DIR/tasks"
 E2E_WORKTREES="$E2E_DIR/worktrees"
 E2E_RUNS="$E2E_DIR/runs"
@@ -61,7 +62,20 @@ E2E_RESULT="$E2E_DIR/result.txt"
 E2E_GH_MERGED="$E2E_DIR/gh-merged"
 E2E_ERRFILE="${XDG_STATE_HOME:-$HOME/.local/state}/maki/metronome-e2e-error.txt"
 
-mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_TASKS" "$E2E_WORKTREES" "$E2E_RUNS"
+# A free port for the deploy plan's real server. The driver's cleanup is only
+# proven if the plan actually binds a socket, so the scenario picks a port the
+# kernel reports as free and asserts it is released afterwards.
+E2E_PORT="$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()')"
+if ! [[ "$E2E_PORT" =~ ^[0-9]+$ ]]; then
+  echo "FAIL: cannot allocate a free port for the deploy scenario" >&2
+  exit 1
+fi
+
+mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_NEG_STATE" "$E2E_TASKS" "$E2E_WORKTREES" "$E2E_RUNS"
 
 # A fake `gh`: create prints a URL, view reports the state, merge really pushes
 # the branch to main so the post-merge checks see the change.
@@ -97,7 +111,30 @@ git -C "$E2E_REPO" config user.email "e2e@example.com"
 git -C "$E2E_REPO" config user.name "E2E"
 printf '# e2e\n' >"$E2E_REPO/README.md"
 printf '# Review rules\n\n- No secrets in the diff.\n' >"$E2E_REPO/review-rules.md"
-printf '# Deploy\n\n1. echo deployed\n' >"$E2E_REPO/deploy.md"
+# A real deploy plan: the driver runs this block for real (`script = true`), so
+# the scenario launches a server on a declared port and the deploy cleanup has
+# something concrete to stop and release. The port is baked in because the plan
+# text is what the cleanup reads to learn which port it owns.
+cat >"$E2E_REPO/deploy.md" <<'PLAN'
+# Deploy
+
+Serve the site on port: __PORT__.
+
+```sh
+nohup python3 -m http.server __PORT__ --bind 127.0.0.1 >/dev/null 2>&1 </dev/null &
+python3 -c 'import socket, sys, time
+for _ in range(100):
+    sock = socket.socket()
+    if sock.connect_ex(("127.0.0.1", __PORT__)) == 0:
+        sock.close()
+        print("serving")
+        sys.exit(0)
+    time.sleep(0.05)
+sys.exit("server did not start")'
+echo deployed
+```
+PLAN
+sed -i "s/__PORT__/$E2E_PORT/g" "$E2E_REPO/deploy.md"
 git -C "$E2E_REPO" add -A
 git -C "$E2E_REPO" commit -q -m "chore: init"
 git init -q --bare "$E2E_REMOTE"
@@ -111,6 +148,7 @@ sed -e "s|/absolute/path/to/your/repo|$E2E_REPO|" \
 
 export E2E_DIR E2E_REPO E2E_STATE E2E_TASKS E2E_WORKTREES E2E_RUNS
 export E2E_CONFIG E2E_RESULT E2E_GH_MERGED
+export E2E_NEG_STATE E2E_PORT
 export METRONOME_E2E_DRIVER="$ROOT/tests/e2e/driver.lua"
 export PATH="$E2E_DIR/bin:$PATH"
 
@@ -163,7 +201,9 @@ fi
 echo "ok[journal]: the task reached deployed"
 
 # The autonomy proof: a transient failure must have been repaired on its own.
-if ! grep -q 'automatic retry:' "$E2E_STATE/state.jsonl"; then
+# Match the exact prefix the guard accepts, not a bare substring: a note worded
+# `task <id>: automatic retry …` would pass a loose search and never count.
+if ! grep -q 'automatic retry: cause=' "$E2E_STATE/state.jsonl"; then
   echo "FAIL: the journal has no automatic retry record" >&2
   exit 1
 fi
@@ -180,11 +220,65 @@ if [[ -e "$E2E_REPO/.git/REBASE_HEAD" ]]; then
 fi
 echo "ok[cleanup]: no git lock or interrupted rebase is left behind"
 
+# The plan really launched a server (the driver's deploy would not have
+# succeeded otherwise), and the cleanup named the process group and the port.
+if ! grep -q '## Cleanup' "$E2E_STATE"/deploy/*.log 2>/dev/null; then
+  echo "FAIL: the deploy log records no cleanup summary" >&2
+  exit 1
+fi
+if ! grep -q "ports: .*$E2E_PORT" "$E2E_STATE"/deploy/*.log 2>/dev/null; then
+  echo "FAIL: the deploy cleanup did not report the port it released" >&2
+  exit 1
+fi
+echo "ok[cleanup]: the deploy log records the released port $E2E_PORT"
+
+# ... and the socket is really gone: no listener and no orphan process.
+if [[ -n "$(ss -ltnH "sport = :$E2E_PORT" 2>/dev/null)" ]]; then
+  echo "FAIL: the deploy server's port $E2E_PORT is still held after the run" >&2
+  exit 1
+fi
+if pgrep -f "http.server $E2E_PORT" >/dev/null 2>&1; then
+  echo "FAIL: the deploy server process is still running after the run" >&2
+  pgrep -af "http.server $E2E_PORT" >&2 || true
+  exit 1
+fi
+echo "ok[cleanup]: the deploy server's port and process are gone"
+
+# No worktree may outlive the run: only the main checkout remains registered.
+leftover_worktrees="$(git -C "$E2E_REPO" worktree list --porcelain \
+  | grep '^worktree ' | grep -vxF "worktree $E2E_REPO" || true)"
+if [[ -n "$leftover_worktrees" ]]; then
+  echo "FAIL: the run left a git worktree behind:" >&2
+  echo "$leftover_worktrees" >&2
+  exit 1
+fi
+echo "ok[cleanup]: no leftover worktree is registered"
+
 # The guard: no task may finish failed without an automatic retry attempted.
 if ! "$ROOT/tests/retry-proof.sh" "$E2E_STATE/state.jsonl"; then
   echo "FAIL: the journal has a task that ended failed with no retry attempted" >&2
   exit 1
 fi
 echo "ok[retry-proof]: every failed task was retried automatically"
+
+# The failing verdict on data the scenario really produced: the driver journaled
+# a terminal credentials failure that no automatic retry can clear. The guard
+# must turn red and name that task and its cause.
+NEG_OUT="$TMP/neg.err"
+if "$ROOT/tests/retry-proof.sh" "$E2E_NEG_STATE/state.jsonl" >/dev/null 2>"$NEG_OUT"; then
+  echo "FAIL: the guard accepted a journal with an unrecovered failure" >&2
+  exit 1
+fi
+if ! grep -q 'T-20261114-e900' "$NEG_OUT"; then
+  echo "FAIL: the guard did not name the unrecovered task" >&2
+  cat "$NEG_OUT" >&2
+  exit 1
+fi
+if ! grep -qi 'auth' "$NEG_OUT"; then
+  echo "FAIL: the guard did not name the unrecovered task's cause" >&2
+  cat "$NEG_OUT" >&2
+  exit 1
+fi
+echo "ok[retry-proof]: an unrecovered failure turns the guard red"
 
 echo "PASS"
