@@ -1633,6 +1633,25 @@ function M.gate(state, root, opts)
   local fresh = state.load(root)
   local current_tasks = type(fresh) == "table" and type(fresh.tasks) == "table" and fresh.tasks or {}
 
+  -- A quarantine written by the qualifier is not an analysis verdict: a clean
+  -- re-analysis must not lift it, or a task whose check cannot run would be
+  -- moved to ready and dispatched. Only an analysis quarantine is the gate's
+  -- to clear.
+  local function is_qualifier_quarantine(marker)
+    if type(marker) ~= "table" then
+      return false
+    end
+    if marker.reason == "unexecutable_check" then
+      return true
+    end
+    for _, rule in ipairs(type(marker.rules) == "table" and marker.rules or {}) do
+      if rule == "unexecutable_check" then
+        return true
+      end
+    end
+    return false
+  end
+
   local ready = {}
   local quarantined = {}
   local blocked = {}
@@ -1676,6 +1695,16 @@ function M.gate(state, root, opts)
           return nil, transition_err
         end
         demoted[#demoted + 1] = id
+      elseif current.status == "qualifying" and is_qualifier_quarantine(current.quarantine) then
+        -- The check still cannot run: keep the qualifier's marker and do not
+        -- touch the status. A clean analysis says nothing about executability.
+        local marker = current.quarantine
+        quarantined[#quarantined + 1] = id
+        blocked[id] = {
+          reason = marker.reason or "unexecutable_check",
+          rules = type(marker.rules) == "table" and marker.rules or { "unexecutable_check" },
+          findings = type(marker.findings) == "table" and marker.findings or {},
+        }
       elseif list and current.status == "qualifying" then
         local payload = quarantine_payload(list, current.quarantine)
         local wrote_ok, wrote, write_err = pcall(
