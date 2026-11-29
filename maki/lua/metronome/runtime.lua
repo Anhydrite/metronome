@@ -3560,14 +3560,100 @@ function M.new(deps)
     }
   end
 
-  -- A reclaimed drain leaves `running` tasks with no pilot. Mark them `stalled`
-  -- through the existing detector, then hand them back to the drain exactly
-  -- like `metronome_retry` does (a persisted slot wait), with a bounded retry
-  -- budget so a durably broken environment does not loop.
+  -- The checkpoint head a task carries, or nil. Compared across recovery
+  -- attempts to prove the pipeline made progress between two freezes: only the
+  -- pipeline appends a checkpoint, so a new head is a signal it produced.
+  local function checkpoint_head(task)
+    local checkpoints = type(task) == "table" and task.checkpoints or nil
+    if type(checkpoints) ~= "table" then
+      return nil
+    end
+    local head = checkpoints[#checkpoints]
+    if type(head) == "table" then
+      head = head.sha
+    end
+    return head
+  end
+
+  -- Did the task progress since its last recovery? Only signals the pipeline
+  -- itself produces count: a new checkpoint head, or a status that left the
+  -- parked state the recovery put it in. `updated_at` alone is NOT proof —
+  -- `mark_stalled` and `mark_slot_wait` write the journal and bump it, so the
+  -- first pass after a recovery would otherwise reset the budget for free.
+  local function recovery_progressed(record, task)
+    if type(record) ~= "table" then
+      return true
+    end
+    if type(task) ~= "table" then
+      return false
+    end
+    if checkpoint_head(task) ~= record.checkpoint then
+      return true
+    end
+    -- The record keeps the status the previous recovery parked the task in
+    -- (`stalled` for a `running` task, its own status otherwise). A pre-mark
+    -- status that differs means the pipeline moved the task on: real progress.
+    if record.status ~= nil and task.status ~= record.status then
+      return true
+    end
+    return false
+  end
+
+  -- The statuses at which a failed recovery is not worth a new episode: the
+  -- record is purged rather than kept for the whole session.
+  local TERMINAL_FOR_RECOVERY = {
+    merged = true, deployed = true, failed = true, abandoned = true,
+  }
+
+  -- A recovery that cannot requeue a task must never be silent: write a line in
+  -- `runtime.log` AND a journal note that names the task and the reason. The
+  -- note goes through `deps.state.append`; a caller-injected state without it
+  -- (tests, a scripted driver) still gets a field through `set_fields`.
+  local function report_recovery_failure(job, id, message)
+    log(job.paths, message)
+    if type(deps.state.append) == "function" then
+      local ok = deps.state.append(job.paths.root, {
+        { kind = "note", task_id = id, text = message },
+      })
+      if ok then
+        return true
+      end
+    end
+    if type(deps.state.set_fields) == "function" then
+      local called = pcall(deps.state.set_fields, job.paths.root, id,
+        { watchdog_note = message })
+      if called then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Tasks left `running` with no pilot (a reclaimed drain, or a drain that
+  -- stopped passing) must be repaired, not only logged. Mark them `stalled`
+  -- through the existing detector over the projection minus every live handle,
+  -- then hand them back to the drain exactly like `metronome_retry` does (a
+  -- persisted slot wait), with a bounded per-episode retry budget so a durably
+  -- broken environment does not loop. Both watchdog branches call this one
+  -- function: there is no second copy of the recovery.
   local function recover_stalled(job)
     local cfg = type(job.cfg) == "table" and job.cfg or {}
     local quality = type(cfg.quality) == "table" and cfg.quality or {}
     local stall_minutes = tonumber(quality.stall_minutes) or 20
+
+    -- Read the projection before `mark_stalled` rewrites it: progress between
+    -- two freezes is decided on the status the pipeline last left, not on the
+    -- status the recovery is about to write.
+    local loaded_ok, loaded = pcall(deps.state.load, job.paths.root)
+    local current = loaded_ok and type(loaded) == "table"
+      and type(loaded.tasks) == "table" and loaded.tasks or {}
+    for id in pairs(drain_recoveries) do
+      local task = current[id]
+      if type(task) == "table" and TERMINAL_FOR_RECOVERY[task.status] then
+        drain_recoveries[id] = nil
+      end
+    end
+
     local called, applied = pcall(deps.pipeline.mark_stalled, pilotless_state(), job.paths.root, {
       stall_minutes = stall_minutes,
       now = math.floor(now_ms() / 1000),
@@ -3579,18 +3665,50 @@ function M.new(deps)
     end
     for _, item in ipairs(applied) do
       local id = type(item) == "table" and item.id or nil
-      if id and item.error == nil and task_handles[id] == nil then
-        drain_recoveries[id] = (drain_recoveries[id] or 0) + 1
-        if drain_recoveries[id] > DRAIN_RECOVERY_MAX then
-          log(job.paths, string.format(
-            "task %s: stalled by a reclaimed drain, retry budget spent (%d)",
-            tostring(id), DRAIN_RECOVERY_MAX))
+      if id and task_handles[id] == nil then
+        if item.error ~= nil then
+          report_recovery_failure(job, id, string.format(
+            "task %s: could not be marked stalled by the watchdog: %s",
+            tostring(id), tostring(item.error)))
         else
-          local marked = mark_slot_wait(job.paths, id, "requeued after a reclaimed drain")
-          if marked then
-            log(job.paths, string.format(
+          local task = type(current[id]) == "table" and current[id] or nil
+          -- The status the recovery parks the task in: `running` moves to
+          -- `stalled`; the other active statuses keep theirs and are only
+          -- flagged suspect.
+          local parked_status = nil
+          if task then
+            parked_status = task.status == "running" and "stalled" or task.status
+          end
+          local record = type(drain_recoveries[id]) == "table" and drain_recoveries[id] or nil
+          local count
+          if record and not recovery_progressed(record, task) then
+            count = (record.count or 0) + 1
+          else
+            count = 1
+          end
+          drain_recoveries[id] = {
+            count = count,
+            at = os.time(),
+            checkpoint = checkpoint_head(task),
+            status = parked_status,
+          }
+          if count > DRAIN_RECOVERY_MAX then
+            -- Budget spent: never requeue again, but never stay silent either.
+            report_recovery_failure(job, id, string.format(
+              "task %s: stalled by a reclaimed drain, retry budget spent (%d)",
+              tostring(id), DRAIN_RECOVERY_MAX))
+          else
+            local message = string.format(
               "task %s: stalled by a reclaimed drain (idle %ss), requeued for dispatch",
-              tostring(id), tostring(item.idle_secs or "?")))
+              tostring(id), tostring(item.idle_secs or "?"))
+            local marked, merr = mark_slot_wait(job.paths, id, message)
+            if marked then
+              log(job.paths, message)
+            else
+              report_recovery_failure(job, id, string.format(
+                "task %s: stalled by a reclaimed drain, but the slot wait could not be persisted: %s",
+                tostring(id), tostring(merr)))
+            end
           end
         end
       end
@@ -3634,6 +3752,15 @@ function M.new(deps)
       if idle >= guard then
         log(job.paths, string.format("work pending, no drain pass for %ds",
           math.floor(idle / 1000)))
+        -- The work may be `running` tasks that lost their pilot: a normal tick
+        -- never selects a `running` task, so a pass alone would dispatch
+        -- nothing and leave them orphans for ever. Apply the same bounded
+        -- recovery as the stale-flag branch, then relaunch the single drain.
+        recover_stalled(job)
+        -- `run_pending` only runs `after_questions` for a dirty queue: the
+        -- recovered slot waits are fresh work the relaunched drain must pick
+        -- up now, not on a later submit.
+        scheduler_dirty = true
         runtime.run_pending()
         return
       end
