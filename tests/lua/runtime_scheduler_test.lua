@@ -68,11 +68,56 @@ return function()
     return runtime_log():find(needle, 1, true) ~= nil
   end
 
-  local function journal_reached_status(task_id, status)
+  local function journal_events()
+    local events = {}
     for line in journal_text():gmatch("[^\n]+") do
       local event = state.parse_line(line)
-      if event and event.kind == "status" and event.task_id == task_id
+      if event then
+        events[#events + 1] = event
+      end
+    end
+    return events
+  end
+
+  local function journal_reached_status(task_id, status)
+    for _, event in ipairs(journal_events()) do
+      if event.kind == "status" and event.task_id == task_id
         and event.status == status then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Does the journal carry a field event setting `field` to `value` for the
+  -- task? Read from the whole history, not the final projection: a recovered
+  -- task is parked `slot_wait = true` and the very next drain may clear it.
+  local function journal_has_field(task_id, field, value)
+    for _, event in ipairs(journal_events()) do
+      if event.kind == "field" and event.task_id == task_id
+        and type(event.fields) == "table" and event.fields[field] == value then
+        return true
+      end
+    end
+    return false
+  end
+
+  local function journal_field_count(task_id, field, value)
+    local count = 0
+    for _, event in ipairs(journal_events()) do
+      if event.kind == "field" and event.task_id == task_id
+        and type(event.fields) == "table" and event.fields[field] == value then
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  local function journal_has_note(task_id, needle)
+    for _, event in ipairs(journal_events()) do
+      if event.kind == "note" and event.task_id == task_id
+        and type(event.text) == "string"
+        and event.text:find(needle, 1, true) then
         return true
       end
     end
@@ -109,6 +154,9 @@ return function()
     end
     pmod.mark_stalled = function(module, state_root, opts)
       env.mark_stalled_calls = env.mark_stalled_calls + 1
+      if env.mark_stalled_error then
+        return { { id = env.mark_stalled_error, error = "injected transition failure" } }
+      end
       return pipeline.mark_stalled(module, state_root, opts)
     end
 
@@ -544,6 +592,173 @@ return function()
   local settled8 = rt8.drain_state()
   eq(settled8.claimed, false, "the drain released its claim once the work was done")
   eq(settled8.pending, false, "nothing is left pending once the queue settled")
+
+  -- A free flag with pilotless running tasks is repaired, not only logged -----
+  --
+  -- Regression (P3): the flag is free and `scheduler_last_pass_at` is old, but
+  -- two `running` tasks lost their pilot. `pipeline.tick` never selects a
+  -- `running` task, so the old `work pending` branch logged and re-ran a pass
+  -- that dispatched nothing: the orphans stayed `running` for ever. The fire
+  -- must apply the same bounded recovery as the stale-flag branch, then
+  -- re-launch exactly one pass.
+  reset()
+  local envA = new_env()
+  local rtA = build(envA)
+  local aSweep = "T-20261128-0100"
+  local aA = "T-20261128-0101"
+  local aB = "T-20261128-0102"
+  create_running(aA, "orpheline A")
+  create_running(aB, "orpheline B")
+  create_failed(aSweep, "declencheur de passe")
+
+  envA.now = os.time() * 1000 + 30 * 60 * 1000
+  local retriedA = rtA.retry({ id = aSweep }, { session = "S1" })
+  eq(retriedA and retriedA.ok, true, "the sweep retry claims a pass")
+  pump_all(envA)
+  -- The pass ran, but the two `running` orphans hold both slots (cap 1), so
+  -- nothing was dispatched: exactly the frozen state the regression describes.
+  eq(#envA.calls, 0,
+    "the fresh pass dispatched nothing: tick ignores running and the slots are full")
+  eq(active_timers(envA) >= 1, true, "work still pending arms one watchdog")
+
+  envA.now = envA.now + GUARD_MS + 60000
+  local drainsA = envA.drain_calls
+  eq(fire_last_timer(envA), true, "the watchdog fires with work pending and a free flag")
+  eq(#envA.calls, 0, "the watchdog dispatched nothing itself before any pumping")
+  eq(envA.mark_stalled_calls >= 1, true,
+    "the work-pending branch now runs stall detection through pipeline.mark_stalled")
+  eq(journal_reached_status(aA, "stalled"), true, "orphan A is marked stalled")
+  eq(journal_reached_status(aB, "stalled"), true, "orphan B is marked stalled")
+  eq(journal_has_field(aA, "slot_wait", true), true, "orphan A is requeued as a slot wait")
+  eq(journal_has_field(aB, "slot_wait", true), true, "orphan B is requeued as a slot wait")
+  eq(envA.drain_calls, drainsA + 1, "exactly one drain pass is re-launched")
+  eq(log_has("work pending, no drain pass for "), true,
+    "the existing work-pending line is still written")
+  eq(log_has("task " .. aA .. ": stalled by a reclaimed drain"), true,
+    "the recovery of A is named in runtime.log")
+  eq(log_has("task " .. aB .. ": stalled by a reclaimed drain"), true,
+    "the recovery of B is named in runtime.log")
+  pump_all(envA)
+  eq(#envA.calls >= 1, true, "the re-launched drain picks up at least one orphan")
+
+  -- A task with a live pilot is never recovered -------------------------------
+  reset()
+  local envB = new_env()
+  local rtB = build(envB)
+  local bPilot = "T-20261128-0111"
+  local bOrphan = "T-20261128-0112"
+  local pilot_task = state.create(root, {
+    id = bPilot,
+    title = "pilote vivant",
+    status = "ready",
+    phase = "implement",
+    files = { "src/pilot.lua" },
+    checks = { "true" },
+    branch = "metronome/" .. bPilot,
+    worktree = "/tmp/wt-" .. bPilot,
+  })
+  eq(pilot_task ~= nil, true, "the pilot task is seeded")
+
+  envB.now = os.time() * 1000 + 30 * 60 * 1000
+  rtB.resume()
+  -- Run the pass but not the task spawn: `task_handles[bPilot]` stays live.
+  pump_one(envB)
+  local piloted = state.load(root).tasks[bPilot]
+  eq(piloted.status, "running", "the dispatched pilot task is running")
+  eq(#envB.calls, 0, "the task spawn is still queued: its handle is live")
+
+  -- The pilotless orphan appears after the pass; it must be recovered while the
+  -- piloted task is left alone.
+  create_running(bOrphan, "orpheline sans handle")
+  envB.now = envB.now + GUARD_MS + 60000
+  eq(fire_last_timer(envB), true, "the watchdog fires")
+  eq(journal_reached_status(bOrphan, "stalled"), true,
+    "the pilotless orphan is recovered")
+  eq(journal_reached_status(bPilot, "stalled"), false,
+    "a task with a live handle is never marked stalled")
+  eq(journal_has_field(bPilot, "slot_wait", true), false,
+    "a piloted task is never requeued by the watchdog")
+  eq(log_has("task " .. bPilot .. ": stalled by a reclaimed drain"), false,
+    "no recovery line names the piloted task")
+
+  -- The recovery budget is bounded, and a spent budget is logged and noted ----
+  reset()
+  local envC = new_env()
+  local rtC = build(envC)
+  local cHolder = "T-20261128-0121"
+  local cTarget = "T-20261128-0122"
+  -- A live pilot holds the only slot, so the re-launched drain cannot dispatch
+  -- the parked target and it stays parked across fires.
+  local holder = state.create(root, {
+    id = cHolder,
+    title = "porteur de slot",
+    status = "ready",
+    phase = "implement",
+    files = { "src/holder.lua" },
+    checks = { "true" },
+    branch = "metronome/" .. cHolder,
+    worktree = "/tmp/wt-" .. cHolder,
+  })
+  eq(holder ~= nil, true, "the slot holder is seeded")
+
+  envC.now = os.time() * 1000 + 30 * 60 * 1000
+  rtC.resume()
+  pump_one(envC)
+  eq(#envC.calls, 0, "the holder's spawn stays queued: its handle is live")
+
+  -- The target is a pilotless active task whose status `mark_stalled` flags
+  -- suspect instead of moving (verifying has no `stalled` edge), so it stays
+  -- ACTIVE and reaches the recovery loop again on the next fire.
+  local target = state.create(root, {
+    id = cTarget,
+    title = "cible verrouillee",
+    status = "verifying",
+    phase = "verify",
+    files = { "src/target.lua" },
+    checks = { "true" },
+    branch = "metronome/" .. cTarget,
+    worktree = "/tmp/wt-" .. cTarget,
+  })
+  eq(target ~= nil, true, "the budget target is seeded")
+
+  local fired = 0
+  for _ = 1, 4 do
+    envC.now = envC.now + GUARD_MS + 60000
+    if not fire_last_timer(envC) then
+      break
+    end
+    fired = fired + 1
+  end
+  eq(fired, 4, "four watchdog fires reached the recovery loop")
+  eq(journal_field_count(cTarget, "slot_wait", true), 3,
+    "at most DRAIN_RECOVERY_MAX replaces are applied")
+  eq(log_has("retry budget spent"), true,
+    "the spent budget is logged, never silent")
+  eq(journal_has_note(cTarget, "retry budget spent"), true,
+    "a journal note names the task and the spent budget")
+  for _, entry in ipairs(envC.defer) do
+    eq(entry.ms > 0, true, "no zero-delay timer is armed: no hot loop")
+  end
+
+  -- A recovery that cannot run is logged and noted, never silent --------------
+  reset()
+  local envF = new_env()
+  local rtF = build(envF)
+  local fSweep = "T-20261128-0130"
+  local fTask = "T-20261128-0131"
+  create_running(fTask, "cible qui refuse")
+  create_failed(fSweep, "declencheur de passe")
+  envF.now = os.time() * 1000 + 30 * 60 * 1000
+  rtF.retry({ id = fSweep }, { session = "S1" })
+  pump_all(envF)
+  eq(#envF.calls, 0, "the pass dispatched nothing: the orphan holds the slot")
+  envF.mark_stalled_error = fTask
+  envF.now = envF.now + GUARD_MS + 60000
+  eq(fire_last_timer(envF), true, "the watchdog fires")
+  eq(log_has("could not be marked stalled"), true,
+    "a failed mark_stalled is logged with the task and the error")
+  eq(journal_has_note(fTask, "could not be marked stalled"), true,
+    "a failed mark_stalled also writes a journal note naming the task")
 
   return true
 end
