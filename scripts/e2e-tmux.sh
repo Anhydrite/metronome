@@ -3,6 +3,7 @@
 #
 # Usage:
 #   ./scripts/e2e-tmux.sh [--repo OWNER/NAME] [--keep] [--timeout SECS] [--help]
+#   ./scripts/e2e-tmux.sh --print-config
 #
 # What it does:
 #   1. builds a small shop repository (products, accounts, orders) and pushes
@@ -11,10 +12,25 @@
 #      repository;
 #   3. drives the real `/metronome` command surface from tmux:
 #        /metronome init --defaults
-#        /metronome submit "Build a small shop..."
+#        /metronome submit --full "Build a small shop with products, accounts and orders."
 #   4. waits for the journal to record a deployed task, then checks the merged
 #      GitHub PR and starts the delivered server from origin/main to exercise
 #      products, accounts and orders over HTTP.
+#
+# `--print-config` writes the exact config this harness installs in the state
+# root to stdout and exits 0. It needs no tmux, no gh and no network, so the T0
+# test (tests/lua/e2e_tmux_config_test.lua) can judge that config in CI. The
+# repository path is the one thing the print mode cannot know: it prints a
+# placeholder unless METRONOME_E2E_PRINT_REPO names one; every policy value is
+# produced by the same code the real installation uses.
+#
+# The generated config starts from templates/config.toml (untouched, its
+# conservative defaults stay the default for real projects) and overrides only
+# what this scenario needs: base_ref main, auto_merge, auto_deploy, no deploy
+# confirmation, and a `[checks] default` that is green on the skeleton. The
+# default is rewritten to `node check.js all` -- check.js ships with the
+# skeleton -- rather than adding a `test` script to package.json: the fixture's
+# package.json is the shop's own contract and the skeleton has no test script.
 #
 # The model turns are scripted (METRONOME_E2E_SCRIPT) so the test is about the
 # orchestration, tmux, git, GitHub PR and deploy path, not model quality.
@@ -31,23 +47,62 @@ TIMEOUT=420
 usage() {
   cat <<EOF
 Usage: $0 [--repo OWNER/NAME] [--keep] [--timeout SECS] [--help]
+       $0 --print-config
 
   --repo OWNER/NAME   GitHub repository to create or reuse (default: $GH_REPO)
   --keep              Keep the temporary directory and the tmux session.
   --timeout SECS      How long to wait for the task to deploy (default: 420)
+  --print-config      Print the config this harness installs in the state root
+                      and exit 0; needs no tmux, gh, node or network.
   --help              Show this help.
 EOF
 }
 
+PRINT_CONFIG=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) GH_REPO="${2:?--repo needs a value}"; shift 2 ;;
     --keep) KEEP=true; shift ;;
     --timeout) TIMEOUT="${2:?--timeout needs a value}"; shift 2 ;;
+    --print-config) PRINT_CONFIG=true; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Config rendering ------------------------------------------------------------
+#
+# One source of truth for the file installed in the state root and for
+# --print-config, so a test proving the printed config cannot drift from the
+# config a real run installs. It starts from templates/config.toml, which is not
+# modified: only the lines this scenario must change are rewritten, and the
+# result is verified so a template edit that breaks a substitution fails here
+# instead of ten minutes into a live run.
+
+render_config() {
+  local repo="$1" text want
+  text="$(sed \
+    -e "s|/absolute/path/to/your/repo|$repo|" \
+    -e 's|^base_ref = "master"$|base_ref = "main"|' \
+    -e 's|^auto_merge = false$|auto_merge = true|' \
+    -e 's|^auto_deploy = false$|auto_deploy = true|' \
+    -e 's|^confirm = true$|confirm = false|' \
+    -e 's|^default = \["npm test"\]$|default = ["node check.js all"]|' \
+    "$ROOT/templates/config.toml")"
+  for want in 'base_ref = "main"' 'auto_merge = true' 'auto_deploy = true' \
+    'confirm = false' 'default = ["node check.js all"]'; do
+    if ! printf '%s\n' "$text" | grep -qxF -- "$want"; then
+      echo "FAIL: templates/config.toml no longer yields \"$want\"; fix render_config()" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "$text"
+}
+
+if [[ "$PRINT_CONFIG" == true ]]; then
+  render_config "${METRONOME_E2E_PRINT_REPO:-/path/to/e2e/shop}"
+  exit 0
+fi
 
 command -v tmux >/dev/null || { echo "FAIL: tmux is required" >&2; exit 1; }
 command -v gh >/dev/null || { echo "FAIL: gh is required" >&2; exit 1; }
@@ -403,10 +458,14 @@ else
 fi
 
 # Config and plugin ----------------------------------------------------------
+#
+# The config is the one --print-config prints: same render_config(), so the T0
+# test judges exactly what this run installs. `/metronome init --defaults`
+# reloads the config already on disk and rewrites it through its own renderer,
+# keeping every value it finds; that is asserted below rather than assumed.
 
-sed -e "s|/absolute/path/to/your/repo|$REPO|" \
-  -e 's|base_ref = "master"|base_ref = "main"|' \
-  "$ROOT/templates/config.toml" >"$STATE/config.toml"
+render_config "$REPO" >"$STATE/config.toml"
+INSTALLED_CONFIG="$(cat "$STATE/config.toml")"
 
 "$ROOT/scripts/install.sh" >/dev/null
 
@@ -420,11 +479,82 @@ sleep 12
 
 tmux send-keys -t "$SESSION" -l '/metronome init --defaults'
 tmux send-keys -t "$SESSION" Enter
-sleep 3
-# A real user states the intention in natural language; the agent decides to
-# call the metronome_submit tool.
-tmux send-keys -t "$SESSION" -l 'Build a small shop with products, accounts and orders. Call the metronome_submit tool with that intention now, then report the result. Do not ask questions.'
+
+# `init` runs the preflight before it writes, so poll rather than guess. Wait
+# for init to have rewritten the file (its own renderer replaces the text
+# installed above), then prove the effective config still carries the policy
+# this harness judges: a silent reset to the conservative defaults would make
+# "deployed" impossible again.
+init_config_ok=false
+for _ in $(seq 1 90); do
+  if [[ -f "$STATE/config.toml" ]] \
+    && [[ "$(cat "$STATE/config.toml")" != "$INSTALLED_CONFIG" ]] \
+    && grep -qxF 'auto_merge = true' "$STATE/config.toml" \
+    && grep -qxF 'auto_deploy = true' "$STATE/config.toml" \
+    && grep -qxF 'confirm = false' "$STATE/config.toml" \
+    && grep -qxF 'default = ["node check.js all"]' "$STATE/config.toml"; then
+    init_config_ok=true
+    break
+  fi
+  sleep 1
+done
+if [[ "$init_config_ok" != true ]]; then
+  echo "FAIL: /metronome init did not keep the auto-merge/auto-deploy config in $STATE/config.toml" >&2
+  tmux capture-pane -pt "$SESSION" -S -120 >&2 || true
+  exit 1
+fi
+echo "ok[config]: init kept auto_merge=true, auto_deploy=true, confirm=false, default=[\"node check.js all\"]"
+
+# Submit through the documented command surface, in full lane: a natural-
+# language intention is judged short and can fall back to the fast lane (one
+# qualifier-free task), which has none of the three scripted tasks and cannot
+# deploy. --full always qualifies.
+tmux send-keys -t "$SESSION" -l '/metronome submit --full "Build a small shop with products, accounts and orders."'
 tmux send-keys -t "$SESSION" Enter
+
+# The fixture is three tasks. A regression back to the fast lane must be named
+# here, not discovered after the deploy timeout has burned ten minutes.
+missing_titles() {
+  python3 - "$STATE/state.jsonl" <<'PY'
+import json, sys
+
+want = ["Products catalogue", "Accounts and login", "Orders"]
+titles = set()
+try:
+    with open(sys.argv[1]) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("kind") != "task_created":
+                continue
+            task = event.get("task") or {}
+            if task.get("title"):
+                titles.add(task["title"])
+except OSError:
+    pass
+print(",".join(title for title in want if title not in titles))
+PY
+}
+
+fixture_ok=false
+for _ in $(seq 1 120); do
+  if [[ "$(missing_titles)" == "" ]]; then
+    fixture_ok=true
+    break
+  fi
+  sleep 1
+done
+if [[ "$fixture_ok" != true ]]; then
+  echo "FAIL: the journal lacks the scripted fixture tasks (got: $(missing_titles)); the run did not use the full lane" >&2
+  tmux capture-pane -pt "$SESSION" -S -120 >&2 || true
+  exit 1
+fi
+echo "ok[fixture]: the journal records the three scripted tasks (full lane)"
 
 # Wait for the journal to record the deployed task.
 deployed=false
