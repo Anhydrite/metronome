@@ -270,3 +270,12 @@ The state directory also holds the files the pipeline reads:
 ## Validation
 
 `scripts/validate.sh` checks that the schemas are valid, every role has a prompt, the role set is identical in `roles.lua`, the prompts, the config schema and `templates/config.toml`, the thinking levels match the schema, and the statuses in `state.lua` match the task schema. It refuses drift, not just syntax.
+
+## Delivery report
+
+`tools/metronome-stats.py --root <state dir>` projects `state.jsonl` into the
+numbers an operator acts on: tasks by status, delivered, failed, pull requests,
+rescues (a task that returned to `running` after a `failed`), review rounds
+beyond the first, the median cycle time of delivered tasks, and the reasons
+tasks failed. `--json` for a machine. Nothing in it asks a model anything: the
+journal is already the source of truth.
