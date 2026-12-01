@@ -63,6 +63,10 @@ require_checks_green = true
 # gating_severities = ["blocking", "major"]
 # A diff touching any of these is a blocking finding: an agent must not be
 # able to rewrite its own rules.
+# Diffs touching these are blocking before a model is called. The four below plus
+# the harness files (tests/loss_verify.py, tests/e2e/stress_assert.lua,
+# tools/lint-structure.py) form a floor: a project can add paths, never remove
+# them. `tests/lua/` is deliberately writable — the pipeline writes its own T0.
 protected_paths = ["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]
 
 [merge]

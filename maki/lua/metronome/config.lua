@@ -41,7 +41,20 @@ local GATING_DEFAULT = { "blocking", "major" }
 -- list would be asking its agents to rewrite the constraint that forbids the
 -- edit (P7). The declared order is kept; the floor is appended, never merged
 -- over it, so an explicit list still reads as the author wrote it.
-local PROTECTED_FLOOR = { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }
+-- The last three entries are the harness that judges the work: the loss
+-- verifier, the stress invariants and the ratchet owner. They are protected for
+-- the same reason as the rules -- a task must not be able to weaken the check
+-- that would fail it -- while `tests/lua` stays writable, because the pipeline
+-- writes its own T0 there every day.
+local PROTECTED_FLOOR = {
+  "review-rules.md",
+  "AGENTS.md",
+  ".metronome/",
+  "deploy.md",
+  "tests/loss_verify.py",
+  "tests/e2e/stress_assert.lua",
+  "tools/lint-structure.py",
+}
 
 local function with_protected_floor(declared)
   local paths, seen = {}, {}
