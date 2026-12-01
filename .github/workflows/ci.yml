@@ -55,6 +55,9 @@ jobs:
       - name: delivery metrics
         run: bash tests/metronome-stats.sh
 
+      - name: prompt evals (recorded answers, no token spent)
+        run: bash tests/evals.sh
+
   # The unit and integration suite runs inside maki's Lua host (tests/run-lua.sh)
   # and needs a `maki` binary, which this workflow does not install. Enable the
   # job by setting the repository variable METRONOME_LUA_SUITE=on once the

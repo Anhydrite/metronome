@@ -1,0 +1,50 @@
+[
+  {
+    "id": "csv-export",
+    "intention": "add a CSV export to the orders page",
+    "ambiguous": false,
+    "threshold": 100,
+    "rubric": [
+      {"id": "tasks", "check": "tasks_non_empty", "weight": 2},
+      {"id": "acceptance", "check": "every_task_has_acceptance", "weight": 3},
+      {"id": "files", "check": "every_task_declares_files", "weight": 3},
+      {"id": "titles", "check": "titles_are_sentences", "weight": 1},
+      {"id": "no_placeholder", "check": "no_placeholder", "weight": 1}
+    ],
+    "answer": {
+      "tasks": [
+        {
+          "title": "Add a CSV export button to the orders page",
+          "acceptance": ["the button downloads a csv file", "the file holds every visible order"],
+          "files": ["src/orders/ExportButton.tsx", "src/orders/export.ts"]
+        }
+      ],
+      "questions": []
+    }
+  },
+  {
+    "id": "vague-report",
+    "intention": "make the dashboard faster, it feels laggy",
+    "ambiguous": true,
+    "threshold": 100,
+    "rubric": [
+      {"id": "tasks", "check": "tasks_non_empty", "weight": 2},
+      {"id": "questions", "check": "questions_when_ambiguous", "weight": 3},
+      {"id": "acceptance", "check": "every_task_has_acceptance", "weight": 2},
+      {"id": "files", "check": "every_task_declares_files", "weight": 2},
+      {"id": "no_placeholder", "check": "no_placeholder", "weight": 1}
+    ],
+    "answer": {
+      "tasks": [
+        {
+          "title": "Measure the dashboard render cost before changing it",
+          "acceptance": ["a trace of the dashboard render exists", "the slowest component is named"],
+          "files": ["src/dashboard/Dashboard.tsx"]
+        }
+      ],
+      "questions": [
+        {"id": "q1", "text": "Which view is slow: the overview or a specific widget?"}
+      ]
+    }
+  }
+]
