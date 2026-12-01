@@ -441,6 +441,46 @@ function M.protected_findings(changed_files, protected_paths)
   return findings
 end
 
+-- Diff size -------------------------------------------------------------------
+
+-- A diff nobody can read is a diff nobody reviews: past the bound, the change is
+-- refused with the count and the remedy instead of being handed to a model that
+-- will skim it. 0 (the default) disables the gate.
+function M.diff_size_findings(diff_text, max_lines)
+  local bound = tonumber(max_lines) or 0
+  if bound < 1 then
+    return {}
+  end
+  local text = tostring(diff_text or "")
+  local lines, changed = 0, 0
+  for line in text:gmatch("[^\n]+") do
+    lines = lines + 1
+    local head = line:sub(1, 1)
+    if head == "+" or head == "-" then
+      if line:sub(1, 3) ~= "+++" and line:sub(1, 3) ~= "---" then
+        changed = changed + 1
+      end
+    end
+  end
+  -- `changed` counts only real diff lines, so a long context does not trip a
+  -- gate that is about the size of the change.
+  if changed <= bound then
+    return {}
+  end
+  return {
+    {
+      severity = "blocking",
+      rule = "diff_too_large",
+      message = string.format(
+        "the change is %d lines (bound %d): split the task so each pull request stays reviewable and revertable",
+        changed, bound),
+      path = nil,
+      changed_lines = changed,
+      max_diff_lines = bound,
+    },
+  }
+end
+
 -- Diff ------------------------------------------------------------------------
 
 -- The diff of exactly the commit under review, against the merge base of the
@@ -1297,6 +1337,30 @@ local function review_impl(opts)
   local diff_text, derr = M.diff(worktree, base, sha, opts)
   if not diff_text then
     return { ok = false, error = derr, round = round, sha = sha }
+  end
+
+  -- A change past the size bound is decided here, without a model turn: the
+  -- remedy is "split the task", not "review harder".
+  local size = M.diff_size_findings(diff_text, opts.max_diff_lines)
+  if #size > 0 then
+    local stored, serr = M.store(opts.state, root, task_id, {
+      round = round,
+      max_rounds = max_rounds,
+      commit_sha = sha,
+      findings = size,
+    })
+    if not stored then
+      return {
+        ok = false, error = serr, findings = size,
+        round = round, sha = sha, diff_too_large = true,
+      }
+    end
+    local _, comment_error = post_findings(opts, task_id, size, round, sha)
+    return apply_verdict(opts, task_id, root, round, max_rounds, size,
+      previous.findings, sha, {
+        diff_too_large = true,
+        comment_error = comment_error,
+      })
   end
 
   local checks = M.checks_report(root, task_id, opts)

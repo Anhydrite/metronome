@@ -297,6 +297,7 @@ function M.validate(config)
   config.review.no_mistakes_bin = config.review.no_mistakes_bin or "no-mistakes"
   config.review.max_rounds = config.review.max_rounds or 3
   config.review.require_checks_green = config.review.require_checks_green ~= false
+  config.review.max_diff_lines = tonumber(config.review.max_diff_lines) or 0
   config.review.gating_severities = config.review.gating_severities
     or { GATING_DEFAULT[1], GATING_DEFAULT[2] }
   config.review.protected_paths = with_protected_floor(config.review.protected_paths)

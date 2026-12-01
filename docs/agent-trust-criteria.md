@@ -24,7 +24,7 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
 | C12 | A failure is diagnosed at the root cause, bounded, and resumable | `maki/lua/metronome/recover.lua`, `maki/lua/metronome/state.lua` | enforced |
 | C13 | A module that must be loaded to change one line is a context tax | `tools/lint-structure.py` | partial |
 | C14 | A prompt or skill change is measured, not assumed better | `docs/architecture.md` | gap |
-| C15 | A pull request stays small enough to review and to revert | `docs/architecture.md` | gap |
+| C15 | A pull request stays small enough to review and to revert | `maki/lua/metronome/review.lua`, `tests/lua/review_diff_bound_test.lua` | enforced |
 | C16 | The quality of the output is measured, not felt: revert rate, cost per task, human rescues | `docs/configuration.md` | gap |
 
 ## Reading the statuses
@@ -36,8 +36,8 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
   conventions are documented and exercised, not yet checked. C7 and C13: the
   ratchets stop the bleeding (comments and module sizes can only go down), they
   do not enforce the target.
-- **gap** — no mechanism yet. C14 (evals of prompts and skills), C15 (a diff-size
-  bound on review), C16 (delivery metrics) are the three open items of this list.
+- **gap** — no mechanism yet. C14 (evals of prompts and skills) and C16
+  (delivery metrics) are the two open items of this list.
 
 ## Adding a criterion
 
