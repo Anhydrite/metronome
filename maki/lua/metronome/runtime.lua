@@ -1218,6 +1218,8 @@ function M.new(deps)
             auto_rebase = auto_rebase,
             verify = cfg.checks.re_run_after_merge ~= false,
             commands = task.checks or cfg.checks.default,
+            -- The project suite gates the base itself, before and after.
+            suite = cfg.checks.suite or {},
           })
         end)
         if not merged then
@@ -2619,6 +2621,9 @@ function M.new(deps)
           method = cfg.merge.method,
           verify = cfg.checks.re_run_after_merge ~= false,
           commands = checks,
+          -- A subtask merges into an epic branch, which no project suite
+          -- describes: only a merge onto the project base is gated by it.
+          suite = epic_subtask and {} or (cfg.checks.suite or {}),
           -- A subtask merges into the epic branch, which is not a deployable
           -- base: recording it as deploy-pending would ship work that never
           -- reached the project base.

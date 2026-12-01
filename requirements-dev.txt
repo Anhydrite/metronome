@@ -1,0 +1,6 @@
+# Toolchain for scripts/validate.sh and the tools/ validators.
+#
+# Python 3.11+ is required (tomllib). `jsonschema` validates every schema and
+# the shipped template. CI installs this file (.github/workflows/ci.yml); a
+# local run refuses with this command instead of a stack trace per check.
+jsonschema>=4.0

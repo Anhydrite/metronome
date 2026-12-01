@@ -45,6 +45,9 @@ thinking = "medium"
 [checks]
 # Commands that prove a task is done. A task's own checks override this.
 default = ["npm test"]
+# The project-wide checks: run on the base before a merge and on the merged
+# base after it. A task's own checks prove its branch, not the union.
+# suite = ["bash scripts/validate.sh"]
 re_run_after_merge = true
 timeout_secs = 600
 

@@ -76,6 +76,17 @@ echo "Metronome validation"
 echo "  root: $ROOT"
 echo ""
 
+# Preflight: the validator is only as good as its toolchain. A missing module is
+# named with the command that fixes it, instead of a stack trace per check.
+if ! python3 -c 'import sys; assert sys.version_info >= (3, 11); import jsonschema, tomllib' >/dev/null 2>&1; then
+  {
+    echo "FAIL: python3 >= 3.11 with jsonschema is required by the validator"
+    echo "      fix: pip install -r requirements-dev.txt"
+    echo "      found: $(python3 -V 2>&1)"
+  } >&2
+  exit 1
+fi
+
 # Schemas, roles, prompts, thinking levels and statuses ----------------------
 
 if python3 - "$ROOT" <<'PY'
@@ -279,6 +290,22 @@ if [[ -f "$ROOT/tests/validate-task.sh" ]]; then
   fi
 else
   echo "note: no tests/validate-task.sh under $ROOT; task contract skipped for this partial fixture"
+fi
+
+# Structure ------------------------------------------------------------------
+
+# Static checks a Lua tree cannot get from a compiler: no duplicated document,
+# the declared pair stays one document, and the comment and size ratchets hold.
+# tools/lint-structure.py owns the baselines; --report prints new ones.
+if [[ -f "$SELF_ROOT/tools/lint-structure.py" ]]; then
+  if lint_out="$(python3 "$SELF_ROOT/tools/lint-structure.py" --root "$ROOT" 2>&1)"; then
+    ok "structure"
+  else
+    fail "tools/lint-structure.py found problems"
+    printf '%s\n' "$lint_out" >&2
+  fi
+else
+  fail "missing tools/lint-structure.py"
 fi
 
 echo ""

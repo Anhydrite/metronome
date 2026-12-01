@@ -1,0 +1,66 @@
+name: gate
+
+# The hard, forced layer: a pull request that breaks a schema, the prompts, the
+# config, the structure ratchets or the documents does not merge. Without this
+# file the gate is a script a human must remember to run, and a base goes red.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install jsonschema
+        run: pip install --quiet jsonschema
+
+      - name: validate (schemas, roles, prompts, config, task contract, structure)
+        run: bash scripts/validate.sh
+
+      - name: validate refuses drift
+        run: bash tests/validate.sh
+
+      - name: structure ratchets refuse to be loosened
+        run: bash tests/lint-structure.sh
+
+      - name: documents describe the product that exists
+        run: bash tests/docs.sh
+
+      - name: agent documents
+        run: bash tests/agent-docs.sh
+
+      - name: config schema
+        run: bash tests/config-schema.sh
+
+      - name: journal schema
+        run: bash tests/schema-state.sh
+
+      - name: installer
+        run: bash tests/install.sh
+
+      - name: archive
+        run: bash tests/archive.sh
+
+  # The unit and integration suite runs inside maki's Lua host (tests/run-lua.sh)
+  # and needs a `maki` binary, which this workflow does not install. Enable the
+  # job by setting the repository variable METRONOME_LUA_SUITE=on once the
+  # runner image provides maki. It is opt-in rather than skipped-on-failure so a
+  # missing host is visible instead of silently green.
+  lua-suite:
+    if: vars.METRONOME_LUA_SUITE == 'on'
+    runs-on: [self-hosted, maki]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/run-lua.sh

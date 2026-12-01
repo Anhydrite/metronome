@@ -83,7 +83,8 @@ thinking = "medium"
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `default` | array of strings | `[]` | Commands that prove a task is done. A task's own `checks` override this. |
-| `re_run_after_merge` | boolean | `true` | Re-run the checks on the merged base before recording the merge. |
+| `suite` | array of strings | `[]` | The project-wide checks. Run on the base before a merge and on the merged base after it. A task's own checks prove its branch, not the union: with several tasks merging independently every one can be green while the base is red. A red base refuses the merge with cause `base_red`, names the failing command and resumes once the base is green. Empty disables the gate. |
+| `re_run_after_merge` | boolean | `true` | Re-run the checks on the merged base before recording the merge; with a `suite` set, the suite is what runs. |
 | `timeout_secs` | integer | `600` | Per-command timeout. |
 
 A task is done when these commands exit 0, not when a model says so. A red check rolls the worktree back to its last checkpoint.
@@ -113,7 +114,7 @@ A failure refuses the binding: `init` writes no state, `config` leaves `config.t
 | `gating_severities` | array of `"blocking"`/`"major"` | `["blocking", "major"]` | The severities that alone open another implementation round. `minor` and `nit` are mirrored onto the PR and never re-open a round. `["blocking"]` is the stricter policy; an unknown name is refused. |
 | `max_rounds` | integer, 1–10 | `3` | Safety valve: the number of rounds after which a review that keeps producing *new* gating findings escalates. It is not the normal outcome of a review. |
 | `require_checks_green` | boolean | `true` | Refuse a review when the checks report is red or missing. |
-| `protected_paths` | array of strings | `["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]` | A diff touching any of these is a blocking finding, decided before the reviewer model is called. |
+| `protected_paths` | array of strings | `["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md"]` | A diff touching any of these is a blocking finding, decided before the reviewer model is called. Your list is added to a floor of `review-rules.md`, `AGENTS.md`, `.metronome/` and `deploy.md`: it can add paths, never remove those four, so no config can let an agent rewrite the rules it obeys. |
 
 A review converges on the delta, not on the absence of remarks: a round with no
 new gating finding is `approved`, so `minor`/`nit` findings never cost a round.
@@ -212,6 +213,8 @@ thinking = "medium"
 
 [checks]
 default = ["npm test"]
+# The project-wide proof of the base, before and after the merge.
+suite = ["bash scripts/validate.sh"]
 re_run_after_merge = true
 timeout_secs = 600
 

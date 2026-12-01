@@ -23,7 +23,7 @@ A model saying "done" is not done. Metronome makes the pipeline the source of tr
 
 - **Checks are executable.** A task is done when its declared commands exit `0`, not when a model says so.
 - **Review is exact.** The reviewer gates one commit SHA; if the branch moves during the review, the answer is refused.
-- **Merge is proven.** The PR is squash-merged, then the checks are re-run on the merged base. A red base fails the task.
+- **Merge is proven.** `checks.suite` — the project-wide checks — runs on the base before the PR is merged, then the merged base is proven again. A red base is refused with cause `base_red`, naming the failing command, and the task resumes once the base is green: a task's own checks prove its branch, never the union.
 - **Deploy is guarded.** Deploy starts only from `merged`, with a really merged PR, green checks and an existing `deploy.md`.
 
 ## Installation
@@ -189,9 +189,11 @@ tests/stress-e2e.sh     # full-scale CI gate around scripts/e2e-stress.sh
 tests/run-lua.sh        # Lua unit and integration suite
 tests/stress16.sh       # real 16-task run + simulated-loss control (invoked explicitly)
 tests/loss-verifier-selftest.sh  # T0: prove the loss verifier detects a simulated loss
+tools/lint-structure.py # structural ratchets; --report prints new baselines
+tests/lint-structure.sh # T0: prove each ratchet refuses to be loosened
 ```
 
-`scripts/validate.sh` refuses drift between `roles.lua`, the prompts, the config schema and the template. `scripts/e2e.sh` creates a throwaway repo, a bare remote and a fake `gh`, then drives init, submit, questions, implementation, review, merge, deploy, resume and the protected-path guard end to end.
+`scripts/validate.sh` refuses drift between `roles.lua`, the prompts, the config schema and the template, and runs `tools/lint-structure.py` — the static layer Lua has no compiler for: no duplicated document, `AGENTS.md` stays a symlink to `system-prompt.md`, and the comment and module-size ratchets can only go down (`--report` prints new baselines). `tests/lint-structure.sh` proves each ratchet refuses to be loosened, and `.github/workflows/ci.yml` runs these gates on every push and pull request. `scripts/e2e.sh` creates a throwaway repo, a bare remote and a fake `gh`, then drives init, submit, questions, implementation, review, merge, deploy, resume and the protected-path guard end to end.
 
 `tests/stress16.sh` is the 16-task loss harness: it runs 16 tasks on one shared base, drives them through `tests/e2e/stress_driver.lua` and verifies the fresh final base with `tests/loss_verify.py` against `tests/stress16/plan.json`. It proves the union invariant — every change a task asked for is present in the final base, a shared file holds the union of every task's changes (never one task overwriting another at a rebase or squash), and no file or hunk disappears unless a task explicitly asked for it. Any loss fails the harness by naming the task, the file and the hunk. It is a standalone test, invoked explicitly outside `scripts/validate.sh` (like `tests/parallel-harness.sh`), so validation never runs 16 extra worktrees.
 

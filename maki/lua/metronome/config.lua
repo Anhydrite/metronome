@@ -36,6 +36,30 @@ local GATING_SEVERITIES = {
 
 local GATING_DEFAULT = { "blocking", "major" }
 
+-- Paths a project may add to but never remove from `review.protected_paths`.
+-- They carry the rules the pipeline itself obeys, so a project that emptied the
+-- list would be asking its agents to rewrite the constraint that forbids the
+-- edit (P7). The declared order is kept; the floor is appended, never merged
+-- over it, so an explicit list still reads as the author wrote it.
+local PROTECTED_FLOOR = { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }
+
+local function with_protected_floor(declared)
+  local paths, seen = {}, {}
+  local function add(entry)
+    if type(entry) == "string" and entry ~= "" and not seen[entry] then
+      seen[entry] = true
+      paths[#paths + 1] = entry
+    end
+  end
+  for _, entry in ipairs(declared or {}) do
+    add(entry)
+  end
+  for _, entry in ipairs(PROTECTED_FLOOR) do
+    add(entry)
+  end
+  return paths
+end
+
 -- Parsing -------------------------------------------------------------------
 
 local function trim(s)
@@ -252,6 +276,7 @@ function M.validate(config)
   config.checks = config.checks or {}
   config.checks.default = config.checks.default or {}
   config.checks.re_run_after_merge = config.checks.re_run_after_merge ~= false
+  config.checks.suite = config.checks.suite or {}
   config.checks.timeout_secs = config.checks.timeout_secs or 600
 
   config.review = config.review or {}
@@ -261,8 +286,7 @@ function M.validate(config)
   config.review.require_checks_green = config.review.require_checks_green ~= false
   config.review.gating_severities = config.review.gating_severities
     or { GATING_DEFAULT[1], GATING_DEFAULT[2] }
-  config.review.protected_paths = config.review.protected_paths
-    or { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }
+  config.review.protected_paths = with_protected_floor(config.review.protected_paths)
 
   config.merge = config.merge or {}
   config.merge.auto_merge = config.merge.auto_merge or false

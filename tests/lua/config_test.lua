@@ -315,6 +315,70 @@ gating_severities = ]] .. value .. "\n")
   eq(strict_err, nil, "a blocking-only gating list is accepted")
   eq(strict ~= nil and strict.review.gating_severities[1], "blocking", "blocking-only list kept")
 
+  -- The protected-path floor. A project may add paths but never remove the ones
+  -- that carry the rules it obeys: otherwise `protected_paths = []` would let an
+  -- agent rewrite the very constraint that forbids it (P7).
+  local function with_protected(value)
+    return config.parse([[
+[project]
+repo = "/tmp/repo"
+base_ref = "main"
+
+[roles.qualifier]
+model = "a/b"
+thinking = "high"
+
+[roles.analyst]
+model = "a/b"
+thinking = "low"
+
+[roles.implementer]
+model = "a/b"
+thinking = "max"
+
+[roles.reviewer]
+model = "a/b"
+thinking = "high"
+
+[roles.deployer]
+model = "a/b"
+thinking = "low"
+
+[review]
+protected_paths = ]] .. value .. "\n")
+  end
+
+  local function contains(list, needle)
+    for _, entry in ipairs(list or {}) do
+      if entry == needle then
+        return true
+      end
+    end
+    return false
+  end
+
+  local empty, empty_err = config.validate(with_protected("[]"))
+  eq(empty_err, nil, "an empty protected_paths list is accepted")
+  eq(contains(empty and empty.review.protected_paths, "review-rules.md"), true,
+    "the floor restores review-rules.md")
+  eq(contains(empty and empty.review.protected_paths, "AGENTS.md"), true,
+    "the floor restores AGENTS.md")
+  eq(contains(empty and empty.review.protected_paths, ".metronome/"), true,
+    "the floor restores .metronome/")
+  eq(contains(empty and empty.review.protected_paths, "deploy.md"), true,
+    "the floor restores deploy.md")
+
+  local extra, extra_err = config.validate(with_protected('["release.md"]'))
+  eq(extra_err, nil, "a custom protected_paths list is accepted")
+  eq(extra.review.protected_paths[1], "release.md", "the custom path keeps its place")
+  eq(contains(extra and extra.review.protected_paths, "AGENTS.md"), true,
+    "a custom list gains the floor")
+
+  local full, full_err = config.validate(with_protected(
+    '["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md", "docs/"]'))
+  eq(full_err, nil, "the declared defaults plus an extra path are accepted")
+  eq(#full.review.protected_paths, 5, "the floor adds no duplicate to the declared list")
+
   -- Loading the shipped template through the real loader.
   local loaded, lerr = config.load(maki.fs.joinpath(cwd, "templates", "config.toml"))
   eq(lerr, nil, "shipped template loads")
