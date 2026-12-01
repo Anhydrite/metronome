@@ -27,3 +27,6 @@ tests/lua-results.txt
 # Written by tests/crash-recovery.sh
 tests/recover-request.txt
 tests/recover-result.txt
+
+# Python bytecode from tools/
+__pycache__/
