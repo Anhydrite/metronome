@@ -5,7 +5,7 @@ Lua has no compiler to lean on, so the layer that must stay deterministic is
 this file: the checks below are the ones a human reviewer would otherwise repeat
 by hand, and repeating them is exactly what a reviewer forgets.
 
-Four contracts, each enforced rather than described:
+Five contracts, each enforced rather than described:
 
 1. No two tracked files are byte-identical. Duplicated prose drifts, and both
    copies then claim to be the rule. The single declared exception is listed in
@@ -18,6 +18,8 @@ Four contracts, each enforced rather than described:
 4. Size ratchet. A module over its recorded size is a context tax on every
    agent that must touch it. Existing sizes are frozen; a file may shrink, and
    a new file may not be born large.
+5. Criteria table. `docs/agent-trust-criteria.md` is parsed: every criterion
+   cites paths that must exist and a status that means one.
 
 `--report` prints the current numbers in the exact shape to paste back into the
 ratchets, so a deliberate change is a reviewable edit to this file and nothing
@@ -32,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -141,6 +144,60 @@ def check_duplicates(root: Path, files: list[Path]) -> bool:
         )
     if healthy:
         ok("duplicates")
+    return healthy
+
+
+CRITERIA_DOC = "docs/agent-trust-criteria.md"
+CRITERIA_STATUSES = {"enforced", "partial", "gap"}
+
+
+def check_criteria(root: Path) -> bool:
+    """Every criterion cites a path that exists, and a status that means one.
+
+    The criteria table is the one place where prose is allowed to describe the
+    work: it earns that by being parsed. A row that cites a file nobody wrote is
+    a wish, and a wish is exactly what an agent will treat as satisfied.
+    """
+    doc = root / CRITERIA_DOC
+    if not doc.is_file():
+        return True  # partial fixture tree
+    healthy = True
+    seen_ids = set()
+    for number, line in enumerate(
+        doc.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+    ):
+        if not line.startswith("| C"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 4:
+            healthy = False
+            fail(f"{CRITERIA_DOC}:{number}: a criterion row needs 4 cells")
+            continue
+        cid, _, enforced_by, status = cells[0], cells[1], cells[2], cells[3]
+        if cid in seen_ids:
+            healthy = False
+            fail(f"{CRITERIA_DOC}:{number}: duplicate criterion id {cid}")
+        seen_ids.add(cid)
+        if status not in CRITERIA_STATUSES:
+            healthy = False
+            fail(
+                f"{CRITERIA_DOC}:{number}: {cid} has status '{status}', "
+                f"expected one of {sorted(CRITERIA_STATUSES)}"
+            )
+        paths = re.findall(r"`([^`]+)`", enforced_by)
+        if not paths:
+            healthy = False
+            fail(f"{CRITERIA_DOC}:{number}: {cid} cites no enforced-by path")
+        for cited in paths:
+            if (root / cited).exists():
+                continue
+            healthy = False
+            fail(
+                f"{CRITERIA_DOC}:{number}: {cid} cites '{cited}', "
+                "which does not exist — a criterion without a mechanism is a wish"
+            )
+    if healthy:
+        ok("criteria")
     return healthy
 
 
@@ -254,6 +311,7 @@ def main() -> int:
     results = [
         check_duplicates(root, text_files(root)),
         check_declared_identical(root),
+        check_criteria(root),
         check_comment_ratchet(root),
         check_size_ratchet(root),
     ]
