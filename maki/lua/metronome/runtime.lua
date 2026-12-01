@@ -384,6 +384,7 @@ local function normalize_init(input, paths, current)
         { "blocking", "major" }),
       protected_paths = pick(flat, current_review, "review.protected_paths",
         { "review-rules.md", "AGENTS.md", ".metronome/", "deploy.md" }),
+      max_diff_lines = as_number(pick(flat, current_review, "review.max_diff_lines", 0), 0),
     },
     merge = {
       method = pick(flat, current_merge, "merge.method", "squash"),
@@ -454,6 +455,7 @@ local function render_config(answers)
   lines[#lines + 1] = "engine = " .. toml_string(review.engine or "model")
   lines[#lines + 1] = "no_mistakes_bin = " .. toml_string(review.no_mistakes_bin or "no-mistakes")
   lines[#lines + 1] = "max_rounds = " .. s(review.max_rounds or 3)
+  lines[#lines + 1] = "max_diff_lines = " .. s(review.max_diff_lines or 0)
   lines[#lines + 1] = "require_checks_green = " .. b(review.require_checks_green ~= false)
   lines[#lines + 1] = "gating_severities = " .. toml_array(review.gating_severities
     or { "blocking", "major" })
@@ -2508,6 +2510,7 @@ function M.new(deps)
           session_opts = session.reviewer,
           fence = deps.fence,
           max_rounds = (cfg.review and cfg.review.max_rounds) or 3,
+          max_diff_lines = (cfg.review and cfg.review.max_diff_lines) or 0,
           -- The severity threshold travels with every round: the code default
           -- (blocking+major) applies when the config does not name one.
           gating_severities = (cfg.review and cfg.review.gating_severities)

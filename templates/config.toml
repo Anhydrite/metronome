@@ -56,6 +56,10 @@ engine = "model"
 no_mistakes_bin = "no-mistakes"
 max_rounds = 3
 require_checks_green = true
+# The largest change a task may produce, in added+removed diff lines. Past it the
+# review refuses with `diff_too_large` and the remedy is to split the task.
+# 0 (default) disables the bound.
+# max_diff_lines = 800
 # The severities that alone open another implementation round. Every other
 # finding is mirrored as a PR comment and never reopens the loop, so a review
 # converges once nothing blocking is left. Only "blocking" and "major" are
