@@ -23,7 +23,7 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
 | C11 | The rules and the harness are untouchable by the work they judge | `maki/lua/metronome/config.lua`, `tests/lua/protected_floor_test.lua` | enforced |
 | C12 | A failure is diagnosed at the root cause, bounded, and resumable | `maki/lua/metronome/recover.lua`, `maki/lua/metronome/state.lua` | enforced |
 | C13 | A module that must be loaded to change one line is a context tax | `tools/lint-structure.py` | partial |
-| C14 | A prompt or skill change is measured, not assumed better | `docs/architecture.md` | gap |
+| C14 | A prompt or skill change is measured, not assumed better | `evals/lib.py`, `evals/run.sh`, `tests/evals.sh` | partial |
 | C15 | A pull request stays small enough to review and to revert | `maki/lua/metronome/review.lua`, `tests/lua/review_diff_bound_test.lua` | enforced |
 | C16 | The quality of the output is measured, not felt: delivery, failures, rescues, cycle time | `tools/metronome-stats.py`, `tests/metronome-stats.sh` | enforced |
 
@@ -36,9 +36,14 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
   conventions are documented and exercised, not yet checked. C7 and C13: the
   ratchets stop the bleeding (comments and module sizes can only go down), they
   do not enforce the target.
-- **gap** — no mechanism yet. C14 (evals of prompts and skills) is the one open
-  item of this list: it needs a model budget, so it is not declared before it can
-  be measured.
+- **gap** — no mechanism yet. None at this time: every criterion has a
+  mechanism, and the three *partial* ones say what their mechanism does not yet
+  cover.
+
+C14 is *partial* rather than *enforced* for one honest reason: the scoring is
+deterministic and gated by CI on recorded answers, but a live run needs a model
+budget (`evals/run.sh --live`). The moment a live run joins the gate with a
+baseline, it becomes *enforced*.
 
 ## Adding a criterion
 

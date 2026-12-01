@@ -191,6 +191,7 @@ tests/stress16.sh       # real 16-task run + simulated-loss control (invoked exp
 tests/loss-verifier-selftest.sh  # T0: prove the loss verifier detects a simulated loss
 tools/lint-structure.py # structural ratchets; --report prints new baselines
 tools/metronome-stats.py # delivery report projected from state.jsonl
+evals/run.sh            # prompt evals: recorded answers in CI, --live for a real run
 tests/lint-structure.sh # T0: prove each ratchet refuses to be loosened
 ```
 

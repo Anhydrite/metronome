@@ -79,13 +79,13 @@ rm "$FIX/docs/architecture-copy.md"
 # place prose may describe the work, and it only earns that by being parsed.
 CRITERIA="$FIX/docs/agent-trust-criteria.md"
 cp "$CRITERIA" "$TMP/criteria.bak"
-sed -i 's#| `docs/architecture.md` | gap |#| `docs/never-written.md` | gap |#' "$CRITERIA"
+printf '| C99 | An invented criterion | `docs/never-written.md` | gap |\n' >>"$CRITERIA"
 if python3 "$LINT" --root "$FIX" >/dev/null 2>&1; then
   fail "a criterion citing a missing path was accepted"
 fi
 ok criteria-path
 cp "$TMP/criteria.bak" "$CRITERIA"
-sed -i 's#| `docs/architecture.md` | gap |#| `docs/architecture.md` | wish |#' "$CRITERIA"
+printf '| C99 | An invented criterion | `docs/architecture.md` | wish |\n' >>"$CRITERIA"
 if python3 "$LINT" --root "$FIX" >/dev/null 2>&1; then
   fail "a criterion with an invented status was accepted"
 fi
