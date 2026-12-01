@@ -74,6 +74,12 @@
           "items": { "type": "string", "minLength": 1 },
           "default": []
         },
+        "suite": {
+          "type": "array",
+          "description": "The project-wide checks. Run on the base before a merge and on the merged base after it, so a task's own green checks cannot land on a red union.",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
         "re_run_after_merge": { "type": "boolean", "default": true },
         "timeout_secs": { "type": "integer", "minimum": 1, "default": 600 }
       }

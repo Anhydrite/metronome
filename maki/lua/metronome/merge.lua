@@ -670,8 +670,102 @@ function M.verify_after_merge(opts)
   return result
 end
 
--- Run ------------------------------------------------------------------------
+-- Verify before merge -------------------------------------------------------
 
+-- Prove the base the merge is about to land on, in a detached throwaway
+-- worktree, with the project's own suite.
+--
+-- A task's declared checks say its change works on its own branch; they say
+-- nothing about the base it lands on. With several tasks merging independently,
+-- every task can be green while the union is red, so the base has to be proven
+-- before the merge is asked for. `verify_after_merge` keeps its own role: it
+-- proves the base the merge produced, this one proves the base it inherited.
+function M.verify_base(opts)
+  opts = type(opts) == "table" and opts or {}
+
+  local git = opts.git
+  if type(git) ~= "table"
+    or type(git.fetch) ~= "function"
+    or type(git.worktree_list) ~= "function"
+    or type(git.worktree_add) ~= "function"
+    or type(git.worktree_remove) ~= "function" then
+    return nil, "verify_base needs a git module with fetch, worktree_list, worktree_add and worktree_remove"
+  end
+
+  local checks = opts.checks
+  if type(checks) ~= "table" or type(checks.run) ~= "function" then
+    return nil, "verify_base needs a checks module with run"
+  end
+
+  if not is_non_empty(opts.repo) then
+    return nil, "verify_base needs a repo"
+  end
+  if not is_non_empty(opts.root) then
+    return nil, "verify_base needs a root"
+  end
+
+  local remote = is_non_empty(opts.remote) and opts.remote or "origin"
+  local base = is_non_empty(opts.base) and opts.base or "main"
+  local upstream = remote .. "/" .. base
+
+  local fetched, ferr = git.fetch(opts.repo, remote)
+  if not fetched then
+    return nil, "cannot fetch " .. upstream .. " before verifying it: " .. tostring(ferr)
+  end
+
+  local dir = fs.joinpath(opts.root, "merge-check")
+  local made, mkerr = fs.mkdir(dir, { parents = true })
+  if not made then
+    return nil, "cannot create merge-check directory: " .. tostring(mkerr)
+  end
+  local temp = fs.joinpath(dir, "base")
+
+  -- A previous run may have died before its cleanup: remove the stale worktree
+  -- before adding a new one, or `worktree add` refuses the path.
+  local listed, lerr = git.worktree_list(opts.repo)
+  if not listed then
+    return nil, lerr
+  end
+  for _, path in ipairs(listed) do
+    if path == temp then
+      local removed, rm_err = git.worktree_remove(opts.repo, temp, { force = true })
+      if not removed then
+        return nil, rm_err
+      end
+    end
+  end
+
+  local added, aerr = git.worktree_add(opts.repo, temp, nil, upstream, { detach = true })
+  if not added then
+    return nil, "cannot check out " .. upstream .. ": " .. tostring(aerr)
+  end
+
+  local result, cerr = checks.run(opts.commands or {}, {
+    worktree = temp,
+    timeout_ms = opts.timeout_ms,
+    root = opts.root,
+    -- One verify_base at a time per run: the base is shared, so the checks get a
+    -- fixed identity instead of a task's.
+    task_id = "base",
+  })
+
+  -- The temp worktree is removed whatever the verdict: a red base must not
+  -- leave a checkout behind for the next merge to trip over.
+  local removed, rm_err = git.worktree_remove(opts.repo, temp, { force = true })
+  if not result then
+    if not removed then
+      return nil, string.format("%s; cleanup failed: %s", tostring(cerr), tostring(rm_err))
+    end
+    return nil, cerr
+  end
+  if not removed then
+    result.cleanup_error = rm_err or "cannot remove the temp worktree"
+  end
+  result.upstream = upstream
+  return result
+end
+
+-- Run ------------------------------------------------------------------------
 -- A red merged base must be attributed to the task whose merge reddened it,
 -- with the cause: which declared check failed, its status and the first line it
 -- printed. `error` stays the stable summary the failure policy knows
@@ -736,6 +830,42 @@ local function merge_check_failure(result, upstream, base_sha)
     detail = detail,
     base = upstream,
     base_sha = base_sha,
+    failed = #failed,
+  }
+end
+
+-- Name the reason the base refused the merge: the failing command, its status
+-- and the first line it printed, on the exact upstream that was checked.
+local function base_red_failure(result, upstream)
+  result = type(result) == "table" and result or {}
+  local failed = type(result.failed) == "table" and result.failed or {}
+  local entry = failed[1]
+  local command = type(entry) == "table" and is_non_empty(entry.command)
+    and entry.command or "unknown check"
+  local status
+  if type(entry) == "table" and entry.timed_out then
+    status = "timed out"
+  elseif type(entry) == "table" and entry.code ~= nil then
+    status = "exit " .. tostring(entry.code)
+  else
+    status = "failed"
+  end
+  local detail = first_output_line(entry)
+
+  local message = string.format(
+    "base %s is red before this merge: `%s` %s; fix the base, then resume the task",
+    tostring(upstream or "the base"), command, status)
+  if detail then
+    message = message .. ": " .. detail
+  end
+
+  return {
+    message = message,
+    command = command,
+    code = type(entry) == "table" and entry.code or nil,
+    timed_out = type(entry) == "table" and entry.timed_out or nil,
+    detail = detail,
+    upstream = upstream,
     failed = #failed,
   }
 end
@@ -1040,6 +1170,54 @@ local function run_impl(opts)
     end
   end
 
+  -- Prove the base before asking for the merge -----------------------------
+  --
+  -- `checks.suite` runs on the base the PR is rebased onto, not on the branch:
+  -- a base already reddened by another task refuses this merge. With no suite
+  -- configured the gate is off and the previous behaviour is kept.
+  local base_gate = nil
+  if type(opts.suite) == "table" and #opts.suite > 0 then
+    local gate, gerr = M.verify_base({
+      git = git,
+      checks = opts.checks,
+      repo = opts.repo,
+      root = root,
+      base = base,
+      remote = remote,
+      commands = opts.suite,
+      timeout_ms = opts.timeout_ms,
+    })
+    local upstream = remote .. "/" .. base
+    if not gate then
+      local message = "cannot verify the base before merging: " .. tostring(gerr)
+      fail_task(state, root, id, message)
+      return { ok = false, error = message, rebase = rebase, base_red = true }
+    end
+    base_gate = gate
+    if gate.ok == false then
+      local failure = base_red_failure(gate, gate.upstream or upstream)
+      fail_task(state, root, id, failure.message)
+      return {
+        ok = false,
+        error = failure.message,
+        rebase = rebase,
+        base_red = true,
+        base_gate = gate,
+        base_failure = failure,
+        -- Nothing about this task is broken: the base is. The task resumes from
+        -- its checkpoint once the base is green again.
+        diagnosis = {
+          cause = "base_red",
+          message = failure.message,
+          remedy = "fix the base, then resume the task",
+          transient = true,
+          retryable = true,
+          remediable = true,
+        },
+      }
+    end
+  end
+
   -- Merge the PR.
   local merged, mg_err, mg_diag = M.merge_pr({
     git = git,
@@ -1159,12 +1337,18 @@ local function run_impl(opts)
     end
   end
 
-  -- Re-run the checks on the merged base, unless the caller opted out.
+    -- Re-run the checks on the merged base, unless the caller opted out.
   local checks_result = nil
   if opts.verify ~= false then
     local commands = opts.commands
     if commands == nil then
       commands = type(task.checks) == "table" and task.checks or {}
+    end
+    if type(opts.suite) == "table" and #opts.suite > 0 then
+      -- With a project suite declared, the merged base is proven by the suite:
+      -- the task's own checks already ran on its branch, and a green branch on a
+      -- red union is exactly what the suite exists to catch.
+      commands = opts.suite
     end
     local cres, cverr = M.verify_after_merge({
       git = git,
