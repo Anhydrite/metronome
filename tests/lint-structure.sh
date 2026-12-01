@@ -31,13 +31,12 @@ ok repository
 
 # 2. A fixture that passes, then drifts --------------------------------------
 
+# The whole tree, minus the history: every contract is judged against the real
+# repository, and a partial copy would make the criteria table cite paths the
+# fixture does not have.
 FIX="$TMP/fixture"
 mkdir -p "$FIX"
-cp -R "$ROOT/maki" "$FIX/maki"
-cp -R "$ROOT/docs" "$FIX/docs"
-cp "$ROOT/README.md" "$FIX/README.md"
-cp "$ROOT/system-prompt.md" "$FIX/system-prompt.md"
-cp -P "$ROOT/AGENTS.md" "$FIX/AGENTS.md"
+tar -c --exclude=.git -C "$ROOT" . | tar -x -C "$FIX"
 
 [[ -L "$FIX/AGENTS.md" ]] || fail "the fixture did not keep AGENTS.md a symlink"
 python3 "$LINT" --root "$FIX" >/dev/null || fail "the baseline fixture does not lint"
@@ -75,6 +74,25 @@ if python3 "$LINT" --root "$FIX" >/dev/null 2>&1; then
 fi
 ok duplicates
 rm "$FIX/docs/architecture-copy.md"
+
+# A criterion that cites a file nobody wrote is refused: the table is the one
+# place prose may describe the work, and it only earns that by being parsed.
+CRITERIA="$FIX/docs/agent-trust-criteria.md"
+cp "$CRITERIA" "$TMP/criteria.bak"
+sed -i 's#| `docs/architecture.md` | gap |#| `docs/never-written.md` | gap |#' "$CRITERIA"
+if python3 "$LINT" --root "$FIX" >/dev/null 2>&1; then
+  fail "a criterion citing a missing path was accepted"
+fi
+ok criteria-path
+cp "$TMP/criteria.bak" "$CRITERIA"
+sed -i 's#| `docs/architecture.md` | gap |#| `docs/architecture.md` | wish |#' "$CRITERIA"
+if python3 "$LINT" --root "$FIX" >/dev/null 2>&1; then
+  fail "a criterion with an invented status was accepted"
+fi
+ok criteria-status
+cp "$TMP/criteria.bak" "$CRITERIA"
+python3 "$LINT" --root "$FIX" >/dev/null || fail "the restored criteria table was rejected"
+ok criteria-restored
 
 # A declared pair that stops pointing at its source is refused, whether it is a
 # stale symlink or a diverging copy.

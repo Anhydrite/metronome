@@ -173,6 +173,7 @@ A task that fails is never lost: `failed` is resumable from its last stable stat
 - `merge.verify_base` proves the base before a merge and `merge.verify_after_merge` proves the merged base; both run `checks.suite` in a detached throwaway worktree and remove it whatever the verdict, so a task's own green checks cannot land on a red union.
 - `tools/lint-structure.py` is the static layer Lua cannot get from a compiler: no two documents are byte-identical (`AGENTS.md` is a symlink to `system-prompt.md`, and a diverging copy fails), and the comment and module-size ratchets only go down. `--report` prints new baselines; `tests/lint-structure.sh` proves each ratchet refuses to be loosened.
 - `.github/workflows/ci.yml` runs these gates on every push and pull request, so a red base cannot be merged unnoticed.
+- `docs/agent-trust-criteria.md` is the checklist the pipeline is held to, one row per criterion with the mechanism that enforces it and its status (`enforced`, `partial`, `gap`). The table is parsed by `tools/lint-structure.py`: a cited path must exist, and a status must mean one.
 - `scripts/e2e.sh` drives the whole lifecycle on a disposable repository with a bare remote and a fake `gh`, and judges the remote and the journal, not a summary.
 - `scripts/e2e-shop.sh` builds a fake e-commerce project, splits it into products, accounts and orders tasks, fails the orders check once to prove the rollback-and-retry loop, deploys, and validates the delivered server over HTTP.
 

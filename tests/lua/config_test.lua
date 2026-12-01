@@ -377,7 +377,17 @@ protected_paths = ]] .. value .. "\n")
   local full, full_err = config.validate(with_protected(
     '["review-rules.md", "AGENTS.md", ".metronome/", "deploy.md", "docs/"]'))
   eq(full_err, nil, "the declared defaults plus an extra path are accepted")
-  eq(#full.review.protected_paths, 5, "the floor adds no duplicate to the declared list")
+  eq(full.review.protected_paths[1], "review-rules.md", "the declared order is kept")
+  eq(contains(full.review.protected_paths, "docs/"), true, "the extra path is kept")
+  -- No magic count: whatever the floor holds, a declared path appears once.
+  local seen, duplicates = {}, 0
+  for _, entry in ipairs(full.review.protected_paths) do
+    if seen[entry] then
+      duplicates = duplicates + 1
+    end
+    seen[entry] = true
+  end
+  eq(duplicates, 0, "the floor never duplicates a declared path")
 
   -- Loading the shipped template through the real loader.
   local loaded, lerr = config.load(maki.fs.joinpath(cwd, "templates", "config.toml"))
