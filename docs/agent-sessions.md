@@ -333,6 +333,14 @@ not an error: the defaults apply and the engine still runs.
 sub-agent session runs, and the task prompt arrives on its standard input, so a
 command with flags or quotes needs no escaping and no placeholder.
 
+## What the plugin still owns
+
+`maki/lua/metronome/engine.lua` is the single place the maki plugin runs the
+`metronome` binary: the board as JSON, the plan contract, the configuration with
+its sources. The engine's refusal sentence is kept verbatim, so a broken sheet
+names itself in the panel exactly as it names itself in a terminal. A viewer that
+re-derived any of it would be a second engine, and two engines disagree eventually.
+
 ## The skill
 
 `engine/skill/SKILL.md` is the portable half's interface: it tells an agent to run

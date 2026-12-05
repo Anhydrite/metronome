@@ -112,6 +112,14 @@ The maki plugin keeps `ui/panel.lua` + `ui/render.lua` (+ the `/metronome` dispa
 shells over the CLI) and loses every scheduling, model and git call. It reads `state.json` and
 the JSONL tail; it writes nothing but UI state.
 
+Started: `maki/lua/metronome/engine.lua` is now the only place the plugin runs the
+binary — `board --json`, `plan check`, `config show`, decoded, with the engine's own
+refusal sentence kept. `tests/lua/engine_test.lua` drives a fake `metronome` script,
+so the argv and the parsing are proven without a Rust build. What is left is the
+deletion: `pipeline.lua`, `implement.lua`, `checks.lua`, `converge.lua` and
+`recover.lua` still decide, and T-20261205-lu4a in `.metronome/plan.json` is that
+cut, with its acceptance spelled out.
+
 ### 5. Language
 
 Rust, single static-ish binary (`metronome`) installed by `scripts/install.sh`: no runtime
