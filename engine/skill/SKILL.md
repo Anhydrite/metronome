@@ -72,10 +72,13 @@ refusal as what it is: the task is not deliverable, not "the PR failed".
 
 ## Nothing lands on the base branch
 
-With `--repo`, a task works in `<state>/worktrees/<task>` on `metronome/<task>`:
-its own tree, its own branch, committed only when the turn changed something. The
-base branch stays untouched until a merge. If a turn "succeeded" but the commit is
-`-`, nothing changed -- say so instead of inventing progress.
+A task with a repository runs in its own worktree, `<state>/worktrees/<task>`, on
+the branch `metronome/<task>`: its own tree, its own branch, committed only when
+the turn changed something. `tick` gives the session the repository it was started
+in whenever that is a git work tree, so a pass launched from a checkout isolates
+the turn without an explicit `--repo`. The base branch stays untouched until a
+merge. If a turn "succeeded" but the commit is `-`, nothing changed -- say so
+instead of inventing progress.
 
 ## A session parks; a message wakes it
 

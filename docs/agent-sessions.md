@@ -155,12 +155,23 @@ metronome run --task T-… --repo /path/to/repo --base-ref main
 <state>/worktrees/<task>   on branch metronome/<task>
 ```
 
+What that means for a task is one branch, one commit, one diff for the
+convergence: every turn in the tree commits on `metronome/<task>` only when it
+changed something, and `converge check` judges that single branch against the
+merge-base with `base_ref`. There is no second tree to reconcile.
+
 Two rules earn their keep. A worktree is **reused**, never re-created: the check
 is git's own `worktree list --porcelain` compared by canonical path, because
 re-adding a path git already knows is the `worktree_exists` loop. And a commit
 happens only when the turn left something to commit, on the task's branch, with
 the task in the subject (`feat(T-…): …`) -- an empty turn leaves no empty commit.
 The base branch is untouched: nothing lands there until a merge.
+
+`tick` gives the session the repository it was started in whenever that is a git
+work tree, so a pass run from a checkout isolates the turn in
+`<state>/worktrees/<task>`. A directory without a repository has nothing to cut a
+worktree from, so it keeps running in place: refusing there would refuse every
+test.
 
 Paths are made absolute before git sees them: git resolves a relative worktree
 path against its own working directory, so a relative `--state-dir` would put the
