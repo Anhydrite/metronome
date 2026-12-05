@@ -14,6 +14,9 @@
 mod annex;
 mod board;
 mod plan;
+mod run;
+mod sched;
+mod tmux;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,7 +28,12 @@ fn usage() -> ! {
   metronome board [--json] [--plan PATH] [--state-dir DIR]
   metronome annex report --task ID --phase PHASE [--role R] [--state-dir DIR]
                        [--session NAME] [--model M] [--progress TEXT]
-                       [--tokens N] [--started-at EPOCH]"
+                       [--tokens N] [--started-at EPOCH]
+  metronome run --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
+                [--plan PATH] [--session NAME] [--model M]
+  metronome tick [--plan PATH] [--state-dir DIR] [--max-parallel N] [--cwd DIR]
+                 [--command TEMPLATE] [--dry-run]
+  metronome daemon [--interval SECS] (same options as tick)"
     );
     std::process::exit(2)
 }
@@ -77,6 +85,9 @@ fn main() {
         Some("plan") => cmd_plan(&args[1..]),
         Some("board") => cmd_board(&args[1..]),
         Some("annex") => cmd_annex(&args[1..]),
+        Some("run") => cmd_run(&args[1..]),
+        Some("tick") => cmd_tick(&args[1..]),
+        Some("daemon") => cmd_daemon(&args[1..]),
         _ => usage(),
     };
     std::process::exit(code);
@@ -171,6 +182,167 @@ fn cmd_annex(args: &[String]) -> i32 {
             eprintln!("FAIL {err}");
             1
         }
+    }
+}
+
+/// Render the command a session runs: this binary, `run`, the task, and every
+/// option the wrapper needs. Quoted once, here, so nothing else has to know how.
+fn session_command(task: &str, role: &str, plan: &PathBuf, state_dir: &PathBuf, backend: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "metronome".to_string());
+    let words = [
+        exe.as_str(),
+        "run",
+        "--task",
+        task,
+        "--role",
+        role,
+        "--plan",
+        &plan.display().to_string(),
+        "--state-dir",
+        &state_dir.display().to_string(),
+        "--command",
+        backend,
+    ];
+    words.iter().map(|word| tmux::shell_quote(word)).collect::<Vec<_>>().join(" ")
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage() };
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let role = flags
+        .get("role")
+        .or_else(|| task.role.as_ref())
+        .cloned()
+        .unwrap_or_else(|| "implementer".to_string());
+    let backend = flags.get("command").cloned().unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let session = flags.get("session").cloned().unwrap_or_else(|| annex::session_name(task_id));
+    match run::run_turn(&state, task, &role, &backend, flags.get("model").cloned(), session) {
+        Ok(outcome) => {
+            println!(
+                "{} {} tokens={} log={}",
+                outcome.annex.task,
+                outcome.annex.phase,
+                outcome.annex.tokens.total(),
+                outcome.log.display()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            1
+        }
+    }
+}
+
+fn cmd_tick(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let max_parallel = flags
+        .get("max-parallel")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1usize)
+        .max(1);
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let backend = flags.get("command").cloned().unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let dry_run = flags.contains_key("dry-run");
+
+    if !dry_run && !tmux::available() {
+        eprintln!("FAIL tmux is not installed: an agent runs in its own session");
+        return 1;
+    }
+    let live = tmux::sessions();
+    let annexes = annex::read_all(&state);
+    let decision = sched::decide(&plan, &annexes, &live, max_parallel);
+
+    for task in &decision.dead {
+        let mut record = annexes
+            .iter()
+            .find(|annex| &annex.task == task)
+            .cloned()
+            .unwrap_or_else(|| annex::Annex::new(task, "dead"));
+        record.phase = "dead".to_string();
+        record.updated_at = annex::now();
+        record.progress = Some(format!("session {} is gone", record.session));
+        if !dry_run {
+            if let Err(err) = annex::write(&state, &record) {
+                eprintln!("FAIL {err}");
+                return 1;
+            }
+        }
+        println!("dead {task} (session {} is gone)", record.session);
+    }
+
+    for task in &decision.start {
+        let session = annex::session_name(task);
+        let role = plan
+            .task(task)
+            .and_then(|entry| entry.role.clone())
+            .unwrap_or_else(|| "implementer".to_string());
+        let command = session_command(task, &role, &path, &state, &backend);
+        if dry_run {
+            println!("would start {task}: tmux new-session -d -s {session} -c {cwd} {command}");
+            continue;
+        }
+        if let Err(err) = tmux::spawn(&session, &cwd, &command) {
+            eprintln!("FAIL {task}: {err}");
+            return 1;
+        }
+        println!("start {task} in {session}");
+    }
+
+    for task in &decision.waiting {
+        println!("wait {task} (no free slot, max-parallel={max_parallel})");
+    }
+    if decision.start.is_empty() && decision.dead.is_empty() && decision.waiting.is_empty() {
+        println!("nothing to do");
+    }
+    0
+}
+
+fn cmd_daemon(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let interval = flags
+        .get("interval")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(15)
+        .max(1);
+    println!("metronome daemon: one drain every {interval}s");
+    loop {
+        let mut tick_args: Vec<String> = args.iter().filter(|arg| *arg != "--interval").cloned().collect();
+        // `--interval N` is the loop's own business, not the pass's.
+        if let Some(at) = tick_args.iter().position(|arg| arg == &interval.to_string()) {
+            if at > 0 && tick_args[at - 1] == "--interval" {
+                tick_args.drain(at - 1..=at);
+            }
+        }
+        let code = cmd_tick(&tick_args);
+        if code != 0 {
+            eprintln!("metronome daemon: pass failed with {code}, continuing");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
     }
 }
 

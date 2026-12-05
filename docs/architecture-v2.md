@@ -161,7 +161,11 @@ The session half of this proposal is implemented and tested, not sketched:
 - `engine/tests/tmux.rs` — a real tmux session, reported through the real binary
   and read back with `tmux ls -F`.
 - `scripts/test-engine.sh` and an `engine` job in `.github/workflows/ci.yml`.
+- The supervisor: `metronome run` (one turn, prompt rendered from the task, log,
+  tokens, annex `done`/`blocked`), `metronome tick` (one drain pass: start,
+  dead, wait) and `metronome daemon`. The backend is a command template, so the
+  tests drive the whole loop in real tmux with a shell script instead of a model.
 
 See `docs/agent-sessions.md` for the contract. Still missing from the proposal:
-the supervisor (`metronome daemon` / `metronome tick`), the wrapper that runs a
-turn in its session, and the skill that drives them.
+the skill that drives the loop, the prompt files under `skills/metronome/`, and
+moving implement/checks/review/merge out of Lua (cut c).

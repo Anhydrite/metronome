@@ -1,0 +1,206 @@
+//! The supervisor, against a real tmux server and a fake backend.
+//!
+//! A tick is the smallest honest end-to-end: a plan on disk, no token spent, an
+//! agent launched in its own session, an annex that says `done`, and a second
+//! pass that finds nothing left to do. The fake backend stands where a model
+//! would be; everything else is the production path.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_metronome")
+}
+
+fn tmux_available() -> bool {
+    Command::new("tmux").arg("-V").output().map(|out| out.status.success()).unwrap_or(false)
+}
+
+fn workspace(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("metronome-sup-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn plan_with(tasks: &str) -> String {
+    format!(r#"{{"version":1,"base_ref":"main","epics":[],"tasks":[{tasks}]}}"#)
+}
+
+fn task(id: &str, depends_on: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","title":"title of {id}","depends_on":[{depends_on}],
+            "files":["src/{id}.rs"],"acceptance":["it works"],"checks":["true"],"role":"implementer"}}"#
+    )
+}
+
+/// A backend that answers like a model would: it reads the prompt and reports
+/// usage. No token is spent and no network is touched.
+fn fake_backend(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("backend.sh");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ncat > /dev/null\nprintf '{\"usage\":{\"input_tokens\":40,\"output_tokens\":2}}\\n'\n",
+    )
+    .unwrap();
+    path
+}
+
+fn tick(dir: &std::path::Path, extra: &[&str]) -> (bool, String) {
+    let plan = dir.join("plan.json");
+    let state = dir.join("state");
+    let mut args = vec![
+        "tick".to_string(),
+        "--plan".to_string(),
+        plan.display().to_string(),
+        "--state-dir".to_string(),
+        state.display().to_string(),
+        "--cwd".to_string(),
+        dir.display().to_string(),
+    ];
+    args.extend(extra.iter().map(|arg| arg.to_string()));
+    let output = Command::new(binary()).args(&args).output().expect("tick");
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+fn wait_for_phase(dir: &std::path::Path, task: &str, phase: &str) -> String {
+    let annex = dir.join("state").join("agents").join(format!("{task}.json"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&annex) {
+            if text.contains(&format!("\"phase\": \"{phase}\"")) {
+                return text;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{task} never reached {phase}: {:?}", std::fs::read_to_string(&annex));
+}
+
+#[test]
+fn a_tick_launches_the_ready_task_in_its_own_session_and_the_turn_is_recorded() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("run");
+    std::fs::write(dir.join("plan.json"), plan_with(&task("T-sup-0001", ""))).unwrap();
+    let backend = fake_backend(&dir);
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "tick failed: {out}");
+    assert!(out.contains("start T-sup-0001 in metronome/T-sup-0001"), "{out}");
+
+    let annex = wait_for_phase(&dir, "T-sup-0001", "done");
+    assert!(annex.contains("\"input\": 40"), "{annex}");
+    assert!(annex.contains("\"output\": 2"), "{annex}");
+
+    // The turn's own log carries the prompt and the backend's answer.
+    let runs = dir.join("state").join("runs").join("T-sup-0001");
+    let log = std::fs::read_dir(&runs)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains("turn-"))
+        .expect("a turn log");
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains("input_tokens"), "{text}");
+    let prompt = std::fs::read_to_string(runs.join("prompt.txt")).unwrap();
+    assert!(prompt.contains("You are the implementer for task T-sup-0001."), "{prompt}");
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+    assert!(out.contains("nothing to do"), "a done task must not be launched again: {out}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0001"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_slot_starts_one_task_and_the_next_pass_starts_the_follower() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("slots");
+    let tasks = format!(
+        "{},{}",
+        task("T-sup-0002", ""),
+        task("T-sup-0003", "\"T-sup-0002\"")
+    );
+    std::fs::write(dir.join("plan.json"), plan_with(&tasks)).unwrap();
+    let backend = fake_backend(&dir);
+    let command = format!("sh {}", backend.display());
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "2", "--command", &command]);
+    assert!(ok, "{out}");
+    // The follower waits on a dependency that has not reported done at decision time.
+    assert!(out.contains("start T-sup-0002"), "{out}");
+    assert!(!out.contains("start T-sup-0003"), "a dependency gates the follower: {out}");
+
+    wait_for_phase(&dir, "T-sup-0002", "done");
+    let (ok, out) = tick(&dir, &["--max-parallel", "2", "--command", &command]);
+    assert!(ok, "{out}");
+    assert!(out.contains("start T-sup-0003"), "{out}");
+    wait_for_phase(&dir, "T-sup-0003", "done");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0002"]).status();
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0003"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_session_killed_mid_turn_is_reported_dead_and_not_relaunched() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("dead");
+    std::fs::write(dir.join("plan.json"), plan_with(&task("T-sup-0004", ""))).unwrap();
+    let state = dir.join("state");
+    let session = "metronome/T-sup-0004";
+
+    // A session that exists but never reports: the annex says running.
+    let started = Command::new("tmux")
+        .args(["new-session", "-d", "-s", session, "sleep", "120"])
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let reported = Command::new(binary())
+        .args([
+            "annex", "report",
+            "--task", "T-sup-0004",
+            "--phase", "running",
+            "--session", session,
+            "--state-dir", state.to_str().unwrap(),
+        ])
+        .output()
+        .expect("annex report");
+    assert!(
+        reported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reported.stderr)
+    );
+
+    // Present: the pass leaves it alone.
+    let (ok, out) = tick(&dir, &["--max-parallel", "1"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("nothing to do"), "{out}");
+
+    Command::new("tmux").args(["kill-session", "-t", session]).status().unwrap();
+    let (ok, out) = tick(&dir, &["--max-parallel", "1"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("dead T-sup-0004"), "{out}");
+    assert!(!out.contains("start T-sup-0004"), "a dead task is not restarted: {out}");
+    let annex = std::fs::read_to_string(state.join("agents/T-sup-0004.json")).unwrap();
+    assert!(annex.contains("\"phase\": \"dead\""), "{annex}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

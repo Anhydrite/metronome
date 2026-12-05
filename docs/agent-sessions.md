@@ -104,6 +104,45 @@ A task the plan knows but no agent has touched reads `queued`; a task whose
 dependency has not reported `done` carries `[waiting on T-...]`; a report with no
 task in the plan is shown and noted instead of silently dropped.
 
+## The supervisor: `run`, `tick`, `daemon`
+
+An agent runs in its own session, and the loop that starts it lives outside any
+user session:
+
+```bash
+metronome run --task T-20261202-bbbb          # one turn, in the session you are in
+metronome tick --max-parallel 2 --dry-run    # what one drain pass would do
+metronome tick --max-parallel 2              # one drain pass
+metronome daemon --interval 15               # the loop, for metronome.supervisor
+```
+
+`run` is the wrapper a session executes: it renders the task into a prompt
+(files, acceptance, checks), puts it on the backend's stdin, streams the backend's
+output into `<state>/runs/<task>/turn-<epoch>.log`, sums the `input_tokens` /
+`output_tokens` the backend reports, and leaves the annex saying `done` -- or
+`blocked`, with the exit code, when the turn failed. A failed turn is parked on
+purpose: the scheduler never re-burns the same turn.
+
+`tick` is one pass over the plan:
+
+- **dead** -- an annex says `running` but its session is gone. The task is written
+  `dead` and its slot is freed, never relaunched automatically.
+- **start** -- every dependency reported `done`, at most `max_parallel` agents are
+  in flight, and the task reported neither `done`, `blocked`, `dead` nor a live
+  `running`. It spawns `metronome/<task>` with `run` inside.
+- **wait** -- ready, but no free slot. Printed, so the wait is not a mystery.
+
+The backend is a template, never a hard-coded model:
+
+```bash
+metronome tick --command "maki -p --output-format stream-json"   # the default
+metronome tick --command "claude -p"
+```
+
+Nothing in the engine knows how a model answers: the tests use a shell script
+that prints one usage block, so the whole supervisor is proven end to end in real
+tmux sessions without spending a token.
+
 ## What owns what
 
 | Question | Answer | Reader |
@@ -111,7 +150,8 @@ task in the plan is shown and noted instead of silently dropped.
 | What work exists, and what must it satisfy? | `.metronome/plan.json` | `metronome plan check`, the skill |
 | Where is one task, and what did it cost? | `agents/<task>.json` | `metronome board`, the skill |
 | Where is it right now, in one fork? | tmux session options | `tmux ls -F`, `tmux attach` |
-| How a turn is run | the harness in that session | not the engine |
+| When the next task starts | `metronome tick` / `metronome daemon` | the skill, a timer, or both |
+| How a turn is run | the harness command in that session | not the engine |
 
 The engine decides nothing: it validates the plan, records what a wrapper reports,
 and merges the two durable halves into one answer. That is what lets a skill drive
