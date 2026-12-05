@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run"; do
+for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "serve" "send"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -73,6 +73,13 @@ grep -q 'ASSERT the proof failed' "$TMP/red.out" || fail "the red check did not 
 python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["ok"] is False else 1)' \
   "$TMP/state-red/checks/T-skill-0001.json" || fail "the red report did not record ok=false"
 ok documented-commands
+# `send` queues before it announces, and says so when nobody is listening: a
+# message that no session will read must never look delivered.
+"$BIN" send --task T-skill-0002 --message "wake up" --state-dir "$TMP/state-send" >/dev/null 2>&1 \
+  && fail "send reported success with no session listening"
+grep -q 'wake up' "$TMP/state-send/inbox/T-skill-0002.jsonl" \
+  || fail "send did not queue the message before failing"
+ok parked-sessions
 
 # The phases the skill talks about are the phases the engine accepts.
 for phase in running verifying done blocked dead; do

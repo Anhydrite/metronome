@@ -166,6 +166,9 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
+- Parking: `metronome serve` is what a session runs -- one turn, then it waits on
+  its tmux channel; `metronome send` queues an instruction and wakes it, so a
+  finished agent waits instead of dying with its context.
 - Checks: `metronome checks run` runs the task's declared commands in its worktree,
   writes `<state>/checks/<task>.json`, and `run` refuses to report `done` on a
   backend's claim alone -- a red check parks the task `blocked` with the failing

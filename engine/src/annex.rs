@@ -56,6 +56,15 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Milliseconds since the epoch, for a name that two turns cannot collide on:
+/// two turns in one second would otherwise overwrite each other's log.
+pub fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
 /// The session name for a task: one agent, one session, named the same way
 /// everywhere so `tmux attach -t metronome/T-...` is always the way back in.
 pub fn session_name(task: &str) -> String {

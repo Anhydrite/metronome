@@ -21,6 +21,7 @@ metronome daemon --interval 15       # the loop, if you are not the loop
 metronome annex report --task T-… --phase blocked --progress "…"
 metronome config show                # where every setting comes from
 metronome checks run --task T-…      # re-run the task's own checks
+metronome send --task T-… --message "…"   # wake a parked session for one more turn
 ```
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
@@ -56,6 +57,21 @@ metronome checks run --task T-…      # re-run the task's own checks
    `metronome annex report --task T-… --phase blocked --progress "the check
    tests/docs.sh fails: <the last line>"`. Use `blocked` when a human must decide,
    `done` only when the task's own checks are green.
+
+## A session parks; a message wakes it
+
+`tick` starts `metronome serve` in `metronome/<task>`: it runs one turn, then
+**parks** on its channel instead of dying, so the transcript and the context are
+still there when the next step arrives. To hand it the next step:
+
+```bash
+metronome send --task T-… --message "tests/docs.sh is yours now, not the follower's"
+```
+
+The message is queued first and then announced, so a lost wake-up costs one park
+(the loop re-reads its inbox every few seconds) and never loses the instruction.
+`send` exits non-zero when no session is listening — the message stays queued and
+`tick` is about to call the task `dead`; do not pretend it was delivered.
 
 ## What you must never do
 

@@ -104,6 +104,27 @@ A task the plan knows but no agent has touched reads `queued`; a task whose
 dependency has not reported `done` carries `[waiting on T-...]`; a report with no
 task in the plan is shown and noted instead of silently dropped.
 
+## A session parks, a message wakes it
+
+`tick` starts `metronome serve` in `metronome/<task>`. It runs one turn, then
+**parks** on its channel (`tmux wait-for metronome/<task>`) instead of exiting:
+the transcript, the working tree and the context survive until the next step.
+
+```bash
+metronome send --task T-20261202-bbbb --message "tests/docs.sh is yours now"
+```
+
+`send` writes the instruction to `<state>/inbox/<task>.jsonl` **before** it
+announces it, and `serve` drains that file (leaving it empty) before acting, so a
+lost wake-up costs one park and never an instruction. The park is bounded (5 s) on
+purpose: `tmux wait-for -S` is not queued when nobody waits, so a message sent in
+the instant between a turn ending and the session parking would otherwise wait for
+a restart.
+
+When no session is listening, `send` exits non-zero and says so: the message stays
+queued, and the next `tick` will report the task `dead`. A queued message is never
+presented as delivered.
+
 ## The checks: the only proof a turn is done
 
 A backend saying "finished" is a claim; the task's own `checks` are the verdict.
@@ -211,6 +232,7 @@ executable truth: a subcommand the binary does not accept fails the gate.
 | When the next task starts | `metronome tick` / `metronome daemon` | the skill, a timer, or both |
 | How a turn is run | the harness command in that session | not the engine |
 | Is the task actually done? | `checks run` | `<state>/checks/<task>.json` |
+| How do I hand a parked agent the next step? | `send` | `<state>/inbox/<task>.jsonl` |
 
 The engine decides nothing: it validates the plan, records what a wrapper reports,
 and merges the two durable halves into one answer. That is what lets a skill drive

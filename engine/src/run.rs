@@ -17,8 +17,9 @@ use std::process::{Command, Stdio};
 /// The backend used when the caller names none.
 pub const DEFAULT_COMMAND: &str = "maki -p --output-format stream-json";
 
-/// The task as a prompt: what to change, what must be true, what proves it.
-pub fn render_prompt(task: &Task, role: &str) -> String {
+/// The task as a prompt: what to change, what must be true, what proves it, and
+/// what a human said when they woke the session.
+pub fn render_prompt(task: &Task, role: &str, message: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!("You are the {role} for task {}.\n\n", task.id));
     out.push_str(&format!("Title: {}\n\n", task.title));
@@ -47,6 +48,9 @@ pub fn render_prompt(task: &Task, role: &str) -> String {
         out.push_str(&format!("- {line}\n"));
     }
     out.push_str("\nCommit your work on the task's branch. Do not open a pull request.\n");
+    if !message.trim().is_empty() {
+        out.push_str(&format!("\nA human woke this session with:\n{}\n", message.trim()));
+    }
     out
 }
 
@@ -98,10 +102,26 @@ pub fn run_turn(
     cwd: &str,
     timeout_secs: u64,
 ) -> Result<Outcome, String> {
-    let prompt = render_prompt(task, role);
+    run_turn_with(state_dir, task, role, command, model, session, cwd, timeout_secs, "")
+}
+
+/// One turn, with the instruction that woke the session appended to the prompt.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_with(
+    state_dir: &Path,
+    task: &Task,
+    role: &str,
+    command: &str,
+    model: Option<String>,
+    session: String,
+    cwd: &str,
+    timeout_secs: u64,
+    message: &str,
+) -> Result<Outcome, String> {
+    let prompt = render_prompt(task, role, message);
     let runs = state_dir.join("runs").join(&task.id);
     std::fs::create_dir_all(&runs).map_err(|err| format!("cannot create {}: {err}", runs.display()))?;
-    let log = runs.join(format!("turn-{}.log", annex::now()));
+    let log = runs.join(format!("turn-{}.log", annex::now_millis()));
     let prompt_file = runs.join("prompt.txt");
     std::fs::write(&prompt_file, &prompt)
         .map_err(|err| format!("cannot write {}: {err}", prompt_file.display()))?;
@@ -186,7 +206,7 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_files_the_acceptance_and_the_checks() {
-        let prompt = render_prompt(&task(), "implementer");
+        let prompt = render_prompt(&task(), "implementer", "");
         assert!(prompt.contains("You are the implementer for task T-20261202-abcd."));
         assert!(prompt.contains("- engine/src/run.rs"));
         assert!(prompt.contains("You may also change:"));
@@ -194,6 +214,13 @@ mod tests {
         assert!(prompt.contains("- the annex says done"));
         assert!(prompt.contains("Prove it by running:"), "{prompt}");
         assert!(prompt.contains("- true"), "{prompt}");
+    }
+
+    #[test]
+    fn a_wake_up_message_reaches_the_prompt() {
+        let prompt = render_prompt(&task(), "implementer", "the check tests/docs.sh is yours now");
+        assert!(prompt.contains("A human woke this session with:"), "{prompt}");
+        assert!(prompt.contains("the check tests/docs.sh is yours now"), "{prompt}");
     }
 
     #[test]

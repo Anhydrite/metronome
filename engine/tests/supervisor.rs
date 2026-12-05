@@ -243,3 +243,72 @@ fn a_turn_whose_backend_succeeded_but_whose_checks_are_red_is_not_done() {
     let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0005"]).status();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_finished_session_parks_and_a_message_wakes_it_for_the_next_turn() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    // A previous run that panicked may have left the session behind.
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0006"]).status();
+    let dir = workspace("parked");
+    std::fs::write(dir.join("plan.json"), plan_with(&task("T-sup-0006", ""))).unwrap();
+    let backend = fake_backend(&dir);
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+
+    let runs = dir.join("state").join("runs").join("T-sup-0006");
+    wait_for_phase(&dir, "T-sup-0006", "done");
+    let turns = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir.join("state").join("runs").join("T-sup-0006"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("turn-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(turns(&dir), 1, "one turn so far");
+    // The session outlives its turn: it is parked, not dead.
+    assert!(
+        Command::new("tmux")
+            .args(["has-session", "-t", "metronome/T-sup-0006"])
+            .status()
+            .unwrap()
+            .success(),
+        "the session must still exist after the turn"
+    );
+
+    // A message wakes it for exactly one more turn.
+    let sent = Command::new(binary())
+        .args([
+            "send",
+            "--task",
+            "T-sup-0006",
+            "--message",
+            "the check tests/docs.sh is yours now",
+            "--state-dir",
+            dir.join("state").to_str().unwrap(),
+        ])
+        .output()
+        .expect("send");
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && turns(&dir) < 2 {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(turns(&dir), 2, "the wake-up ran a second turn");
+    let prompt = std::fs::read_to_string(runs.join("prompt.txt")).unwrap();
+    assert!(prompt.contains("A human woke this session with:"), "{prompt}");
+    assert!(prompt.contains("the check tests/docs.sh is yours now"), "{prompt}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0006"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
