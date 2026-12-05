@@ -72,6 +72,12 @@ jobs:
       - name: engine (plan contract, annex, tmux sessions, board)
         run: bash scripts/test-engine.sh
 
+      # The whole lifecycle on a throwaway repository: turn, checks, convergence,
+      # push, pull request, merge, and one agent in one tmux session. The backend
+      # is a script, so this needs no model, no network and no provider quota.
+      - name: engine (end to end delivery)
+        run: bash scripts/e2e-engine.sh
+
   # The unit and integration suite runs inside maki's Lua host (tests/run-lua.sh)
   # and needs a `maki` binary, which this workflow does not install. Enable the
   # job by setting the repository variable METRONOME_LUA_SUITE=on once the

@@ -37,6 +37,7 @@ for item in \
   "agents/metronome.md" \
   "scripts/install.sh" \
   "scripts/validate.sh" \
+  "scripts/e2e-engine.sh" \
   "scripts/e2e.sh" \
   "scripts/e2e-shop.sh" \
   "scripts/e2e-stress.sh" \
@@ -59,10 +60,10 @@ for item in \
 done
 ok stress
 
-# scripts/ holds exactly the seven live scripts: the plugin's own (install,
-# validate, the e2e harnesses) plus the portable engine's.
+# scripts/ holds exactly the eight live scripts: the plugin's own (install,
+# validate, the Lua e2e harnesses) plus the portable engine's (test, e2e).
 count="$(find "$ROOT/scripts" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-[[ "$count" == "7" ]] || fail "scripts/ has $count files, expected 7"
+[[ "$count" == "8" ]] || fail "scripts/ has $count files, expected 8"
 ok scripts
 
 # The active docs no longer point at the retired layer.

@@ -458,7 +458,11 @@ fn cmd_tick(args: &[String]) -> i32 {
     // Delivery is a second decision, taken after the drain: a task whose turn is
     // done, whose checks are green and which has no PR yet may be pushed. It is
     // opt-in, because pushing is the one step that leaves the machine.
-    if flags.contains_key("deliver") {
+    // `--deliver-merge` is `--deliver` that also merges: a caller who asks for a
+    // merge and gets no delivery at all has been silently ignored. A dry run
+    // never delivers, whatever is asked: pushing is the one step that leaves the
+    // machine, and a rehearsal that pushes is not a rehearsal.
+    if !dry_run && (flags.contains_key("deliver") || flags.contains_key("deliver-merge")) {
         let green = annex::read_all(&state)
             .iter()
             .filter(|annex| {

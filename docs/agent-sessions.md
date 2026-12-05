@@ -275,6 +275,19 @@ Nothing in the engine knows how a model answers: the tests use a shell script
 that prints one usage block, so the whole supervisor is proven end to end in real
 tmux sessions without spending a token.
 
+## The whole lifecycle, without a model
+
+`scripts/e2e-engine.sh` runs the real binary on a throwaway repo, a bare remote and
+a fake `gh`: two turns (one conforming, one drifting), the annexes they leave, the
+convergence that separates them, the delivery of the green one through push, PR and
+merge, and one agent in one tmux session. The backend is a shell script, so the
+scenario needs no model, no network and no provider quota; what it exercises is the
+plan, the worktree, the checks, the diff and the push.
+
+```bash
+./scripts/e2e-engine.sh          # PASS: the engine delivers end to end (7 assertions)
+```
+
 ## The configuration the repository carries
 
 `.metronome/config.toml` is the same file the plugin validates
