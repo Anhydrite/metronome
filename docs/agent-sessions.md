@@ -46,6 +46,22 @@ the one worth the whole contract -- a sheet with no `files`, no `acceptance` or
 no `checks`. Two tasks touching one file is only `info`: each has its own
 worktree and branch.
 
+### This repository's own plan
+
+`.metronome/plan.json` and `.metronome/config.toml` are checked in here, so a clone
+knows both what is left and how it may run:
+
+```bash
+metronome plan check      # .metronome/plan.json, from the repository root
+metronome board           # every task, and what is waiting on what
+metronome config show     # base_ref = master, backend, max_parallel -- and the file
+```
+
+`scripts/validate.sh` judges both on every build (`plan-repo`, `config-repo`), so a
+plan that drifts from its schema, or a config that loses its base branch, stops the
+build instead of a run. The task that removes the last Lua decision from the
+pipeline is in that plan, not in a conversation.
+
 ## The runtime: one annex per sub-agent
 
 ```text

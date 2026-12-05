@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "base_ref": "master",
+  "epics": [
+    {
+      "id": "E-20261205-v1e0",
+      "title": "the engine owns the pipeline, the plugin owns nothing but the view"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T-20261205-p1an",
+      "title": "this repository carries its own plan and its own configuration",
+      "epic": "E-20261205-v1e0",
+      "files": [
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "may_change": [
+        "scripts/validate.sh"
+      ],
+      "unchanged_files": [
+        "AGENTS.md"
+      ],
+      "acceptance": [
+        "python3 tools/validate-plan.py .metronome/plan.json exits 0",
+        "metronome plan check exits 0 on .metronome/plan.json",
+        "metronome config show --cwd . reads project.base_ref = master from the file",
+        "the gate in scripts/validate.sh runs both, so a plan or a config that drifts stops the build"
+      ],
+      "checks": [
+        "python3 tools/validate-plan.py .metronome/plan.json",
+        "bash tests/validate.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-r3po",
+      "title": "a repository-carried configuration does not need an absolute path",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-p1an"
+      ],
+      "files": [
+        "schemas/config.schema.json",
+        "maki/lua/metronome/config.lua",
+        "engine/src/config.rs",
+        "docs/configuration.md"
+      ],
+      "may_change": [
+        "engine/examples/config.toml"
+      ],
+      "unchanged_files": [
+        "AGENTS.md"
+      ],
+      "acceptance": [
+        "a config file that lives in .metronome/ may omit project.repo, and the repository root is used",
+        "the schema, the Lua reader and the Rust reader agree on that one rule",
+        "a config that does name a relative path is still refused, named"
+      ],
+      "checks": [
+        "bash tests/config-schema.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-lu4a",
+      "title": "the Lua plugin stops owning what the engine owns",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-p1an"
+      ],
+      "files": [
+        "maki/lua/metronome/pipeline.lua",
+        "maki/lua/metronome/implement.lua",
+        "maki/lua/metronome/checks.lua",
+        "maki/lua/metronome/converge.lua",
+        "maki/lua/metronome/recover.lua",
+        "maki/init.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/ui/panel.lua",
+        "maki/lua/metronome/ui/render.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json"
+      ],
+      "acceptance": [
+        "no Lua module decides which task starts, parks, retries or is dead: that decision is `metronome tick`",
+        "no Lua module runs a task's checks or its convergence: that verdict is `metronome run`",
+        "the plugin reads the board with `metronome board --json` and draws it",
+        "tests/run-lua.sh stays green with the modules that remain"
+      ],
+      "checks": [
+        "bash tests/lint-structure.sh",
+        "bash tests/agent-docs.sh"
+      ],
+      "role": "implementer"
+    }
+  ]
+}

@@ -324,6 +324,44 @@ else
   fail "missing schemas/config.schema.json or engine/examples/config.toml"
 fi
 
+# The repository's own plan and configuration ---------------------------------
+
+# This checkout carries the work it has left in .metronome/: the plan an agent
+# reads before touching anything, and the settings both halves of Metronome read.
+# They are judged here so a plan that drifts from its schema, or a config that
+# loses the base branch, stops the build instead of a run.
+if [[ -f "$SELF_ROOT/.metronome/plan.json" ]]; then
+  if repo_plan_out="$(python3 "$SELF_ROOT/tools/validate-plan.py" .metronome/plan.json 2>&1)"; then
+    ok "plan-repo"
+  else
+    fail "$repo_plan_out"
+  fi
+else
+  fail "missing .metronome/plan.json: this repository cannot say what work it has left"
+fi
+
+if [[ -f "$SELF_ROOT/.metronome/config.toml" ]]; then
+  if repo_config_out="$(python3 - "$SELF_ROOT/.metronome/config.toml" <<'PY' 2>&1
+import sys, tomllib
+config = tomllib.load(open(sys.argv[1], "rb"))
+project = config.get("project") or {}
+base = project.get("base_ref")
+if not isinstance(base, str) or not base:
+    raise SystemExit("project.base_ref is missing: an engine cannot guess a base branch")
+backend = (config.get("engine") or {}).get("backend")
+if not isinstance(backend, str) or not backend:
+    raise SystemExit("engine.backend is missing: a session would try to start nothing")
+print(f"base_ref={base} backend={backend}")
+PY
+)"; then
+    ok "config-repo ($repo_config_out)"
+  else
+    fail "$repo_config_out"
+  fi
+else
+  fail "missing .metronome/config.toml"
+fi
+
 # Structure ------------------------------------------------------------------
 
 # Static checks a Lua tree cannot get from a compiler: no duplicated document,
