@@ -274,6 +274,24 @@ else
     "$ROOT/schemas/config.schema.json" >&2 || true
 fi
 
+TEAM_CONFIG="$ROOT/.metronome/config.toml"
+if [[ -f "$TEAM_CONFIG" ]]; then
+  if python3 "$SELF_ROOT/tools/validate-config.py" \
+    "$TEAM_CONFIG" \
+    "$ROOT/schemas/config.schema.json" \
+    --repo "$ROOT" >/dev/null; then
+    ok "team-config"
+  else
+    fail ".metronome/config.toml does not satisfy the team config contract"
+    python3 "$SELF_ROOT/tools/validate-config.py" \
+      "$TEAM_CONFIG" \
+      "$ROOT/schemas/config.schema.json" \
+      --repo "$ROOT" >&2 || true
+  fi
+else
+  echo "note: no .metronome/config.toml under $ROOT; team config skipped"
+fi
+
 # Task contract --------------------------------------------------------------
 
 # The contract the Lua side relies on lives in tests/validate-task.sh. Running

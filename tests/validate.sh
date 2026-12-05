@@ -37,8 +37,37 @@ cp -R "$ROOT/templates" "$FIX/templates"
 cp "$ROOT/maki/lua/metronome/roles.lua" "$FIX/maki/lua/metronome/roles.lua"
 cp "$ROOT/maki/lua/metronome/state.lua" "$FIX/maki/lua/metronome/state.lua"
 
-"$VALIDATE" --root "$FIX" >/dev/null || fail "the baseline fixture does not validate"
+if ! baseline_out="$("$VALIDATE" --root "$FIX" 2>&1)"; then
+  printf '%s\n' "$baseline_out" >&2
+  fail "the baseline fixture does not validate"
+fi
+grep -qF "team config skipped" <<<"$baseline_out" || fail "an absent team config was not explicitly skipped"
 ok baseline
+ok team-config-skip
+
+mkdir -p "$FIX/.metronome"
+sed '/^repo = /d' "$FIX/templates/config.toml" >"$FIX/.metronome/config.toml"
+"$VALIDATE" --root "$FIX" >/dev/null || fail "a valid team config was rejected"
+ok team-config
+
+sed -i '/^\[project\]$/a repo = "relative/repo"' "$FIX/.metronome/config.toml"
+if team_out="$("$VALIDATE" --root "$FIX" 2>&1)"; then
+  fail "a team config with a relative project.repo was accepted"
+fi
+grep -qF "project.repo" <<<"$team_out" || fail "relative project.repo refusal did not name the key"
+grep -qF "working directory" <<<"$team_out" || fail "relative project.repo refusal did not explain the derived path"
+ok team-config-relative-repo
+
+sed '/^repo = /d' "$FIX/templates/config.toml" >"$FIX/.metronome/config.toml"
+sed -i '/^\[project\]$/a repo = "/tmp/machine-specific"' "$FIX/.metronome/config.toml"
+if team_out="$("$VALIDATE" --root "$FIX" 2>&1)"; then
+  fail "a team config with an absolute project.repo was accepted"
+fi
+grep -qF "project.repo" <<<"$team_out" || fail "absolute project.repo refusal did not name the key"
+grep -qF "working directory" <<<"$team_out" || fail "absolute project.repo refusal did not explain the derived path"
+ok team-config-absolute-repo
+rm "$FIX/.metronome/config.toml"
+rmdir "$FIX/.metronome"
 
 # A missing prompt must be refused.
 rm "$FIX/prompts/analyst.md"

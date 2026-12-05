@@ -45,9 +45,10 @@ CFG
 
 accept() {
   local name="$1" file="$2"
-  if ! "$VALIDATE" "$file" >/dev/null 2>&1; then
+  shift 2
+  if ! "$VALIDATE" "$file" "$@" >/dev/null 2>&1; then
     echo "FAIL[$name]: valid config rejected:" >&2
-    "$VALIDATE" "$file" >&2 || true
+    "$VALIDATE" "$file" "$@" >&2 || true
     return 1
   fi
   echo "ok[$name]: accepted"
@@ -55,8 +56,9 @@ accept() {
 
 reject() {
   local name="$1" file="$2" needle="$3"
+  shift 3
   local out
-  if out="$("$VALIDATE" "$file" 2>&1)"; then
+  if out="$("$VALIDATE" "$file" "$@" 2>&1)"; then
     echo "FAIL[$name]: invalid config accepted" >&2
     return 1
   fi
@@ -97,5 +99,22 @@ reject bad-parallel "$TMP/bad-parallel.toml" "max_parallel"
 # Malformed TOML is a parse error, not a schema error.
 printf '[project\nrepo = "/tmp"\n' >"$TMP/broken.toml"
 reject broken-toml "$TMP/broken.toml" "not valid TOML"
+
+# Team configs derive the machine-specific repository path from --repo.
+mkdir -p "$TMP/team-repo"
+base | sed '/^repo = /d' >"$TMP/team.toml"
+accept team-derived-repo "$TMP/team.toml" --repo "$TMP/team-repo"
+reject team-without-repo-mode "$TMP/team.toml" "project.repo"
+base >"$TMP/team-with-repo.toml"
+reject team-carries-repo "$TMP/team-with-repo.toml" "project.repo" --repo "$TMP/team-repo"
+reject team-carries-repo-derived "$TMP/team-with-repo.toml" "working directory" --repo "$TMP/team-repo"
+base | sed '/^repo = /d; /^base_ref = /a api_token = "must-not-hide-here"' >"$TMP/team-unknown.toml"
+reject team-unknown-key "$TMP/team-unknown.toml" "api_token" --repo "$TMP/team-repo"
+cat >"$TMP/available.txt" <<'MODELS'
+ocgo/deepseek-v4.1-flash
+ocgo/deepseek-v4-pro
+opencode-go/kimi-k3
+MODELS
+accept team-with-available "$TMP/team.toml" --repo "$TMP/team-repo" --available "$TMP/available.txt"
 
 echo "PASS"

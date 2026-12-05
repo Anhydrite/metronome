@@ -326,6 +326,72 @@ function M.validate(config)
   return config, nil
 end
 
+function M.team_defaults(repo)
+  local root = repo
+  if type(root) ~= "string" or root == "" then
+    root = maki.uv.cwd()
+  elseif root:sub(1, 1) ~= "/" then
+    root = maki.fs.joinpath(maki.uv.cwd(), root)
+  end
+  local ok_path, resolved = pcall(maki.uv.fs_realpath, root)
+  if ok_path and type(resolved) == "string" and resolved ~= "" then
+    root = resolved
+  end
+
+  local path = maki.fs.joinpath(root, ".metronome", "config.toml")
+  local text, read_err = maki.fs.read(path)
+  if not text then
+    if not maki.fs.metadata(path) then
+      return nil, nil
+    end
+    return nil, { path .. ": cannot read team config: " .. tostring(read_err) }
+  end
+
+  local ok_parse, parsed = pcall(M.parse, text)
+  if not ok_parse then
+    return nil, { path .. ": " .. tostring(parsed) }
+  end
+  if parsed["project.repo"] ~= nil
+    or (type(parsed.project) == "table" and parsed.project.repo ~= nil) then
+    return nil, {
+      path .. ": project.repo is machine-specific and is derived from the working directory; "
+        .. "it must not be versioned",
+    }
+  end
+
+  if parsed.project == nil then
+    parsed.project = {}
+  end
+  if type(parsed.project) == "table" then
+    parsed.project.repo = root
+  end
+  local validated, problems = M.validate(parsed)
+  if not validated then
+    for i, problem in ipairs(problems) do
+      problems[i] = path .. ": " .. problem
+    end
+    return nil, problems
+  end
+
+  return {
+    repo = validated.project.repo,
+    base_ref = validated.project.base_ref,
+    max_parallel = validated.project.max_parallel,
+    max_parallel_qualifiers = validated.project.max_parallel_qualifiers,
+    checks = validated.checks.default,
+    auto_merge = validated.merge.auto_merge,
+    auto_deploy = validated.deploy.auto_deploy,
+    deploy_confirm = validated.deploy.confirm,
+    roles = validated.roles,
+    git = validated.git,
+    review = validated.review,
+    merge = validated.merge,
+    deploy = validated.deploy,
+    quality = validated.quality,
+    limits = validated.limits,
+  }, nil
+end
+
 -- Read and validate a config file.
 function M.load(path)
   local text, err = maki.fs.read(path)
