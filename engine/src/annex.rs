@@ -43,6 +43,16 @@ pub struct Annex {
     /// The pull request this task's work was delivered as, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
+    /// How many times this task's turn has been run.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The typed cause of the last failure (`quota`, `timeout`, `network`,
+    /// `unknown`), which is what the retry policy keys on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Unix seconds: the earliest moment a retry may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<u64>,
     #[serde(default)]
     pub tokens: Tokens,
     /// Unix seconds, so the elapsed time needs no clock but this one.
@@ -85,6 +95,9 @@ impl Annex {
             model: None,
             progress: None,
             pr: None,
+            attempts: 0,
+            failure: None,
+            next_attempt_at: None,
             tokens: Tokens::default(),
             started_at: stamp,
             updated_at: stamp,

@@ -35,6 +35,17 @@ pub fn sessions() -> Vec<String> {
         .collect()
 }
 
+/// Whether the session is already there (a parked agent still holds its name).
+pub fn has_session(session: &str) -> bool {
+    Command::new("tmux")
+        .args(["has-session", "-t", session])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 /// Start a detached session running `command` (a shell string) in `cwd`.
 pub fn spawn(session: &str, cwd: &str, command: &str) -> Result<(), String> {
     let status = Command::new("tmux")

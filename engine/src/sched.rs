@@ -41,7 +41,7 @@ pub fn in_flight(annex: &Annex) -> bool {
 }
 
 /// The decision for one pass.
-pub fn decide(plan: &Plan, annexes: &[Annex], live: &[String], max_parallel: usize) -> Decision {
+pub fn decide(plan: &Plan, annexes: &[Annex], live: &[String], max_parallel: usize, now: u64) -> Decision {
     let find = |task: &str| annexes.iter().find(|annex| annex.task == task);
     let done: Vec<&str> = annexes
         .iter()
@@ -74,6 +74,11 @@ pub fn decide(plan: &Plan, annexes: &[Annex], live: &[String], max_parallel: usi
             if in_flight(annex) {
                 continue;
             }
+            // A parked task is a candidate again only when its typed failure says
+            // a retry can help and the announced window has passed.
+            if annex.phase == "blocked" && !crate::recover::due(annex, now) {
+                continue;
+            }
         }
         if finished(find(&task.id)) {
             continue;
@@ -100,7 +105,8 @@ pub fn decide(plan: &Plan, annexes: &[Annex], live: &[String], max_parallel: usi
 /// human (`blocked`, `dead`). Restarting those by itself would loop.
 fn finished(annex: Option<&Annex>) -> bool {
     match annex {
-        Some(annex) => matches!(annex.phase.as_str(), "done" | "blocked" | "dead"),
+        // `blocked` is decided above: it may come back through a retry window.
+        Some(annex) => matches!(annex.phase.as_str(), "done" | "dead"),
         None => false,
     }
 }
@@ -152,17 +158,17 @@ mod tests {
     #[test]
     fn a_task_waits_until_every_dependency_reported_done() {
         let plan = plan(vec![task("T-1", &[]), task("T-2", &["T-1"])]);
-        let decision = decide(&plan, &[], &[], 4);
+        let decision = decide(&plan, &[], &[], 4, 1_000);
         assert_eq!(decision.start, vec!["T-1".to_string()]);
         let done = vec![annex("T-1", "done")];
-        let decision = decide(&plan, &done, &[], 4);
+        let decision = decide(&plan, &done, &[], 4, 1_000);
         assert_eq!(decision.start, vec!["T-2".to_string()]);
     }
 
     #[test]
     fn max_parallel_withholds_the_rest_and_says_so() {
         let plan = plan(vec![task("T-1", &[]), task("T-2", &[]), task("T-3", &[])]);
-        let decision = decide(&plan, &[], &[], 2);
+        let decision = decide(&plan, &[], &[], 2, 1_000);
         assert_eq!(decision.start, vec!["T-1".to_string(), "T-2".to_string()]);
         assert_eq!(decision.waiting, vec!["T-3".to_string()]);
     }
@@ -171,12 +177,12 @@ mod tests {
     fn a_session_that_vanished_is_dead_and_frees_its_slot() {
         let plan = plan(vec![task("T-1", &[])]);
         let running = vec![annex("T-1", "running")];
-        let gone = decide(&plan, &running, &[], 1);
+        let gone = decide(&plan, &running, &[], 1, 1_000);
         assert_eq!(gone.dead, vec!["T-1".to_string()]);
         assert!(gone.start.is_empty(), "a dead task is not restarted by the engine");
 
         let alive = vec![format!("metronome/T-1")];
-        let kept = decide(&plan, &running, &alive, 1);
+        let kept = decide(&plan, &running, &alive, 1, 1_000);
         assert!(kept.dead.is_empty());
         assert!(kept.start.is_empty());
     }
@@ -184,10 +190,21 @@ mod tests {
     #[test]
     fn a_done_task_is_never_launched_again() {
         let plan = plan(vec![task("T-1", &[])]);
-        let decision = decide(&plan, &[annex("T-1", "done")], &[], 4);
+        let decision = decide(&plan, &[annex("T-1", "done")], &[], 4, 1_000);
         assert!(decision.start.is_empty());
-        let blocked = decide(&plan, &[annex("T-1", "blocked")], &[], 4);
+        let blocked = decide(&plan, &[annex("T-1", "blocked")], &[], 4, 1_000);
         assert!(blocked.start.is_empty(), "a parked task waits for a human");
+    }
+
+    #[test]
+    fn a_blocked_task_comes_back_only_past_its_window() {
+        let plan = plan(vec![task("T-1", &[])]);
+        let mut parked = annex("T-1", "blocked");
+        parked.failure = Some("quota".to_string());
+        parked.attempts = 1;
+        parked.next_attempt_at = Some(5_000);
+        assert!(decide(&plan, &[parked.clone()], &[], 2, 4_999).start.is_empty());
+        assert_eq!(decide(&plan, &[parked], &[], 2, 5_000).start, vec!["T-1".to_string()]);
     }
 
     #[test]
@@ -195,7 +212,7 @@ mod tests {
         let plan = plan(vec![task("T-1", &[]), task("T-2", &[]), task("T-3", &[])]);
         let running = vec![annex("T-1", "running"), annex("T-2", "verifying")];
         let live: Vec<String> = running.iter().map(|annex| annex.session.clone()).collect();
-        let decision = decide(&plan, &running, &live, 2);
+        let decision = decide(&plan, &running, &live, 2, 1_000);
         assert!(decision.start.is_empty());
         assert_eq!(decision.waiting, vec!["T-3".to_string()]);
     }

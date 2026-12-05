@@ -166,6 +166,9 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
+- Failure policy: a failed turn is typed (`quota`, `timeout`, `network`,
+  `unknown`), the announced window is parsed and the retry planned on it; a parked
+  session is woken rather than duplicated. At most three attempts.
 - Delivery: `metronome tick --deliver` closes the loop on its own -- a task whose
   turn is done, whose checks are green and which has no PR yet is pushed and
   opened once; `metronome deliver` pushes the task branch and opens the PR, refusing

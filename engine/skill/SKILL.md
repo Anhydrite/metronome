@@ -97,6 +97,9 @@ The message is queued first and then announced, so a lost wake-up costs one park
   human decision; an empty list is a blocking finding, not something to fill in.
 - **Never report `done` for a task whose checks you have not seen pass.** The
   annex is what every other reader trusts.
+- **Never retry a `blocked` task yourself.** Its typed `failure` decides: a
+  `quota`/`timeout`/`network` cause carries `next_attempt_at`, and `tick` wakes the
+  parked session when that moment passes. `unknown` means a human must decide.
 - **Never poll with `sleep`** in a foreground turn: `board` answers instantly, and
   the loop is `tick`/`daemon`'s business, not yours.
 - **Never restart a `blocked` or `dead` task yourself.** Those phases mean a human

@@ -17,6 +17,7 @@ mod checks;
 mod deliver;
 mod config;
 mod plan;
+mod recover;
 mod run;
 mod sched;
 mod serve;
@@ -395,7 +396,8 @@ fn cmd_tick(args: &[String]) -> i32 {
         .unwrap_or_else(|| "main".to_string());
     let live = tmux::sessions();
     let annexes = annex::read_all(&state);
-    let decision = sched::decide(&plan, &annexes, &live, max_parallel);
+    let now = annex::now();
+    let decision = sched::decide(&plan, &annexes, &live, max_parallel, now);
 
     for task in &decision.dead {
         let mut record = annexes
@@ -424,6 +426,23 @@ fn cmd_tick(args: &[String]) -> i32 {
         let command = session_command(task, &role, &path, &state, &backend, flags.get("repo"), &base_ref);
         if dry_run {
             println!("would start {task}: tmux new-session -d -s {session} -c {cwd} {command}");
+            continue;
+        }
+        // A parked agent still holds its session name: a retry wakes it with a
+        // message instead of starting a second agent on the same branch.
+        if tmux::has_session(&session) {
+            let message = annexes
+                .iter()
+                .find(|annex| &annex.task == task)
+                .and_then(|annex| annex.progress.clone())
+                .unwrap_or_else(|| "retry".to_string());
+            match serve::send(&state, task, &format!("retry: {message}")) {
+                Ok(_) => println!("wake {task} in {session}"),
+                Err(err) => {
+                    eprintln!("FAIL {task}: {err}");
+                    return 1;
+                }
+            }
             continue;
         }
         if let Err(err) = tmux::spawn(&session, &cwd, &command) {

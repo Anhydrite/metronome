@@ -152,6 +152,9 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     // The annex says "running" before the backend starts, so a supervisor never
     // double-launches a task between the spawn and the first output line.
     let mut record = Annex::new(&task.id, "running");
+    // The attempt counter survives a re-plan: it is what stops the engine from
+    // retrying a task forever.
+    record.attempts = annex::read(state_dir, &task.id).map(|prev| prev.attempts + 1).unwrap_or(1);
     record.role = role.to_string();
     record.session = session.clone();
     record.model = model;
@@ -201,10 +204,20 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
         }
         verdict = Some(report);
     } else {
-        // A failed turn parks the task where a human will look at it instead of
-        // letting the scheduler burn the same turn again.
+        // A failed turn is parked, and typed: the cause decides whether waiting
+        // helps and, when the provider announces a window, *when* to come back.
+        let failure = crate::recover::classify(&text);
         record.phase = "blocked".to_string();
-        record.progress = Some(format!("turn failed: {}", status.code().map(|c| c.to_string()).unwrap_or_else(|| "killed".to_string())));
+        record.failure = Some(failure.cause.clone());
+        record.progress = Some(if failure.message.is_empty() {
+            format!("turn failed ({})", failure.cause)
+        } else {
+            failure.message.clone()
+        });
+        if failure.transient && record.attempts < crate::recover::MAX_ATTEMPTS {
+            record.next_attempt_at =
+                Some(annex::now() + crate::recover::wait_secs(&failure, record.attempts));
+        }
     }
     // The turn's work is committed on its own branch, with the task named, and
     // only when there is something to commit.

@@ -396,3 +396,87 @@ fn a_turn_in_a_repository_runs_in_its_own_worktree_and_commits_on_its_branch() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_usage_limit_parks_the_task_until_the_window_it_announces() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("quota");
+    std::fs::write(dir.join("plan.json"), plan_with(&task("T-sup-0007", ""))).unwrap();
+    // The backend answers the way a rationing provider does.
+    let backend = dir.join("quota.sh");
+    std::fs::write(
+        &backend,
+        "#!/bin/sh\ncat > /dev/null\necho 'API error (429): GoUsageLimitError: usage limit reached, resets in 3h 15m' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+    let annex = wait_for_phase(&dir, "T-sup-0007", "blocked");
+    assert!(annex.contains("\"failure\": \"quota\""), "{annex}");
+    assert!(annex.contains("resets in 3h 15m"), "the provider's line is kept: {annex}");
+    assert!(annex.contains("\"attempts\": 1"), "{annex}");
+
+    // The window is 3h15m, so a pass in the next minute must not try again: that
+    // is the difference between waiting and burning three attempts in 90 seconds.
+    let at: u64 = annex
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"next_attempt_at\": "))
+        .map(|value| value.trim_end_matches(',').parse().unwrap_or(0))
+        .expect("a planned retry");
+    assert!(at >= before + 11_700, "the next attempt is planned on the window: {at} vs {before}");
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+    assert!(out.contains("nothing to do"), "the window is not reached yet: {out}");
+    assert!(!out.contains("start T-sup-0007"), "{out}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0007"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_transient_failure_with_a_short_window_is_retried_by_the_next_pass() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("retry");
+    std::fs::write(dir.join("plan.json"), plan_with(&task("T-sup-0008", ""))).unwrap();
+    // Fails once with a one-second window, then succeeds.
+    let backend = dir.join("flaky.sh");
+    let counter = dir.join("count");
+    std::fs::write(
+        &backend,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\nif [ -f {c} ]; then echo '{{\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'; exit 0; fi\ntouch {c}\necho 'connection reset by peer, retry after 1s' >&2\nexit 1\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+    let command = format!("sh {}", backend.display());
+
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &command]);
+    assert!(ok, "{out}");
+    let annex = wait_for_phase(&dir, "T-sup-0008", "blocked");
+    assert!(annex.contains("\"failure\": \"network\""), "{annex}");
+
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &command]);
+    assert!(ok, "{out}");
+    // The agent is parked, not gone: the retry wakes that session instead of
+    // starting a second one on the same branch.
+    assert!(out.contains("wake T-sup-0008"), "the parked session is woken: {out}");
+    let annex = wait_for_phase(&dir, "T-sup-0008", "done");
+    assert!(annex.contains("\"attempts\": 2"), "{annex}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0008"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}

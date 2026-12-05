@@ -151,6 +151,27 @@ path against its own working directory, so a relative `--state-dir` would put th
 tree *inside* the repository, where neither the reuse check nor the checks would
 find it.
 
+## A failure is typed, and its window is read
+
+A failed turn is not one thing, so it is classified into a closed cause and the
+engine acts on the cause, never on the clock:
+
+| cause | retried by the engine? | when |
+| --- | --- | --- |
+| `quota` | yes | on the window the provider announces (`resets in 3h 15m`, `retry after 90s`) |
+| `timeout` | yes | announced window, else 30 s doubling per attempt |
+| `network` | yes | same |
+| `unknown` | no | parked for a human |
+
+The annex carries `attempts`, `failure` and `next_attempt_at`, so the decision
+survives a restart. At most three attempts: past that the task stays `blocked`.
+
+This is the difference between waiting and burning a budget: a provider that says
+"resets in 3h 15m" yields a next attempt in three hours, not thirty seconds, and a
+pass in between prints `nothing to do` instead of consuming an attempt. When the
+window finally passes, `tick` does not start a second agent on the branch -- the
+parked session still holds its name, so it is **woken** with `wake T-…`.
+
 ## Delivery: push, pull request, merge on request
 
 ```bash
