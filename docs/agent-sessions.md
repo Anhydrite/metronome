@@ -151,6 +151,23 @@ path against its own working directory, so a relative `--state-dir` would put th
 tree *inside* the repository, where neither the reuse check nor the checks would
 find it.
 
+## Delivery: push, pull request, merge on request
+
+```bash
+metronome deliver --task T-… --repo /path/to/repo [--gh "gh"] [--merge]
+```
+
+It refuses, by name, more than it acts: no commit ahead of the base
+(`nothing to deliver: … holds no commit that main does not have`), no checks report
+(`no checks report at …: run the checks first`), a red report (`refusing to deliver
+T-…: its checks are red (…)`). A refusal never calls `gh`. When it does act, it
+pushes `metronome/<task>`, opens the PR against the base branch with the task as
+title, records the URL on the annex (`pr`, and `progress` says `PR …` or
+`merged …`), and merges only when `--merge` is passed.
+
+`--gh` is a command, not a name: the tests use `--gh "sh fake-gh.sh"` where GitHub
+would be, and the same hook points a project at its own wrapper.
+
 ## The checks: the only proof a turn is done
 
 A backend saying "finished" is a claim; the task's own `checks` are the verdict.
@@ -259,6 +276,7 @@ executable truth: a subcommand the binary does not accept fails the gate.
 | How a turn is run | the harness command in that session | not the engine |
 | Is the task actually done? | `checks run` | `<state>/checks/<task>.json` |
 | Where does a task's work land? | `run --repo …` | `<state>/worktrees/<task>` on `metronome/<task>` |
+| How does it reach the base? | `deliver` | the PR URL on the annex |
 | How do I hand a parked agent the next step? | `send` | `<state>/inbox/<task>.jsonl` |
 
 The engine decides nothing: it validates the plan, records what a wrapper reports,

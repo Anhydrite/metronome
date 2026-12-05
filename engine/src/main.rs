@@ -14,6 +14,7 @@
 mod annex;
 mod board;
 mod checks;
+mod deliver;
 mod config;
 mod plan;
 mod run;
@@ -41,6 +42,8 @@ fn usage(code: i32) -> ! {
   metronome daemon [--interval SECS] (same options as tick)
   metronome config show [--config PATH] [--cwd DIR]
   metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]
+  metronome deliver --task ID --repo DIR [--base-ref BRANCH] [--state-dir DIR]
+                    [--plan PATH] [--gh CMD] [--merge]
   metronome serve --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
                   [--plan PATH] [--cwd DIR] [--timeout-secs N] [--repo DIR]
                   [--base-ref BRANCH]
@@ -106,6 +109,7 @@ fn main() {
         Some("config") => cmd_config(&args[1..]),
         Some("checks") => cmd_checks(&args[1..]),
         Some("serve") => cmd_serve(&args[1..]),
+        Some("deliver") => cmd_deliver(&args[1..]),
         Some("send") => cmd_send(&args[1..]),
         _ => usage(2),
     };
@@ -422,6 +426,63 @@ fn cmd_daemon(args: &[String]) -> i32 {
             eprintln!("metronome daemon: pass failed with {code}, continuing");
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+fn cmd_deliver(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    if flags.get("repo").is_none() {
+        usage(2);
+    }
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let config = config::load(&config::path_for(flags.get("config"), "."))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| plan.base_ref.clone())
+        .or_else(|| config.project.base_ref.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let worktree = crate::worktree::path_for(&state, &task.id);
+    if !worktree.exists() {
+        eprintln!("FAIL no worktree at {}: run the task first", worktree.display());
+        return 1;
+    }
+    let gh_command = flags.get("gh").cloned().unwrap_or_else(|| "gh".to_string());
+    let body = format!("{}\n\nTask {} from the plan.\n", task.title, task.id);
+    match deliver::deliver(
+        &state,
+        &task.id,
+        &worktree,
+        &base_ref,
+        &gh_command,
+        &task.title,
+        &body,
+        flags.contains_key("merge"),
+    ) {
+        Ok(delivered) => {
+            println!("delivered={} merged={}", delivered.pr, delivered.merged);
+            0
+        }
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            1
+        }
     }
 }
 

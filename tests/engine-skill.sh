@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "serve" "send"; do
+for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "serve" "send" "deliver"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -80,6 +80,10 @@ ok documented-commands
 grep -q 'wake up' "$TMP/state-send/inbox/T-skill-0002.jsonl" \
   || fail "send did not queue the message before failing"
 ok parked-sessions
+# Delivery refuses before it acts: no worktree, no push, no gh call.
+"$BIN" deliver --task T-skill-0001 --plan "$GREEN" --state-dir "$TMP/state-deliver" --repo "$TMP" >/dev/null 2>&1 \
+  && fail "deliver pushed a task that has no worktree"
+ok delivery-refusals
 
 # The phases the skill talks about are the phases the engine accepts.
 for phase in running verifying done blocked dead; do

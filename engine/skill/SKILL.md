@@ -23,6 +23,7 @@ metronome config show                # where every setting comes from
 metronome checks run --task T-…      # re-run the task's own checks
 metronome send --task T-… --message "…"   # wake a parked session for one more turn
 metronome run --task T-… --repo PATH      # one turn in the task's own worktree
+metronome deliver --task T-… --repo PATH  # push the branch and open the PR
 ```
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
@@ -58,6 +59,14 @@ metronome run --task T-… --repo PATH      # one turn in the task's own worktre
    `metronome annex report --task T-… --phase blocked --progress "the check
    tests/docs.sh fails: <the last line>"`. Use `blocked` when a human must decide,
    `done` only when the task's own checks are green.
+
+## Delivery refuses before it acts
+
+`metronome deliver --task T-… --repo PATH` pushes the task branch and opens the
+pull request (`--gh` names the command, `--merge` merges it). It refuses, by name,
+when the worktree holds no commit the base does not have, when the checks report
+is missing, or when it is red -- and a refusal never calls `gh`. Report a red
+refusal as what it is: the task is not deliverable, not "the PR failed".
 
 ## Nothing lands on the base branch
 

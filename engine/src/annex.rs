@@ -40,6 +40,9 @@ pub struct Annex {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
+    /// The pull request this task's work was delivered as, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
     #[serde(default)]
     pub tokens: Tokens,
     /// Unix seconds, so the elapsed time needs no clock but this one.
@@ -81,6 +84,7 @@ impl Annex {
             session: session_name(task),
             model: None,
             progress: None,
+            pr: None,
             tokens: Tokens::default(),
             started_at: stamp,
             updated_at: stamp,
