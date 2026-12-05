@@ -94,6 +94,40 @@ reject unknown-key "$TMP/typo.toml" "project"
 base | sed 's|^\[project\]|[project]\nmax_parallel = 0|' >"$TMP/bad-parallel.toml"
 reject bad-parallel "$TMP/bad-parallel.toml" "max_parallel"
 
+# Session settings are optional; when present, all four keys are validated.
+cat "$TMP/minimal.toml" >"$TMP/sessions.toml"
+cat >>"$TMP/sessions.toml" <<'CFG'
+[sessions]
+engine = "tmux"
+agent_command = "maki --agent"
+prefix = "project"
+keep_minutes = 120
+CFG
+accept sessions "$TMP/sessions.toml"
+
+for engine in maki tmux; do
+  { base; printf '\n[sessions]\nengine = "%s"\n' "$engine"; } >"$TMP/session-engine-$engine.toml"
+  accept "session-engine-$engine" "$TMP/session-engine-$engine.toml"
+done
+{ base; printf '\n[sessions]\nengine = "docker"\n'; } >"$TMP/bad-session-engine.toml"
+reject bad-session-engine "$TMP/bad-session-engine.toml" "sessions.engine"
+reject bad-session-engine-value "$TMP/bad-session-engine.toml" "docker"
+reject bad-session-engine-values "$TMP/bad-session-engine.toml" "maki.*tmux"
+
+{ base; printf '\n[sessions]\nagent_command = 42\n'; } >"$TMP/bad-agent-command.toml"
+reject bad-agent-command "$TMP/bad-agent-command.toml" "agent_command"
+
+{ base; printf '\n[sessions]\nprefix = false\n'; } >"$TMP/bad-session-prefix.toml"
+reject bad-session-prefix "$TMP/bad-session-prefix.toml" "prefix"
+
+{ base; printf '\n[sessions]\nkeep_minutes = 0\n'; } >"$TMP/bad-keep-minutes.toml"
+reject bad-keep-minutes "$TMP/bad-keep-minutes.toml" "keep_minutes"
+{ base; printf '\n[sessions]\nkeep_minutes = 1.5\n'; } >"$TMP/fractional-keep-minutes.toml"
+reject fractional-keep-minutes "$TMP/fractional-keep-minutes.toml" "keep_minutes"
+
+{ base; printf '\n[sessions]\nunknown = true\n'; } >"$TMP/unknown-session-key.toml"
+reject unknown-session-key "$TMP/unknown-session-key.toml" "sessions"
+
 # Malformed TOML is a parse error, not a schema error.
 printf '[project\nrepo = "/tmp"\n' >"$TMP/broken.toml"
 reject broken-toml "$TMP/broken.toml" "not valid TOML"

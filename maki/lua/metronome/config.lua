@@ -229,6 +229,35 @@ function M.validate(config)
     end
   end
 
+  local sessions = config.sessions
+  if sessions ~= nil then
+    if type(sessions) ~= "table" then
+      problems[#problems + 1] = "sessions section must be a table"
+    else
+      if sessions.engine ~= nil and sessions.engine ~= "maki" and sessions.engine ~= "tmux" then
+        problems[#problems + 1] = string.format(
+          "sessions.engine: unknown engine %q (accepted values: \"maki\", \"tmux\")",
+          tostring(sessions.engine)
+        )
+      end
+      if sessions.agent_command ~= nil and type(sessions.agent_command) ~= "string" then
+        problems[#problems + 1] = "sessions.agent_command must be a string"
+      end
+      if sessions.prefix ~= nil and type(sessions.prefix) ~= "string" then
+        problems[#problems + 1] = "sessions.prefix must be a string"
+      end
+      if sessions.keep_minutes ~= nil then
+        local keep = sessions.keep_minutes
+        if type(keep) ~= "number" or keep ~= math.floor(keep) or keep < 1 then
+          problems[#problems + 1] = string.format(
+            "sessions.keep_minutes must be an integer of at least 1, got %q",
+            tostring(keep)
+          )
+        end
+      end
+    end
+  end
+
   local review = config.review
   if type(review) == "table" and review.engine ~= nil
     and review.engine ~= "model" and review.engine ~= "no-mistakes" then
@@ -285,6 +314,12 @@ function M.validate(config)
   config.git.branch_prefix = config.git.branch_prefix or "metronome/"
   config.git.commit_style = config.git.commit_style or "conventional"
   config.git.pr_draft = config.git.pr_draft or false
+
+  config.sessions = config.sessions or {}
+  config.sessions.engine = config.sessions.engine or "maki"
+  config.sessions.agent_command = config.sessions.agent_command or "maki"
+  config.sessions.prefix = config.sessions.prefix or "metronome"
+  config.sessions.keep_minutes = config.sessions.keep_minutes or 60
 
   config.checks = config.checks or {}
   config.checks.default = config.checks.default or {}

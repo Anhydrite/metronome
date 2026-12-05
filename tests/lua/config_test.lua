@@ -17,6 +17,12 @@ max_parallel = 3
 [git]
 branch_prefix = "metronome/"
 
+[sessions]
+engine = "tmux"
+agent_command = "maki --agent"
+prefix = "project"
+keep_minutes = 120
+
 [roles.qualifier]
 model = "ocgo/deepseek-v4.1-flash"
 thinking = "high"
@@ -62,6 +68,10 @@ max_questions_per_round = 15
   eq(parsed.project.base_ref, "master", "trailing comment stripped")
   eq(parsed.project.max_parallel, 3, "integer parsed")
   eq(parsed.git.branch_prefix, "metronome/", "nested table parsed")
+  eq(parsed.sessions.engine, "tmux", "session engine parsed")
+  eq(parsed.sessions.agent_command, "maki --agent", "session agent command parsed")
+  eq(parsed.sessions.prefix, "project", "session prefix parsed")
+  eq(parsed.sessions.keep_minutes, 120, "session retention parsed")
   eq(parsed.roles.implementer.model, "opencode-go/kimi-k3", "deeply nested table parsed")
   eq(parsed.roles.implementer.thinking, "max", "role thinking parsed")
   eq(parsed.checks.default[1], "npm test", "array first element")
@@ -90,6 +100,10 @@ max_questions_per_round = 15
   local valid, verr = config.validate(config.parse(VALID))
   eq(verr, nil, "valid config has no problems")
   eq(valid.project.max_parallel, 3, "explicit value kept")
+  eq(valid.sessions.engine, "tmux", "explicit session engine kept")
+  eq(valid.sessions.agent_command, "maki --agent", "explicit session agent command kept")
+  eq(valid.sessions.prefix, "project", "explicit session prefix kept")
+  eq(valid.sessions.keep_minutes, 120, "explicit session retention kept")
   eq(valid.review.max_rounds, 4, "explicit review rounds kept")
   eq(valid.review.gating_severities[1], "blocking", "explicit gating severity kept")
   eq(#valid.review.gating_severities, 1, "explicit gating list kept whole")
@@ -124,6 +138,10 @@ thinking = "low"
   local filled, ferr = config.validate(minimal)
   eq(ferr, nil, "minimal config validates")
   eq(filled.project.max_parallel, 2, "max_parallel defaulted")
+  eq(filled.sessions.engine, "maki", "session engine defaults to maki")
+  eq(filled.sessions.agent_command, "maki", "session agent command defaults to maki")
+  eq(filled.sessions.prefix, "metronome", "session prefix defaults to metronome")
+  eq(filled.sessions.keep_minutes, 60, "session retention defaults to 60 minutes")
   eq(filled.review.max_rounds, 3, "max_rounds defaulted")
   eq(filled.merge.auto_merge, false, "auto_merge defaults off")
   eq(filled.merge.max_conflict_retries, 2, "max_conflict_retries defaults to 2")
@@ -134,6 +152,16 @@ thinking = "low"
   eq(#filled.review.gating_severities, 2, "gating severity default is exactly blocking+major")
   eq(filled.quality.variants, 1, "variants default to 1")
   eq(filled.deploy.plan_file, "deploy.md", "deploy plan defaulted")
+
+  -- An unknown session engine names the key, value and accepted values.
+  local bad_engine = config.parse(VALID)
+  bad_engine.sessions.engine = "docker"
+  local refused_engine, engine_problems = config.validate(bad_engine)
+  eq(refused_engine, nil, "unknown session engine refused")
+  local engine_message = table.concat(engine_problems, " | ")
+  has(engine_message, "sessions.engine", "unknown session engine names the key")
+  has(engine_message, "docker", "unknown session engine names the value")
+  has(engine_message, 'accepted values: "maki", "tmux"', "unknown session engine names accepted values")
 
   -- A missing role names the role.
   local missing = config.parse([[

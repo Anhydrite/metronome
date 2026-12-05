@@ -51,6 +51,35 @@
         "pr_draft": { "type": "boolean", "default": false }
       }
     },
+    "sessions": {
+      "type": "object",
+      "description": "Optional sub-agent session settings. Omitting this section keeps the maki engine and the defaults below.",
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "type": "string",
+          "enum": ["maki", "tmux"],
+          "description": "Engine used for sub-agent sessions.",
+          "default": "maki"
+        },
+        "agent_command": {
+          "type": "string",
+          "description": "Command started inside a sub-agent session.",
+          "default": "maki"
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Prefix for tmux session names.",
+          "default": "metronome"
+        },
+        "keep_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How long a finished session is kept in waiting before it may be reaped.",
+          "default": 60
+        }
+      }
+    },
     "roles": {
       "type": "object",
       "description": "One entry per role the pipeline runs. Every role is required: a missing one stops the pipeline at load time rather than mid-run.",

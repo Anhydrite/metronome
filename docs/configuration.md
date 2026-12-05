@@ -34,6 +34,25 @@ max_parallel_qualifiers = 4
 | `commit_style` | `"conventional"` or `"plain"` | `"conventional"` | Commit message style the implementer is asked for. |
 | `pr_draft` | boolean | `false` | Open pull requests as drafts. |
 
+## `[sessions]`
+
+This section is optional. Omitting it preserves the defaults below, including the `maki` engine.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `engine` | `"maki"` or `"tmux"` | `"maki"` | Engine used for sub-agent sessions. An unknown engine is refused at load time. |
+| `agent_command` | string | `"maki"` | Command started inside a sub-agent session. |
+| `prefix` | string | `"metronome"` | Prefix for tmux session names. |
+| `keep_minutes` | integer, ≥ 1 | `60` | How long a finished session is kept in waiting before it may be reaped. |
+
+```toml
+[sessions]
+engine = "maki"
+agent_command = "maki"
+prefix = "metronome"
+keep_minutes = 60
+```
+
 ## `[roles]`
 
 One entry per role. Every role is required: a missing one stops the pipeline at load time rather than mid-run. A role has:
@@ -191,6 +210,12 @@ max_parallel_qualifiers = 4
 branch_prefix = "metronome/"
 commit_style = "conventional"
 pr_draft = false
+
+[sessions]
+engine = "maki"
+agent_command = "maki"
+prefix = "metronome"
+keep_minutes = 60
 
 [roles.qualifier]
 model = "ocgo/deepseek-v4.1-flash"
