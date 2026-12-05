@@ -100,7 +100,8 @@
         "bash tests/lint-structure.sh",
         "bash tests/agent-docs.sh"
       ],
-      "role": "implementer"
+      "role": "implementer",
+      "base_ref": "metronome/engine-portable-skill-driven"
     },
     {
       "id": "T-20261205-w0rk",
