@@ -20,6 +20,7 @@ metronome tick --max-parallel 2      # one drain pass: start, dead, wait
 metronome daemon --interval 15       # the loop, if you are not the loop
 metronome annex report --task T-… --phase blocked --progress "…"
 metronome config show                # where every setting comes from
+metronome checks run --task T-…      # re-run the task's own checks
 ```
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
@@ -45,7 +46,13 @@ metronome config show                # where every setting comes from
    to parse). Report the rows as they are: `queued` is not "in progress", `dead`
    is not "running", and a token count of `0` means the backend reported none, not
    that the turn was free.
-4. **To steer one task**, report the phase you actually know:
+4. **To prove a task**, run `metronome checks run --task T-…`. It runs the
+   task's declared `checks` and writes `<state>/checks/<task>.json`; a red report
+   exits non-zero and names the failing command with its last printed line. A
+   `run` turn does this for you: a backend that finished but a check that failed
+   leaves the annex `blocked`, never `done`. Never report `done` from a backend's
+   own claim.
+5. **To steer one task**, report the phase you actually know:
    `metronome annex report --task T-… --phase blocked --progress "the check
    tests/docs.sh fails: <the last line>"`. Use `blocked` when a human must decide,
    `done` only when the task's own checks are green.

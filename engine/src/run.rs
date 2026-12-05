@@ -9,6 +9,7 @@
 //! wrapper drives `maki -p`, `claude -p` or a script used by the tests.
 
 use crate::annex::{self, Annex, Tokens};
+use crate::checks;
 use crate::plan::Task;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -83,6 +84,7 @@ pub fn parse_usage(text: &str) -> Tokens {
 pub struct Outcome {
     pub annex: Annex,
     pub log: PathBuf,
+    pub checks: Option<checks::Report>,
 }
 
 /// Run one turn for `task`. The command's first word resolves against `PATH`.
@@ -93,6 +95,8 @@ pub fn run_turn(
     command: &str,
     model: Option<String>,
     session: String,
+    cwd: &str,
+    timeout_secs: u64,
 ) -> Result<Outcome, String> {
     let prompt = render_prompt(task, role);
     let runs = state_dir.join("runs").join(&task.id);
@@ -132,9 +136,23 @@ pub fn run_turn(
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     record.updated_at = annex::now();
     record.tokens = parse_usage(&text);
+    let mut verdict = None;
     if status.success() {
-        record.phase = "done".to_string();
-        record.progress = Some("turn finished".to_string());
+        // A finished turn is a claim; the task's own checks are the verdict.
+        record.phase = "verifying".to_string();
+        record.progress = Some("checks running".to_string());
+        annex::write(state_dir, &record)?;
+        annex::set_tmux_options(&session, &record);
+        let report = checks::run(state_dir, &task.id, cwd, &task.checks, timeout_secs)?;
+        record.updated_at = annex::now();
+        if report.ok {
+            record.phase = "done".to_string();
+            record.progress = Some(format!("{} check(s) green", report.ran));
+        } else {
+            record.phase = "blocked".to_string();
+            record.progress = report.failure();
+        }
+        verdict = Some(report);
     } else {
         // A failed turn parks the task where a human will look at it instead of
         // letting the scheduler burn the same turn again.
@@ -143,7 +161,7 @@ pub fn run_turn(
     }
     annex::write(state_dir, &record)?;
     annex::set_tmux_options(&session, &record);
-    Ok(Outcome { annex: record, log })
+    Ok(Outcome { annex: record, log, checks: verdict })
 }
 
 #[cfg(test)]
@@ -160,7 +178,7 @@ mod tests {
             may_change: vec!["docs/agent-sessions.md".to_string()],
             unchanged_files: vec!["maki/init.lua".to_string()],
             acceptance: vec!["the annex says done".to_string()],
-            checks: vec!["cargo test --quiet".to_string()],
+            checks: vec!["true".to_string()],
             base_ref: None,
             role: None,
         }
@@ -174,7 +192,8 @@ mod tests {
         assert!(prompt.contains("You may also change:"));
         assert!(prompt.contains("Do not change:"));
         assert!(prompt.contains("- the annex says done"));
-        assert!(prompt.contains("- cargo test --quiet"));
+        assert!(prompt.contains("Prove it by running:"), "{prompt}");
+        assert!(prompt.contains("- true"), "{prompt}");
     }
 
     #[test]
@@ -198,7 +217,7 @@ mod tests {
         let state = std::env::temp_dir().join(format!("metronome-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
-        let outcome = run_turn(&state, &task(), "implementer", "false", None, "metronome/T-20261202-abcd".to_string())
+        let outcome = run_turn(&state, &task(), "implementer", "false", None, "metronome/T-20261202-abcd".to_string(), state.to_str().unwrap(), 5)
             .expect("the wrapper must not fail on a failed turn");
         assert_eq!(outcome.annex.phase, "blocked");
         assert!(outcome.log.exists());
@@ -213,7 +232,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
         let command = r#"sh -c cat; printf '{"usage":{"input_tokens":7,"output_tokens":3}}\n'"#;
-        let outcome = run_turn(&state, &task(), "implementer", command, Some("m".to_string()), "metronome/T-20261202-abcd".to_string())
+        let outcome = run_turn(&state, &task(), "implementer", command, Some("m".to_string()), "metronome/T-20261202-abcd".to_string(), state.to_str().unwrap(), 5)
             .expect("run");
         assert_eq!(outcome.annex.phase, "done");
         assert_eq!(outcome.annex.tokens.total(), 10);
@@ -226,7 +245,7 @@ mod tests {
         let state = std::env::temp_dir().join(format!("metronome-run-stdin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
-        let outcome = run_turn(&state, &task(), "implementer", "cat", None, "s".to_string()).expect("run");
+        let outcome = run_turn(&state, &task(), "implementer", "cat", None, "s".to_string(), state.to_str().unwrap(), 5).expect("run");
         let log = std::fs::read_to_string(&outcome.log).unwrap();
         assert!(log.contains("You are the implementer for task T-20261202-abcd."), "{log}");
         let _ = std::fs::remove_dir_all(&state);

@@ -204,3 +204,42 @@ fn a_session_killed_mid_turn_is_reported_dead_and_not_relaunched() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_turn_whose_backend_succeeded_but_whose_checks_are_red_is_not_done() {
+    if !tmux_available() {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = workspace("red-checks");
+    // The backend "succeeds"; the task's own check says otherwise.
+    let red = |id: &str| {
+        format!(
+            r#"{{"id":"{id}","title":"title of {id}","depends_on":[],
+                "files":["src/{id}.rs"],"acceptance":["it works"],
+                "checks":["i=1; while [ $i -le 50 ]; do echo noise $i; i=$((i+1)); done; echo 'ASSERT it is still broken'; exit 4"],
+                "role":"implementer"}}"#
+        )
+    };
+    std::fs::write(dir.join("plan.json"), plan_with(&red("T-sup-0005"))).unwrap();
+    let backend = fake_backend(&dir);
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+
+    let annex = wait_for_phase(&dir, "T-sup-0005", "blocked");
+    assert!(annex.contains("ASSERT it is still broken"), "the failing assertion is named: {annex}");
+    assert!(!annex.contains("\"phase\": \"done\""), "{annex}");
+
+    let report = dir.join("state").join("checks").join("T-sup-0005.json");
+    let text = std::fs::read_to_string(&report).expect("a checks report");
+    assert!(text.contains("\"ok\": false"), "{text}");
+    assert!(text.contains("ASSERT it is still broken"), "{text}");
+
+    // The engine will not re-launch it either: a parked task needs a human.
+    let (ok, out) = tick(&dir, &["--max-parallel", "1", "--command", &format!("sh {}", backend.display())]);
+    assert!(ok, "{out}");
+    assert!(out.contains("nothing to do"), "{out}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0005"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}

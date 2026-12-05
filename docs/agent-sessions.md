@@ -104,6 +104,23 @@ A task the plan knows but no agent has touched reads `queued`; a task whose
 dependency has not reported `done` carries `[waiting on T-...]`; a report with no
 task in the plan is shown and noted instead of silently dropped.
 
+## The checks: the only proof a turn is done
+
+A backend saying "finished" is a claim; the task's own `checks` are the verdict.
+`metronome run` runs them after the turn, in the task's working tree, and writes
+`<state>/checks/<task>.json`:
+
+```bash
+metronome checks run --task T-20261202-bbbb --timeout-secs 600
+```
+
+A green report moves the annex to `done`; a red one moves it to `blocked` with one
+line naming the failing command, its exit code and the last thing it printed --
+which is where a runner names the assertion. A check that outlives
+`--timeout-secs` is killed and reported red (`timeout`), never counted as green.
+Each stream is bounded to 8000 characters but keeps **both ends** around a marked
+cut, so a noisy check still shows the line that failed.
+
 ## The supervisor: `run`, `tick`, `daemon`
 
 An agent runs in its own session, and the loop that starts it lives outside any
@@ -193,6 +210,7 @@ executable truth: a subcommand the binary does not accept fails the gate.
 | Where is it right now, in one fork? | tmux session options | `tmux ls -F`, `tmux attach` |
 | When the next task starts | `metronome tick` / `metronome daemon` | the skill, a timer, or both |
 | How a turn is run | the harness command in that session | not the engine |
+| Is the task actually done? | `checks run` | `<state>/checks/<task>.json` |
 
 The engine decides nothing: it validates the plan, records what a wrapper reports,
 and merges the two durable halves into one answer. That is what lets a skill drive

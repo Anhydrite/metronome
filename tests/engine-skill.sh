@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report" "config show"; do
+for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -58,6 +58,20 @@ CONFIG="$ROOT/engine/examples/config.toml"
 # parked task is exactly what a pass must not start.
 "$BIN" tick --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state-config" --config "$CONFIG" --dry-run \
   | grep -q 'would start' || fail "tick did not read the plan with a repository config"
+# `checks run` is the proof a task is done: green exits 0, red exits non-zero and
+# names the failing command with its last line. The plans are written here so the
+# test does not depend on a task in the example plan agreeing with a shell.
+GREEN="$TMP/green.json"
+RED="$TMP/red.json"
+python3 -c 'import json,sys; json.dump({"version":1,"base_ref":"main","epics":[],"tasks":[{"id":"T-skill-0001","title":"prove it","files":["x"],"acceptance":["it works"],"checks":sys.argv[2:],"role":"implementer"}]}, open(sys.argv[1],"w"))' "$GREEN" true
+python3 -c 'import json,sys; json.dump({"version":1,"base_ref":"main","epics":[],"tasks":[{"id":"T-skill-0001","title":"prove it","files":["x"],"acceptance":["it works"],"checks":sys.argv[2:],"role":"implementer"}]}, open(sys.argv[1],"w"))' "$RED" "echo 'ASSERT the proof failed'; exit 5"
+"$BIN" checks run --plan "$GREEN" --task T-skill-0001 --cwd "$TMP" --state-dir "$TMP/state-green" >/dev/null \
+  || fail "checks run refused a green check"
+"$BIN" checks run --plan "$RED" --task T-skill-0001 --cwd "$TMP" --state-dir "$TMP/state-red" >"$TMP/red.out" 2>&1 \
+  && fail "checks run reported a red check as green"
+grep -q 'ASSERT the proof failed' "$TMP/red.out" || fail "the red check did not name its failing assertion"
+python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["ok"] is False else 1)' \
+  "$TMP/state-red/checks/T-skill-0001.json" || fail "the red report did not record ok=false"
 ok documented-commands
 
 # The phases the skill talks about are the phases the engine accepts.

@@ -13,6 +13,7 @@
 
 mod annex;
 mod board;
+mod checks;
 mod config;
 mod plan;
 mod run;
@@ -35,7 +36,8 @@ fn usage(code: i32) -> ! {
   metronome tick [--plan PATH] [--state-dir DIR] [--max-parallel N] [--cwd DIR]
                  [--command TEMPLATE] [--dry-run]
   metronome daemon [--interval SECS] (same options as tick)
-  metronome config show [--config PATH] [--cwd DIR]"
+  metronome config show [--config PATH] [--cwd DIR]
+  metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]"
     );
     std::process::exit(code)
 }
@@ -95,6 +97,7 @@ fn main() {
         Some("tick") => cmd_tick(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
+        Some("checks") => cmd_checks(&args[1..]),
         _ => usage(2),
     };
     std::process::exit(code);
@@ -250,14 +253,24 @@ fn cmd_run(args: &[String]) -> i32 {
         .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
     let model = flags.get("model").cloned().or_else(|| config.role_model(&role));
     let session = flags.get("session").cloned().unwrap_or_else(|| annex::session_name(task_id));
-    match run::run_turn(&state, task, &role, &backend, model, session) {
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let timeout_secs = flags
+        .get("timeout-secs")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(checks::DEFAULT_TIMEOUT_SECS);
+    match run::run_turn(&state, task, &role, &backend, model, session, &cwd, timeout_secs) {
         Ok(outcome) => {
             println!(
-                "{} {} tokens={} log={}",
+                "{} {} tokens={} log={} checks={}",
                 outcome.annex.task,
                 outcome.annex.phase,
                 outcome.annex.tokens.total(),
-                outcome.log.display()
+                outcome.log.display(),
+                outcome
+                    .checks
+                    .as_ref()
+                    .map(|report| if report.ok { "green".to_string() } else { "red".to_string() })
+                    .unwrap_or_else(|| "not run".to_string())
             );
             0
         }
@@ -375,6 +388,52 @@ fn cmd_daemon(args: &[String]) -> i32 {
             eprintln!("metronome daemon: pass failed with {code}, continuing");
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+fn cmd_checks(args: &[String]) -> i32 {
+    let flags = flags(args);
+    match args.first().map(String::as_str) {
+        Some("run") => {}
+        _ => usage(2),
+    }
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let timeout_secs = flags
+        .get("timeout-secs")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(checks::DEFAULT_TIMEOUT_SECS);
+    match checks::run(&state, &task.id, &cwd, &task.checks, timeout_secs) {
+        Ok(report) => {
+            println!(
+                "{} {} {} check(s) report={}",
+                report.task,
+                if report.ok { "green" } else { "red" },
+                report.ran,
+                checks::report_path(&state, &task.id).display()
+            );
+            if let Some(failure) = report.failure() {
+                println!("{failure}");
+            }
+            if report.ok { 0 } else { 1 }
+        }
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            1
+        }
     }
 }
 

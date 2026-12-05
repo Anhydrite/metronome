@@ -166,6 +166,10 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
+- Checks: `metronome checks run` runs the task's declared commands in its worktree,
+  writes `<state>/checks/<task>.json`, and `run` refuses to report `done` on a
+  backend's claim alone -- a red check parks the task `blocked` with the failing
+  assertion named (head+tail bound, the same defect fixed in Lua at `6692bea`).
 - Configuration: `.metronome/config.toml` read from the repository (the same file
   the plugin validates), with `metronome config show` naming the source of every
   value, and `[engine].backend` as the template a session runs.
