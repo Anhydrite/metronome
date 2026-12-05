@@ -1,37 +1,24 @@
 -- Typed failure diagnosis and bounded retry policy.
 --
--- A failed task or a stopped workflow is the worst outcome: every execution
--- error must be turned into a typed cause, an actionable remedy and a bounded
--- retry decision, so the scheduler can start the task again from its last
--- stable state instead of giving up. This module is the only authority that
--- makes that call.
---
--- It does no I/O, never raises and every function returns `(value, err)`. The
--- causes are a closed set, plus `unknown` as the last resort.
+-- Every execution error becomes a typed cause, an actionable remedy and a
+-- bounded retry decision, so the scheduler restarts a task from its last stable
+-- state instead of giving up. No I/O, never raises; every function returns
+-- `(value, err)`. The causes are a closed set, plus `unknown`.
 --
 -- Contract consumed by the other tasks:
 --   recover.classify(err, opts)   -> { cause, message, remedy, transient, retryable }
 --   recover.record(err, prior, opts) -> failure = { cause, message, remedy,
 --                                       transient, attempts, at, next_retry_at, phase }
---   recover.policy(failure, opts) -> the scheduler's decision (unified below)
+--   recover.policy(failure, opts) -> the scheduler's decision (the one policy)
 --   recover.decide(failure, opts) -> the same decision; one policy, no variant
 --   recover.describe(failure)     -> one short human line
 --
--- There is exactly one policy, and `policy` and `decide` both run it: every
--- cause but the terminal ones (`auth`, `nothing_to_commit`) is retried
--- automatically, with a positive backoff, as long as the attempt budget is not
--- spent. A red check, a conflict, an unknown and a review escalation are
--- repaired by re-running the step that repairs them, so escalating them on the
--- first failure would leave an autonomous run stuck on a human for a problem it
--- can fix itself. Only a spent budget (or a terminal cause) escalates, and the
--- escalation carries the cause, the remedy and `attempts/max_attempts`.
---
--- `decide` used to keep a second, conservative verdict (only a transient cause
--- retried, everything else escalated at once) for the callers that never passed
--- `unified = true`. That variant was the dead end this module exists to remove:
--- a documented entry point that condemns a red check or a conflict on the first
--- failure. It is gone; `opts.unified` is still accepted (and ignored) so an old
--- caller passing it keeps working.
+-- One policy: every cause but the terminal ones (`auth`, `nothing_to_commit`)
+-- is retried with a positive backoff while the attempt budget holds. A red
+-- check, a conflict, an unknown and a review escalation are repaired by
+-- re-running the step that repairs them; only a spent budget escalates, naming
+-- the cause, the remedy and `attempts/max_attempts`. `opts.unified` is still
+-- accepted (and ignored) so an old caller keeps working.
 
 local M = {}
 
@@ -68,35 +55,28 @@ M.CAUSES = {
 -- Causes no automatic retry can clear: only a human can act on them.
 --   * `auth`              — the credentials must be refreshed first;
 --   * `nothing_to_commit` — benign, the tree already holds the wanted state.
--- Every other cause of the closed set — a red check, a conflict, an unknown, a
--- review escalation — is repaired by a bounded automatic retry (see
--- `M.REPAIRABLE`); only a spent attempt budget escalates it.
+-- Every other cause is repaired by a bounded automatic retry (`M.REPAIRABLE`);
+-- only a spent attempt budget escalates it.
 M.TERMINAL = {
   auth = true,
   nothing_to_commit = true,
 }
 
 -- Causes whose repair is an action the pipeline performs itself, so a bounded
--- retry is meaningful even though they are not "transient" in the network
--- sense: the retry re-runs the step that repairs (a fresh isolated checks run
--- then an implementer turn for a red check, the conflict repair for a
--- conflict, a resume from the checkpoint for an unknown). They are the causes
--- that used to escalate on the first failure and leave the run waiting on a
--- human.
+-- retry is meaningful even though they are not "transient": the retry re-runs
+-- the step that repairs them (a fresh isolated checks run, the conflict repair,
+-- a resume from the checkpoint, a fresh review budget).
 M.REPAIRABLE = {
   conflict = true,
   checks_failed = true,
   unknown = true,
-  -- A review escalation's repair is a fresh review round budget: the retry
-  -- re-runs the review with the counter reset (the runtime applies
-  -- `review_budget_reset` before the task crosses back to `running`), so a
-  -- bounded automatic attempt is meaningful instead of an empty re-escalation.
+  -- The repair is a fresh review round: the runtime applies
+  -- `review_budget_reset` before the task crosses back to `running`.
   review_escalated = true,
 }
 
 -- Does the unified policy retry this cause by itself (bounded)? False for the
--- terminal causes only, so `nothing_to_commit` — not a failure at all — is
--- excluded with them.
+-- terminal causes only.
 function M.automatic(cause)
   cause = tostring(cause or "unknown")
   return M.TERMINAL[cause] ~= true
@@ -194,15 +174,10 @@ local function any_of(haystack, needles)
 end
 
 -- ---------------------------------------------------------------------------
--- Structured conflicts.
---
--- A merge or rebase failure does not always come with text: the runtime and
--- `merge.run` report it as fields (`conflict = true` or the file table,
--- `conflict_files`, `conflict_file_list`, `base`, `base_sha`,
--- `rebase_command`). Reading only message/error/stderr left such a failure as
--- "conflict: no error details", which a human cannot act on. These helpers
--- gather those facts from the error and its sub-tables (bounded depth, cycles
--- broken) so `classify` can name the files, the base and the command.
+-- Structured conflicts: a merge or rebase failure may carry no text, only
+-- fields (`conflict`, `conflict_files`, `base`, `base_sha`, `rebase_command`).
+-- These helpers gather them (bounded depth, cycles broken) so `classify` names
+-- the files, the base and the command instead of "no error details".
 -- ---------------------------------------------------------------------------
 
 local function non_empty_string(value)
@@ -378,11 +353,9 @@ local RULES = {
   },
   {
     cause = "review_escalated",
-    -- The review loop ran out of rounds and handed the task to a human. It is
-    -- not transient in the retry sense: re-running the same attempt would
-    -- escalate on its first round again. A human relaunch (metronome_retry,
-    -- /metronome resume) grants a fresh review budget; no automatic retry loop
-    -- is created for it.
+    -- The review loop ran out of rounds. Not transient: re-running the same
+    -- attempt escalates on its first round again. A human relaunch grants a
+    -- fresh review budget; no automatic retry loop exists for it.
     patterns = {
       "review escalated",
     },
@@ -391,14 +364,10 @@ local RULES = {
   },
   {
     cause = "nothing_to_commit",
-    -- A commit that found nothing to do is not a failure. The French forms are
-    -- the real incident: `git commit` exits 1 with "Sur la branche ... / rien a
-    -- valider" when the machine runs in a French locale, and the tree was in
-    -- fact clean.
-    -- Only the specific phrases count. A bare branch header ("Sur la branche",
-    -- "On branch") must never match: a real failure (hook rejection, conflict)
-    -- often carries a `git status` dump that starts with it, and dropping that
-    -- failure as benign would leave it unrecovered.
+    -- A commit that found nothing to do is not a failure; the French forms are
+    -- the real incident (French locale). Only the specific phrases count: a bare
+    -- branch header must never match, since a real failure often carries a git
+    -- status dump starting with it.
     patterns = {
       "nothing to commit",
       "working tree clean",
@@ -413,24 +382,28 @@ local RULES = {
   },
   {
     cause = "quota",
-    -- The numeric status is only a quota signal in an HTTP context: a bare
-    -- "429" would swallow a genuine message such as "timed out after 429s".
+    -- A numeric status is only a quota signal in an HTTP context: a bare "429"
+    -- would swallow a genuine "timed out after 429s". A provider's own limit
+    -- ("API error (429)", "usage limit reached") counts as one.
     patterns = {
       "http 429",
       "status 429",
       "status code 429",
       "error: 429",
+      "api error (429)",
       "429 too many",
       "rate limit",
       "ratelimit",
       "rate_limit",
       "too many requests",
       "quota",
+      "usage limit",
+      "gousagelimit",
       "api_key_expired",
       "insufficient_quota",
     },
     transient = true,
-    remedy = "wait for the quota window to reset, then retry with the slower backoff.",
+    remedy = "wait for the announced quota window to reopen, then retry: the worktree and the checkpoints are kept.",
   },
   {
     cause = "auth",
@@ -576,9 +549,8 @@ local RULES = {
   },
 }
 
--- A binary may be missing while the text only says "No such file or directory".
--- That phrase alone is ambiguous, so it counts as binary_missing only when a
--- known tool is named next to it.
+-- A bare "No such file or directory" is ambiguous: it counts as binary_missing
+-- only when a known tool is named next to it.
 local function missing_binary_fallback(lower)
   if not contains(lower, "no such file or directory") and not contains(lower, "enoent") then
     return false
@@ -617,13 +589,10 @@ local function first_text(limit, ...)
   return nil
 end
 
--- An empty error still happened somewhere, for a reason, at a status. Build a
--- message out of the context the caller carries, so a failure is never logged
--- without a diagnostic:
---   "task <id> failed in phase <phase>: <detail> (status <status>)"
--- where <detail> is the reason, else the latest note flagged "(see note)",
--- else a plain statement that nothing more was recorded. Without a task id the
--- head is "failure in phase <phase>"; a missing phase is "unknown phase".
+-- Build a message out of the caller's context, so a failure is never logged
+-- without a diagnostic: "task <id> failed in phase <phase>: <detail> (status
+-- <status>)", where <detail> is the reason, else the latest note flagged "(see
+-- note)", else a statement that nothing more was recorded.
 local function contextual_message(opts)
   local ok, message = pcall(function()
     opts = default_opts(opts)
@@ -747,6 +716,52 @@ function M.backoff_secs(attempts, opts)
   return math.floor(delay)
 end
 
+-- The wait a quota message announces, in seconds, or nil. A provider rations
+-- usage over a rolling window and says so ("resets in 3h 15m", "retry after
+-- 120"); retrying before it reopens only burns the attempt budget, which is how
+-- three attempts were spent in 90s against a five-hour window on 2026-12-05.
+local RESET_CUES = { "resets in ", "reset in ", "retry in ", "try again in ",
+  "retry after ", "retry-after:" }
+
+function M.reset_window_secs(text)
+  local lower = tostring(text or ""):lower():gsub("%s+", " ")
+  local rest
+  for _, cue in ipairs(RESET_CUES) do
+    local at = lower:find(cue, 1, true)
+    if at then
+      rest = lower:sub(at + #cue)
+      break
+    end
+  end
+  if not rest then
+    return nil
+  end
+  local h, m = rest:match("^(%d+)%s*h%s*(%d+)")
+  if h then
+    return tonumber(h) * 3600 + tonumber(m) * 60
+  end
+  local hours, minutes, plain = rest:match("^(%d+)%s*h"), rest:match("^(%d+)%s*m"), rest:match("^(%d+)")
+  local secs = tonumber(hours or "0") * 3600 + tonumber(minutes or "0") * 60 + tonumber(plain or "0")
+  if secs > 0 and secs <= 86400 then
+    return secs
+  end
+  return nil
+end
+
+-- The delay before the next attempt: the exponential backoff, raised to the
+-- window a quota announces.
+function M.retry_delay(failure, opts)
+  failure = type(failure) == "table" and failure or {}
+  local delay = M.backoff_secs(failure.attempts, opts)
+  if failure.cause == "quota" then
+    local window = M.reset_window_secs(failure.message)
+    if window and window > delay then
+      delay = window
+    end
+  end
+  return delay
+end
+
 -- Turn an error plus the prior attempt record into a failure record.
 -- `opts` may carry: phase, now, the failure context (task_id/task, status,
 -- reason, note) and the retry bounds. The context is forwarded to classify, so
@@ -770,7 +785,10 @@ function M.record(err, prior, opts)
   if now == nil then
     now = os.time()
   end
-  local delay = M.backoff_secs(attempts, opts)
+  -- A quota announces its window; the short backoff would spend the whole
+  -- attempt budget before it reopens.
+  local delay = M.retry_delay({ cause = diagnosis.cause, attempts = attempts,
+    message = err_text(err) }, opts)
   local next_retry_at
   if diagnosis.transient or M.automatic(diagnosis.cause) then
     -- A backoff is planned for every cause the unified policy retries: a
@@ -835,17 +853,10 @@ local function unified_delay(failure, attempts, opts)
   return math.max(0, M.backoff_secs(attempts, opts))
 end
 
--- The unified, bounded automatic-recovery policy: the decision the scheduler
--- acts on. Every cause is retried automatically with a positive backoff while
--- the attempt budget is not spent, except the terminal ones
--- (`M.TERMINAL`). A spent budget — and only a spent budget, or a terminal
--- cause — escalates, with the cause, the remedy and the attempts/max count.
---
--- A caller's explicit `transient = false` on a cause the classifier treats as
--- transient is respected (the environment is broken for good, retrying it is
--- pointless), while the repairable causes (`M.REPAIRABLE`) ignore it: their
--- record is non-transient by classification, and their retry is precisely the
--- step that repairs them.
+-- The unified, bounded policy the scheduler acts on: every cause is retried
+-- with a positive backoff while the attempt budget holds, except the terminal
+-- ones. A caller's explicit `transient = false` is respected, while the
+-- repairable causes (`M.REPAIRABLE`) ignore it: their retry is the repair.
 function M.policy(failure, opts)
   opts = default_opts(opts)
   local max_attempts = bounds(opts).max_attempts
@@ -967,17 +978,10 @@ end
 -- Review budget ---------------------------------------------------------------
 
 -- Is this task's failure a review escalation? Two typed causes are admitted:
---   * `review_escalated`, written by the current pipeline for an exhausted
---     safety budget;
---   * `review_stuck`, a reviewer/implementer disagreement over a finding that
---     survived a correction. It stays non-transient (no silent auto-retry) but
---     it is a relaunchable escalation: a human relaunch needs a fresh budget,
---     otherwise it restarts at the round already consumed and re-escalates
---     before any review could happen (T-20261122-0057 / #85).
--- A legacy escalation is also admitted, where the task carries a stored round
--- that reached its budget AND the review phase or the escalation wording proves
--- the review is what failed it. A task that simply reached its round count (an
--- in-flight round, a task parked for another reason) is not one.
+-- `review_escalated` (exhausted safety budget) and `review_stuck` (a finding
+-- that survived its correction, relaunchable but never silently retried). A
+-- legacy shape counts too: a stored round at its budget AND a review phase or
+-- the escalation wording. A task that merely reached its round count is not one.
 function M.is_review_escalation(task)
   if type(task) ~= "table" then
     return false
@@ -1002,14 +1006,10 @@ function M.is_review_escalation(task)
   return contains(text, "review escalated")
 end
 
--- The fresh review budget a relaunch grants an escalated task (both typed
--- causes, `review_escalated` and `review_stuck`, plus the legacy shape): the
--- counter goes back to 0 in the same gesture as the move back to `running`, the
--- last round's findings stay as the implementer's feedback (otherwise the
--- relaunch repeats the same diff), and the reset carries the note that makes it
--- auditable. A `review_stuck` without a fresh budget would restart at the round
--- already consumed and re-escalate before any review could happen. Returns nil
--- when the task was not escalated by its review; no I/O.
+-- The fresh review budget a relaunch grants an escalated task: the counter
+-- goes back to 0 with the move to `running`, the last findings stay as the
+-- implementer's feedback, and the reset carries an auditable note. nil when the
+-- task was not escalated by its review; no I/O.
 function M.review_budget_reset(task)
   if not M.is_review_escalation(task) then
     return nil

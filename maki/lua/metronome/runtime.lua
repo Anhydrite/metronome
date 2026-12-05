@@ -3099,8 +3099,8 @@ function M.new(deps)
       or (recover and type(recover.automatic) == "function"
         and recover.automatic(failure.cause))
     if automatic then
-      local backoff = recover and type(recover.backoff_secs) == "function"
-        and recover.backoff_secs(failure.attempts, opts) or 0
+      local backoff = recover and type(recover.retry_delay) == "function"
+        and recover.retry_delay(failure, opts) or 0
       failure.next_retry_at = at + backoff
     else
       failure.next_retry_at = at

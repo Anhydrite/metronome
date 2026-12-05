@@ -120,6 +120,40 @@ return function()
   eq(cause_of("the kernel: oom-kill:constraint=CONSTRAINT_NONE"), "killed", "'oom-kill' is killed")
   eq(cause_of("fatal: out of memory"), "killed", "'out of memory' is killed")
 
+  -- The real incident (T-20261205-0002/0007/0009, 2026-12-05): the provider
+  -- answered every role turn with `API error (429): {... "type":
+  -- "GoUsageLimitError", "message":"OpenCode Go usage limit reached (5-hour,
+  -- resets in 3h 15m)" ...}`. No quota pattern matched the "API error (429)"
+  -- spelling, so an exhausted quota was diagnosed `unknown` — remedy "inspect
+  -- the transcript", retryable false — and the automatic retries spent the whole
+  -- attempt budget in 90 s against a five-hour window before escalating.
+  local usage_limit = 'API error (429): {"type":"error","error":{"type":"GoUsageLimitError",'
+    .. '"message":"OpenCode Go usage limit reached (5-hour, resets in 3h 15m). To keep going '
+    .. 'now, turn on Extra Usage or upgrade to Go Plus."}}'
+  local limit = recover.classify(usage_limit)
+  eq(limit.cause, "quota", "a provider usage limit is a quota, not an unknown")
+  eq(limit.transient, true, "a provider usage limit is transient")
+  eq(limit.retryable, true, "a provider usage limit is retryable")
+  eq(cause_of("usage limit reached for this workspace"), "quota", "'usage limit reached' is a quota")
+  eq(cause_of('{"type":"error","error":{"type":"GoUsageLimitError"}}'), "quota",
+    "a GoUsageLimitError body is a quota")
+
+  -- The window the provider announces is the wait. A retry that fires 30 s into
+  -- a five-hour window only burns the budget.
+  eq(recover.reset_window_secs(usage_limit), 3 * 3600 + 15 * 60,
+    "the announced reset window is parsed in seconds")
+  eq(recover.reset_window_secs("HTTP 429 Too Many Requests"), nil,
+    "a 429 without an announced window has no window")
+  eq(recover.reset_window_secs("rate limited, try again in 90s"), 90,
+    "'try again in 90s' is a window")
+  eq(recover.reset_window_secs("retry after 120"), 120, "'retry after 120' is a window")
+  local waited = recover.record(usage_limit, nil, { phase = "implement", now = 0 })
+  eq(waited.cause, "quota", "the usage limit survives record")
+  eq(waited.next_retry_at, 3 * 3600 + 15 * 60,
+    "the record waits for the announced window instead of the 30 s backoff")
+  local bare = recover.record("HTTP 429 Too Many Requests", nil, { phase = "implement", now = 0 })
+  eq(bare.next_retry_at, recover.backoff_secs(1, nil), "a bare 429 keeps the exponential backoff")
+
   -- A benign phrase does not hide a genuine failure appended after it.
   eq(cause_of("On branch main\nCONFLICT (content): Merge conflict in maki/init.lua"), "conflict",
     "a conflict dump with a branch header stays a conflict")
