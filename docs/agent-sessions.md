@@ -143,6 +143,35 @@ Nothing in the engine knows how a model answers: the tests use a shell script
 that prints one usage block, so the whole supervisor is proven end to end in real
 tmux sessions without spending a token.
 
+## The configuration the repository carries
+
+`.metronome/config.toml` is the same file the plugin validates
+(`schemas/config.schema.json`), read from the checkout instead of the state
+directory, so a repository carries its own settings. The engine reads only the
+keys it acts on and ignores the rest:
+
+```bash
+metronome config show                       # .metronome/config.toml, with sources
+metronome config show --config path.toml    # an explicit file
+```
+
+```text
+config = .metronome/config.toml
+project.base_ref = main (.metronome/config.toml)
+project.max_parallel = 2 (.metronome/config.toml)
+engine.backend = maki -p --output-format stream-json (.metronome/config.toml)
+roles.implementer.model = opencode-go/kimi-k3 (.metronome/config.toml)
+```
+
+A value marked `(default)` is not in the file. A flag wins over the file for the
+command that carries it (`--max-parallel`, `--command`, `--model`); anything
+lasting belongs in the file, which is committed with the code. An absent file is
+not an error: the defaults apply and the engine still runs.
+
+`[engine].backend` is the one section the engine owns: it names the command a
+sub-agent session runs, and the task prompt arrives on its standard input, so a
+command with flags or quotes needs no escaping and no placeholder.
+
 ## The skill
 
 `engine/skill/SKILL.md` is the portable half's interface: it tells an agent to run

@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report"; do
+for sub in "plan check" "board" "tick" "daemon" "annex report" "config show"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -47,6 +47,17 @@ trap 'rm -rf "$TMP"' EXIT
   --state-dir "$TMP/state" >/dev/null || fail "annex report refused a documented phase"
 "$BIN" annex report --task T-20261202-bbbb --phase finished --state-dir "$TMP/state" >/dev/null 2>&1 \
   && fail "annex report accepted a phase the skill never documents"
+# The configuration the skill tells an agent to read: the repository file wins, a
+# flag wins over it, and an absent file is not an error.
+CONFIG="$ROOT/engine/examples/config.toml"
+"$BIN" config show --config "$CONFIG" | grep -q "project.max_parallel = 2 ($CONFIG)" \
+  || fail "config show did not read project.max_parallel from the example config"
+"$BIN" config show --cwd "$TMP" | grep -q 'config = .*absent: defaults apply' \
+  || fail "config show did not report an absent configuration"
+# A fresh state dir: the annexes written above parked a task on purpose, and a
+# parked task is exactly what a pass must not start.
+"$BIN" tick --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state-config" --config "$CONFIG" --dry-run \
+  | grep -q 'would start' || fail "tick did not read the plan with a repository config"
 ok documented-commands
 
 # The phases the skill talks about are the phases the engine accepts.

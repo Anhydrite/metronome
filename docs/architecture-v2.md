@@ -166,6 +166,10 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
+- Configuration: `.metronome/config.toml` read from the repository (the same file
+  the plugin validates), with `metronome config show` naming the source of every
+  value, and `[engine].backend` as the template a session runs.
+
 See `docs/agent-sessions.md` for the contract. Still missing from the proposal:
 the skill that drives the loop, the prompt files under `skills/metronome/`, and
 moving implement/checks/review/merge out of Lua (cut c).

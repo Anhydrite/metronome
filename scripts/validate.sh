@@ -308,6 +308,22 @@ else
   fail "missing tools/validate-plan.py"
 fi
 
+# The repository's own configuration is shared by both halves: the plugin reads
+# it in full, the engine reads the keys it acts on. Its example is judged against
+# the same schema, so the shared file cannot drift from either reader.
+CONFIG_SCHEMA="$SELF_ROOT/schemas/config.schema.json"
+CONFIG_EXAMPLE="$SELF_ROOT/engine/examples/config.toml"
+if [[ -f "$CONFIG_SCHEMA" && -f "$CONFIG_EXAMPLE" ]]; then
+  if python3 -c 'import json,sys,tomllib,jsonschema; jsonschema.Draft202012Validator(json.load(open(sys.argv[1]))).validate(tomllib.load(open(sys.argv[2],"rb")))' \
+      "$CONFIG_SCHEMA" "$CONFIG_EXAMPLE" 2>/dev/null; then
+    ok "config-example"
+  else
+    fail "engine/examples/config.toml does not satisfy schemas/config.schema.json"
+  fi
+else
+  fail "missing schemas/config.schema.json or engine/examples/config.toml"
+fi
+
 # Structure ------------------------------------------------------------------
 
 # Static checks a Lua tree cannot get from a compiler: no duplicated document,

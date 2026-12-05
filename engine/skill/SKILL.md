@@ -19,6 +19,7 @@ metronome board --json               # the same, for a script
 metronome tick --max-parallel 2      # one drain pass: start, dead, wait
 metronome daemon --interval 15       # the loop, if you are not the loop
 metronome annex report --task T-… --phase blocked --progress "…"
+metronome config show                # where every setting comes from
 ```
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
@@ -26,6 +27,12 @@ metronome annex report --task T-… --phase blocked --progress "…"
 
 ## What to do, in order
 
+0. **Before anything**, run `metronome config show`. It prints each setting with
+   its source: `project.max_parallel`, `project.base_ref`, `engine.backend` and
+   every `roles.<name>.model`. A value marked `(default)` is not in the file —
+   say so before you change behaviour. A flag you pass (`--max-parallel`,
+   `--command`) wins over the file for that one command; anything lasting belongs
+   in `.metronome/config.toml`, which is committed with the code.
 1. **Before you start a plan**, run `metronome plan check`. A `FAIL` line names the
    task and the defect. Do not "fix" it in your head: edit the plan (or the task),
    re-run the check, and only then dispatch. A blocking finding means the dispatch

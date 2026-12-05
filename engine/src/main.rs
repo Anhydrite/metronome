@@ -13,6 +13,7 @@
 
 mod annex;
 mod board;
+mod config;
 mod plan;
 mod run;
 mod sched;
@@ -33,7 +34,8 @@ fn usage(code: i32) -> ! {
                 [--plan PATH] [--session NAME] [--model M]
   metronome tick [--plan PATH] [--state-dir DIR] [--max-parallel N] [--cwd DIR]
                  [--command TEMPLATE] [--dry-run]
-  metronome daemon [--interval SECS] (same options as tick)"
+  metronome daemon [--interval SECS] (same options as tick)
+  metronome config show [--config PATH] [--cwd DIR]"
     );
     std::process::exit(code)
 }
@@ -92,6 +94,7 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("tick") => cmd_tick(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
+        Some("config") => cmd_config(&args[1..]),
         _ => usage(2),
     };
     std::process::exit(code);
@@ -233,9 +236,21 @@ fn cmd_run(args: &[String]) -> i32 {
         .or_else(|| task.role.as_ref())
         .cloned()
         .unwrap_or_else(|| "implementer".to_string());
-    let backend = flags.get("command").cloned().unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let config = match config::load(&config::path_for(flags.get("config"), ".")) {
+        Ok(config) => config.unwrap_or_default(),
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let backend = flags
+        .get("command")
+        .cloned()
+        .or_else(|| config.engine.backend.clone())
+        .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let model = flags.get("model").cloned().or_else(|| config.role_model(&role));
     let session = flags.get("session").cloned().unwrap_or_else(|| annex::session_name(task_id));
-    match run::run_turn(&state, task, &role, &backend, flags.get("model").cloned(), session) {
+    match run::run_turn(&state, task, &role, &backend, model, session) {
         Ok(outcome) => {
             println!(
                 "{} {} tokens={} log={}",
@@ -264,13 +279,26 @@ fn cmd_tick(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    // Repository configuration first, flags after: a flag is a one-off decision,
+    // the file is what the checkout decided.
+    let config = match config::load(&config::path_for(flags.get("config"), &cwd)) {
+        Ok(config) => config.unwrap_or_default(),
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
     let max_parallel = flags
         .get("max-parallel")
         .and_then(|value| value.parse().ok())
-        .unwrap_or(1usize)
+        .unwrap_or_else(|| config.max_parallel())
         .max(1);
-    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
-    let backend = flags.get("command").cloned().unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let backend = flags
+        .get("command")
+        .cloned()
+        .or_else(|| config.engine.backend.clone())
+        .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
     let dry_run = flags.contains_key("dry-run");
 
     if !dry_run && !tmux::available() {
@@ -347,6 +375,35 @@ fn cmd_daemon(args: &[String]) -> i32 {
             eprintln!("metronome daemon: pass failed with {code}, continuing");
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+fn cmd_config(args: &[String]) -> i32 {
+    let flags = flags(args);
+    match args.first().map(String::as_str) {
+        Some("show") => {}
+        _ => usage(2),
+    }
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let path = config::path_for(flags.get("config"), &cwd);
+    match config::load(&path) {
+        Ok(None) => {
+            println!("config = {} (absent: defaults apply)", path.display());
+            for line in config::Config::default().explain("default") {
+                println!("{line}");
+            }
+            0
+        }
+        Ok(Some(config)) => {
+            for line in config.explain(&path.display().to_string()) {
+                println!("{line}");
+            }
+            0
+        }
+        Err(err) => {
+            println!("FAIL {err}");
+            1
+        }
     }
 }
 
