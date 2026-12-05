@@ -641,6 +641,30 @@ return function()
   pump_all(envA)
   eq(#envA.calls >= 1, true, "the re-launched drain picks up at least one orphan")
 
+  -- A fresh active task stays under periodic observation ---------------------
+  -- The first drain must not disarm the only timer before stall_minutes is met.
+  reset()
+  local envD = new_env()
+  local rtD = build(envD)
+  local dTask = "T-20261205-0141"
+  local dSweep = "T-20261205-0140"
+  create_running(dTask, "tache fraiche sans pilote")
+  create_failed(dSweep, "declencheur de passe")
+  rtD.retry({ id = dSweep }, { session = "S1" })
+  pump_all(envD)
+  eq(active_timers(envD), 1, "a fresh active task keeps one watchdog armed")
+  local marksD = envD.mark_stalled_calls
+  envD.now = envD.now + GUARD_MS + 1000
+  eq(fire_last_timer(envD), true, "the first periodic observation fires")
+  eq(envD.mark_stalled_calls, marksD, "a fresh task is not recovered")
+  eq(journal_reached_status(dTask, "stalled"), false, "a fresh task stays running")
+  eq(active_timers(envD), 1, "the fresh observation arms the next one")
+  envD.now = envD.now + 20 * 60 * 1000
+  eq(fire_last_timer(envD), true, "a later observation sees the task is stale")
+  eq(envD.mark_stalled_calls > marksD, true, "the stale task is examined")
+  eq(journal_reached_status(dTask, "stalled"), true, "the stale task is marked stalled")
+  eq(journal_has_field(dTask, "slot_wait", true), true, "the stale task is requeued")
+
   -- A task with a live pilot is never recovered -------------------------------
   reset()
   local envB = new_env()

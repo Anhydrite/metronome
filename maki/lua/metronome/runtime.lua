@@ -3708,16 +3708,12 @@ function M.new(deps)
     return minutes * 60 * 1000
   end
 
-  -- Is there work the drain owes a pass for? `scheduler_dirty` and a non-empty
-  -- extra queue are direct; otherwise an active task idle past `stall_minutes`
-  -- is work too, because a dead drain leaves it `running` with no pilot.
+  -- Is there work the drain owes a pass for? The second result tracks every
+  -- active task, fresh ones included, so the watchdog can observe it again
+  -- before it becomes stale instead of disarming after the first drain.
   local function drain_has_work(job)
-    if scheduler_dirty or #scheduler_extra > 0 then
-      return true
-    end
-    if type(job) ~= "table" or type(job.paths) ~= "table" then
-      return false
-    end
+    if scheduler_dirty or #scheduler_extra > 0 then return true end
+    if type(job) ~= "table" or type(job.paths) ~= "table" then return false end
     local cfg = type(job.cfg) == "table" and job.cfg or {}
     local quality = type(cfg.quality) == "table" and cfg.quality or {}
     local stall_minutes = tonumber(quality.stall_minutes) or 20
@@ -3728,11 +3724,15 @@ function M.new(deps)
     if not called or type(loaded) ~= "table" or type(loaded.tasks) ~= "table" then
       return false
     end
+    local active = false
+    for _, task in pairs(loaded.tasks) do
+      active = active or (type(task) == "table" and ACTIVE_STATUSES[task.status] == true)
+    end
     local stalled_ok, stale = pcall(deps.pipeline.stall, loaded.tasks, {
       stall_minutes = stall_minutes,
       now = math.floor(now_ms() / 1000),
     })
-    return stalled_ok and type(stale) == "table" and #stale > 0
+    return stalled_ok and type(stale) == "table" and #stale > 0, active
   end
 
   local function disarm_watchdog()
@@ -3756,7 +3756,8 @@ function M.new(deps)
     if type(job) ~= "table" or watchdog_armed then
       return
     end
-    if not drain_has_work(job) then
+    local work, active = drain_has_work(job)
+    if not work and not active then
       return
     end
     if scheduler_running and scheduler_pass_since ~= nil and not force then
@@ -4007,7 +4008,8 @@ function M.new(deps)
       end
       arm_watchdog(true)
     end
-    -- Empty queue, or a pass ran within the guard: arm nothing, do not spin.
+    watchdog_fires = 0
+    arm_watchdog(true)
   end
 
   -- Why a task is not running, in words a human can act on. Computed from the
@@ -5118,9 +5120,7 @@ function M.new(deps)
       disarm_watchdog()
       -- Work left behind by an early exit gets a fresh timer, so a freeze is
       -- never silent and is retried within the bounded guard.
-      if drain_has_work(job) then
-        arm_watchdog(true)
-      end
+      arm_watchdog(true)
     end
     if not ok then
       log(job.paths, "background scheduler error: " .. tostring(err))
