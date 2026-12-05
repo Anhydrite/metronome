@@ -908,11 +908,11 @@ local function residue_git_dirs(repo)
     local main_worktree = list_res and list_res.ok and list_res.stdout:match("worktree%s+([^\n]+)")
     add(common, main_worktree or common, true)
   end
-
   add(main_dir, toplevel, common_is_main)
   local wt_root = maki.fs.joinpath(common, "worktrees")
   local entries = maki.fs.dir(wt_root)
   if type(entries) == "table" then
+    table.sort(entries, function(a, b) return tostring(a[1]) < tostring(b[1]) end)
     for _, entry in ipairs(entries) do
       local name, kind = entry[1], entry[2]
       if type(name) == "string" and kind == "directory" then

@@ -271,6 +271,25 @@ return function()
   eq(ctx4 and git.current_branch(ctx4.worktree), "metronome/add-feature-flag-e001",
     "the recreated worktree is on the task branch")
 
+  -- The same directory reached through another spelling (a symlinked state
+  -- root, a `.` or a trailing slash) must count as the registered worktree:
+  -- otherwise the reuse check misses and git refuses the path as already
+  -- present. The registered spelling is the one kept.
+  -- The same directory reached through a symlinked root (here, a symlink alias
+  -- of the worktrees root) must count as the registered worktree: otherwise
+  -- the reuse check misses and git refuses the path as already present.
+  local alias_root = maki.fs.joinpath(base, "worktrees-alias")
+  local link_code = sh({ "ln", "-sfn", worktree_root, alias_root }, base)
+  eq(link_code, 0, "the aliased worktrees root is a symlink")
+  local alias_opts = {}
+  for k, v in pairs(prep_opts) do
+    alias_opts[k] = v
+  end
+  alias_opts.worktree_root = alias_root
+  local ctx5, perr5 = implement.prepare(alias_opts)
+  eq(perr5, nil, "prepare accepts a symlinked worktree root: " .. tostring(perr5))
+  eq(ctx5 and ctx5.worktree, ctx4.worktree, "prepare keeps the registered spelling")
+
   -- Git lock -----------------------------------------------------------------
   --
   -- Two maki processes on the same clone can still race for a ref lock even

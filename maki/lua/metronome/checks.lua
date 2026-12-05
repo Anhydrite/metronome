@@ -606,7 +606,7 @@ local function signal_group(pgid, signal, cwd)
   capture({
     "sh",
     "-c",
-    "kill -" .. signal .. " -- -" .. tostring(pgid) .. " 2>/dev/null; true",
+    "kill -" .. signal .. " -" .. tostring(pgid) .. " 2>/dev/null; true",
   }, cwd, 5000)
 end
 
