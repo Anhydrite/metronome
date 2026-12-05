@@ -26,7 +26,7 @@ mod worktree;
 mod tmux;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn usage(code: i32) -> ! {
     eprintln!(
@@ -426,7 +426,14 @@ fn cmd_tick(args: &[String]) -> i32 {
             .task(task)
             .and_then(|entry| entry.role.clone())
             .unwrap_or_else(|| "implementer".to_string());
-        let command = session_command(task, &role, &path, &state, &backend, flags.get("repo"), &base_ref);
+        // A repository task runs in its own worktree, never in the tree the
+        // caller happens to stand in: `tick` started from a checkout must isolate
+        // the turn by itself, or the convergence has no branch to compare and a
+        // model writes straight into the live working tree.
+        let repo = flags.get("repo").cloned().or_else(|| {
+            crate::worktree::is_repository(Path::new(&cwd)).then(|| cwd.clone())
+        });
+        let command = session_command(task, &role, &path, &state, &backend, repo.as_ref(), &base_ref);
         if dry_run {
             println!("would start {task}: tmux new-session -d -s {session} -c {cwd} {command}");
             continue;

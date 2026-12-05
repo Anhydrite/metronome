@@ -44,22 +44,26 @@
       "files": [
         "schemas/config.schema.json",
         "maki/lua/metronome/config.lua",
-        "engine/src/config.rs",
-        "docs/configuration.md"
+        "docs/configuration.md",
+        "tests/lua/config_test.lua"
       ],
       "may_change": [
         "engine/examples/config.toml"
       ],
       "unchanged_files": [
-        "AGENTS.md"
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
       ],
       "acceptance": [
-        "a config file that lives in .metronome/ may omit project.repo, and the repository root is used",
-        "the schema, the Lua reader and the Rust reader agree on that one rule",
-        "a config that does name a relative path is still refused, named"
+        "schemas/config.schema.json no longer requires project.repo, and still types it as an absolute path when present",
+        "maki/lua/metronome/config.lua accepts a config file that lives in .metronome/ and omits project.repo, and reports the repository root as the value",
+        "a config that names a relative path is still refused, with its own message",
+        "tests/lua/config_test.lua proves both directions and tests/run-lua.sh stays green"
       ],
       "checks": [
-        "bash tests/config-schema.sh"
+        "bash tests/config-schema.sh",
+        "bash tests/run-lua.sh"
       ],
       "role": "implementer"
     },

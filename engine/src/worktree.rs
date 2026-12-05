@@ -17,6 +17,18 @@ pub fn branch_for(task: &str) -> String {
     format!("metronome/{task}")
 }
 
+/// Whether a directory is a git work tree root. A task runs in its own worktree
+/// when there is a repository to cut one from; a scratch directory has none, and
+/// pretending otherwise would refuse every test.
+pub fn is_repository(path: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(path)
+        .output()
+        .map(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
 pub fn path_for(state_dir: &Path, task: &str) -> PathBuf {
     state_dir.join("worktrees").join(task)
 }

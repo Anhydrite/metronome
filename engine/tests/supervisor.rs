@@ -480,3 +480,46 @@ fn a_transient_failure_with_a_short_window_is_retried_by_the_next_pass() {
     let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0008"]).status();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The defect this guards: `tick` started from a checkout used to start the
+/// session without `--repo`, so the turn ran in the live working tree -- no
+/// worktree, no branch, and a convergence with no diff to compare. A dry run is
+/// enough to see it, because the session command is printed before it runs.
+#[test]
+fn a_tick_in_a_repository_isolates_the_turn_in_its_own_worktree() {
+    let dir = workspace("repo-isolated");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    std::fs::write(repo.join("plan.json"), plan_with(&task("T-1", ""))).unwrap();
+    let (ok_run, out) = tick(&repo, &["--dry-run"]);
+    assert!(ok_run, "{out}");
+    assert!(
+        out.contains(&format!("--repo {}", repo.display())),
+        "the session must be given the repository: {out}"
+    );
+
+    // A scratch directory has no repository to cut a worktree from, and the turn
+    // stays in it: refusing to run there would refuse every test.
+    let scratch = workspace("repo-absent");
+    std::fs::write(scratch.join("plan.json"), plan_with(&task("T-1", ""))).unwrap();
+    let (ok_scratch, scratch_out) = tick(&scratch, &["--dry-run"]);
+    assert!(ok_scratch, "{scratch_out}");
+    assert!(
+        !scratch_out.contains("--repo"),
+        "a directory without a repository must not get one: {scratch_out}"
+    );
+}
