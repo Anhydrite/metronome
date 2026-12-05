@@ -102,12 +102,28 @@
       ],
       "base_ref": "metronome/engine-portable-skill-driven",
       "files": [
+        "maki/init.lua",
         "maki/lua/metronome/runtime.lua",
         "maki/lua/metronome/converge.lua",
         "tests/lua/converge_test.lua",
         "tests/lua/converge_rename_test.lua",
         "tests/e2e/driver.lua",
-        "scripts/e2e.sh"
+        "scripts/e2e.sh",
+        "tests/e2e/shop_driver.lua",
+        "tests/lua/checks_report_failure_test.lua",
+        "tests/lua/checks_report_test.lua",
+        "tests/lua/commands_test.lua",
+        "tests/lua/deploy_unattended_test.lua",
+        "tests/lua/prune_test.lua",
+        "tests/lua/recover_policy_test.lua",
+        "tests/lua/runtime_failure_message_test.lua",
+        "tests/lua/runtime_init_preflight_test.lua",
+        "tests/lua/runtime_release_guard_test.lua",
+        "tests/lua/runtime_scheduler_test.lua",
+        "tests/lua/runtime_slot_test.lua",
+        "tests/lua/runtime_stale_verdict_test.lua",
+        "tests/lua/runtime_submit_test.lua",
+        "tests/lua/runtime_transition_test.lua"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -121,7 +137,9 @@
         "engine.lua gains converge(task, opts) wrapping `metronome converge check`, returning the same four lists and the reason",
         "runtime calls that instead of the Lua module, and no Lua line computes a diff against the base any more",
         "converge.lua is deleted, and the tests that drove it are replaced by bridge cases against a fake binary",
-        "bash tests/run-lua.sh stays green"
+        "bash tests/run-lua.sh stays green",
+        "no fallback path survives: the deleted module is not referenced anywhere, and `grep -rn deps.converge maki/` finds nothing",
+        "every fixture that injects a module table names `engine` instead of the deleted module"
       ],
       "checks": [
         "bash tests/run-lua.sh",

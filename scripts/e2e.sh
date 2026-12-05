@@ -105,6 +105,23 @@ esac
 GH
 chmod +x "$E2E_DIR/bin/gh"
 
+# A fake `metronome` engine: the plugin owns no convergence diff, so the driver
+# asks the binary and reads its verdict. The real engine proves that logic in
+# tests/engine-skill.sh; here the fake proves the bridge's command shape and the
+# verdict it parses.
+cat >"$E2E_DIR/bin/metronome" <<'ENGINE'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${E2E_ENGINE_LOG:?}"
+if [[ "${1:-} ${2:-}" == "converge check" ]]; then
+  printf 'converged changed=1 missing=0 unexpected=0 unchanged=0 optional=0\n'
+  exit 0
+fi
+echo "unexpected: $*" >&2
+exit 2
+ENGINE
+chmod +x "$E2E_DIR/bin/metronome"
+
 # Throwaway repository and bare remote.
 git init -q -b main "$E2E_REPO"
 git -C "$E2E_REPO" config user.email "e2e@example.com"
@@ -149,6 +166,8 @@ sed -e "s|/absolute/path/to/your/repo|$E2E_REPO|" \
 export E2E_DIR E2E_REPO E2E_STATE E2E_TASKS E2E_WORKTREES E2E_RUNS
 export E2E_CONFIG E2E_RESULT E2E_GH_MERGED
 export E2E_NEG_STATE E2E_PORT
+export E2E_ENGINE="$E2E_DIR/bin/metronome"
+export E2E_ENGINE_LOG="$E2E_DIR/engine.log"
 export METRONOME_E2E_DRIVER="$ROOT/tests/e2e/driver.lua"
 export PATH="$E2E_DIR/bin:$PATH"
 

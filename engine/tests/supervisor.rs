@@ -523,3 +523,34 @@ fn a_tick_in_a_repository_isolates_the_turn_in_its_own_worktree() {
         "a directory without a repository must not get one: {scratch_out}"
     );
 }
+
+/// A sheet may name the branch it is cut from: a task that edits the engine
+/// cannot be forked from a base that does not carry it yet. The per-task word
+/// wins over the plan's.
+#[test]
+fn a_task_cut_from_another_branch_says_so_in_its_session() {
+    let dir = workspace("task-base");
+    std::fs::write(
+        dir.join("plan.json"),
+        plan_with(&format!(
+            "{},{}",
+            task("T-1", ""),
+            r#"{"id":"T-2","title":"cut from a branch","base_ref":"release/next",
+                "files":["engine/src/run.rs"],"acceptance":["it works"],"checks":["true"],
+                "role":"implementer"}"#
+        )),
+    )
+    .unwrap();
+    let (ok_run, out) = tick(&dir, &["--dry-run", "--max-parallel", "2"]);
+    assert!(ok_run, "{out}");
+    let line = out
+        .lines()
+        .find(|line| line.contains("would start T-2"))
+        .unwrap_or_else(|| panic!("T-2 was not started: {out}"));
+    assert!(line.contains("--base-ref release/next"), "the sheet's branch is used: {line}");
+    let other = out
+        .lines()
+        .find(|line| line.contains("would start T-1"))
+        .unwrap_or_else(|| panic!("T-1 was not started: {out}"));
+    assert!(other.contains("--base-ref main"), "a task without one falls back to the plan: {other}");
+}

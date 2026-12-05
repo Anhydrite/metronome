@@ -1854,6 +1854,47 @@ function M.new(deps)
     return "turn ended"
   end
 
+  -- Turn the engine's convergence verdict into the failure the task policy
+  -- reads. The engine answers `(verdict, err)`: a read failure has no verdict,
+  -- a divergence is a verdict with `ok = false` and the reason it printed. The
+  -- four declared lists arrive as counts (`missing`, `unexpected`, `unchanged`,
+  -- `optional`), so the typed cause follows from which list is non-empty rather
+  -- than from a second diff computed here.
+  local function convergence_result(verdict, verdict_err)
+    if not verdict then
+      return { ok = false, phase = "verify", error = tostring(verdict_err or "convergence failed") }
+    end
+    if verdict.ok then
+      return { ok = true, comparison = verdict }
+    end
+    local reason = is_non_empty(verdict.reason) and verdict.reason or "convergence failed"
+    local missing = tonumber(verdict.missing) or 0
+    local cause, remedy
+    if missing > 0 then
+      cause = "convergence_missing_change"
+      remedy = "change the declared file, or move it to unchanged_files if the task requires it to stay unchanged."
+    else
+      cause = "convergence_unexpected_change"
+      remedy = "revert the change to the file that must not be modified or is out of scope, or declare it in the sheet."
+    end
+    return {
+      ok = false,
+      phase = "verify",
+      error = reason,
+      cause = cause,
+      remedy = remedy,
+      comparison = verdict,
+      diagnosis = {
+        cause = cause,
+        message = reason,
+        remedy = remedy,
+        transient = true,
+        retryable = true,
+        remediable = true,
+      },
+    }
+  end
+
   local function run_task_body(opts, task_id, paths, cfg, runner, session)
     local state = deps.state
     local loaded = state.load(paths.root)
@@ -2257,23 +2298,34 @@ function M.new(deps)
         deps.checks.write_report(paths.root, task_id, verified, {})
       end
 
-      -- The worktree is cut from origin/<base>, so the diff must be read
-      -- against the same ref, refreshed by the rebase above. The local base
-      -- branch is not advanced by a GitHub merge.
-      local sheet = deps.implement.read_sheet(paths.root, task, { tasks_dir = paths.tasks })
-      local converged = deps.converge.run({
-        task = task,
-        worktree = worktree,
-        base = diff_base,
-        git = deps.git,
-        root = paths.root,
-        tasks_dir = paths.tasks,
-        sheet = sheet,
-        runner = runner,
-        session_opts = session.implementer,
-        state_root = paths.runs,
-        ctx = opts.ctx,
-      })
+      -- The worktree is cut from origin/<base>, so the verdict must be read
+      -- against the same ref, refreshed by the rebase above. The engine owns
+      -- the diff: the plugin only forwards the task and the place to read.
+      local converged
+      if deps.engine and type(deps.engine.converge) == "function" then
+        local verdict, verdict_err = deps.engine.converge(task_id, {
+          repo = worktree,
+          state_dir = paths.root,
+          base_ref = diff_base,
+          cwd = paths.repo,
+        })
+        converged = convergence_result(verdict, verdict_err)
+      else
+        local sheet = deps.implement.read_sheet(paths.root, task, { tasks_dir = paths.tasks })
+        converged = deps.converge.run({
+          task = task,
+          worktree = worktree,
+          base = diff_base,
+          git = deps.git,
+          root = paths.root,
+          tasks_dir = paths.tasks,
+          sheet = sheet,
+          runner = runner,
+          session_opts = session.implementer,
+          state_root = paths.runs,
+          ctx = opts.ctx,
+        })
+      end
       if not converged.ok then
         return nil, converged
       end

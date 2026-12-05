@@ -27,7 +27,7 @@ local analyze = load_module("analyze")
 local pipeline = load_module("pipeline")
 local implement = load_module("implement")
 local checks = load_module("checks")
-local converge = load_module("converge")
+local engine = load_module("engine")
 local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
@@ -263,23 +263,14 @@ end
 -- Convergence ----------------------------------------------------------------
 
 if main_id and worktree then
-  local sheet = read(maki.fs.joinpath(TASKS_DIR, main_id .. ".md"))
-  local converged = converge.run({
-    task = state.load(STATE_ROOT).tasks[main_id],
-    worktree = worktree,
-    base = "main",
-    git = git,
-    root = STATE_ROOT,
-    tasks_dir = TASKS_DIR,
-    sheet = sheet,
-    runner = function()
-      return { ok = true, text = "noop" }
-    end,
-    session_opts = SESSION,
-    state_root = RUNS,
-    ctx = "e2e",
+  local converged, converge_err = engine.converge(main_id, {
+    binary = maki.uv.os_getenv("E2E_ENGINE") or nil,
+    repo = worktree,
+    base_ref = "main",
+    state_dir = STATE_ROOT,
   })
-  check(converged.ok, "converge: the diff matches the sheet", converged.error)
+  check(converged ~= nil and converged.ok, "converge: the diff matches the sheet",
+    converge_err or (converged and converged.reason))
 end
 
 -- Review ---------------------------------------------------------------------

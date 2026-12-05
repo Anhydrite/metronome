@@ -310,6 +310,7 @@ fn cmd_run(args: &[String]) -> i32 {
     let base_ref = flags
         .get("base-ref")
         .cloned()
+        .or_else(|| task.base_ref.clone())
         .or_else(|| plan.base_ref.clone())
         .or_else(|| config.project.base_ref.clone())
         .unwrap_or_else(|| "main".to_string());
@@ -433,7 +434,14 @@ fn cmd_tick(args: &[String]) -> i32 {
         let repo = flags.get("repo").cloned().or_else(|| {
             crate::worktree::is_repository(Path::new(&cwd)).then(|| cwd.clone())
         });
-        let command = session_command(task, &role, &path, &state, &backend, repo.as_ref(), &base_ref);
+        // The sheet may name the branch it is cut from -- a task that edits the
+        // engine cannot be forked from a base that does not carry it yet. The
+        // per-task word wins over the plan's, which is the fallback.
+        let task_base = plan
+            .task(task)
+            .and_then(|entry| entry.base_ref.clone())
+            .unwrap_or_else(|| base_ref.clone());
+        let command = session_command(task, &role, &path, &state, &backend, repo.as_ref(), &task_base);
         if dry_run {
             println!("would start {task}: tmux new-session -d -s {session} -c {cwd} {command}");
             continue;
