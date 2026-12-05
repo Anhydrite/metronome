@@ -164,7 +164,21 @@
         "tests/lua/checks_report_failure_test.lua",
         "tests/lua/checks_isolation_test.lua",
         "tests/e2e/driver.lua",
-        "scripts/e2e.sh"
+        "scripts/e2e.sh",
+        "maki/init.lua",
+        "tests/e2e/shop_driver.lua",
+        "tests/lua/commands_test.lua",
+        "tests/lua/deploy_unattended_test.lua",
+        "tests/lua/prune_test.lua",
+        "tests/lua/recover_policy_test.lua",
+        "tests/lua/runtime_failure_message_test.lua",
+        "tests/lua/runtime_init_preflight_test.lua",
+        "tests/lua/runtime_release_guard_test.lua",
+        "tests/lua/runtime_scheduler_test.lua",
+        "tests/lua/runtime_slot_test.lua",
+        "tests/lua/runtime_stale_verdict_test.lua",
+        "tests/lua/runtime_submit_test.lua",
+        "tests/lua/runtime_transition_test.lua"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -178,7 +192,8 @@
         "engine.lua gains checks_run(task, opts) wrapping `metronome checks run`, and the report it returns is the one the board shows",
         "no Lua module spawns a check, kills a process group or writes a checks report any more",
         "checks.lua is deleted; the truncation rule (both ends kept, cut marked) lives only in engine/src/checks.rs",
-        "bash tests/run-lua.sh stays green"
+        "bash tests/run-lua.sh stays green",
+        "no reference to the deleted module survives: `grep -rn deps.checks maki/` and any require of it finds nothing"
       ],
       "checks": [
         "bash tests/run-lua.sh",
