@@ -143,6 +143,18 @@ Nothing in the engine knows how a model answers: the tests use a shell script
 that prints one usage block, so the whole supervisor is proven end to end in real
 tmux sessions without spending a token.
 
+## The skill
+
+`engine/skill/SKILL.md` is the portable half's interface: it tells an agent to run
+`plan check` before dispatching, `tick` to move work, `board` to answer "where are
+we", and `annex report` to steer one task -- and it names what not to do (never
+invent a plan field, never report `done` without green checks, never poll with
+`sleep`, never restart a `blocked`/`dead` task). No plugin is needed: a harness
+with a shell, git and tmux can drive the whole pipeline.
+
+`tests/engine-skill.sh` runs every command the skill names, so the document is
+executable truth: a subcommand the binary does not accept fails the gate.
+
 ## What owns what
 
 | Question | Answer | Reader |

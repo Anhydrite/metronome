@@ -1,0 +1,85 @@
+---
+name: metronome-engine
+description: "MUST USE when you drive Metronome's pipeline from a plain harness: reading the task plan, starting agents in their own tmux sessions, and reporting where every task stands. Triggers: 'run the plan', 'what is the pipeline doing', 'start the next task', 'retry T-…', 'board', 'tick'. The engine is a binary and a JSON plan; no plugin and no model wrapper is required."
+license: MIT
+compatibility: any harness with a shell, git and tmux
+allowed-tools: "Bash,Read,Edit,Write"
+---
+
+# Driving the Metronome engine
+
+You do not write pipeline code and you do not hold the state in your head. The
+engine holds it: a plan in the repository, one annex per agent, one tmux session
+per agent. Your job is to call the engine and tell the truth it returns.
+
+```bash
+metronome plan check                 # is .metronome/plan.json sound?
+metronome board                      # where is every task? (text)
+metronome board --json               # the same, for a script
+metronome tick --max-parallel 2      # one drain pass: start, dead, wait
+metronome daemon --interval 15       # the loop, if you are not the loop
+metronome annex report --task T-… --phase blocked --progress "…"
+```
+
+`metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
+`docs/agent-sessions.md`.
+
+## What to do, in order
+
+1. **Before you start a plan**, run `metronome plan check`. A `FAIL` line names the
+   task and the defect. Do not "fix" it in your head: edit the plan (or the task),
+   re-run the check, and only then dispatch. A blocking finding means the dispatch
+   would give an agent a sheet with no file to change, no acceptance, no check, an
+   unknown dependency, or a dependency cycle.
+2. **To move work**, run `metronome tick`. It starts whatever is ready, marks dead
+   what lost its session, and prints what waits for a slot. Re-run it; do not sleep
+   in a loop hoping time passes.
+3. **To answer "where are we"**, run `metronome board` (or `--json` when you need
+   to parse). Report the rows as they are: `queued` is not "in progress", `dead`
+   is not "running", and a token count of `0` means the backend reported none, not
+   that the turn was free.
+4. **To steer one task**, report the phase you actually know:
+   `metronome annex report --task T-… --phase blocked --progress "the check
+   tests/docs.sh fails: <the last line>"`. Use `blocked` when a human must decide,
+   `done` only when the task's own checks are green.
+
+## What you must never do
+
+- **Never invent a plan field.** `files`, `acceptance` and `checks` come from a
+  human decision; an empty list is a blocking finding, not something to fill in.
+- **Never report `done` for a task whose checks you have not seen pass.** The
+  annex is what every other reader trusts.
+- **Never poll with `sleep`** in a foreground turn: `board` answers instantly, and
+  the loop is `tick`/`daemon`'s business, not yours.
+- **Never restart a `blocked` or `dead` task yourself.** Those phases mean a human
+  is expected. If you are that human, say what you changed first.
+- **Never kill a session to "free" a slot.** `tick` declares a vanished session
+  `dead` and frees the slot, which is the only path that keeps the annex honest.
+
+## Reading a task in the plan
+
+```json
+{
+  "id": "T-20261202-bbbb",
+  "title": "…", "depends_on": ["T-…"],
+  "files": ["…"], "may_change": ["…"], "unchanged_files": ["…"],
+  "acceptance": ["…"], "checks": ["…"], "role": "implementer"
+}
+```
+
+`files` must change, `may_change` may, `unchanged_files` must not; `acceptance` is
+what a human wanted, `checks` is what proves it. When they disagree with the diff,
+the diff is the evidence and the plan is wrong — say so instead of adjusting the
+plan to the work.
+
+## Where the truth lives
+
+| Question | Command | File |
+| --- | --- | --- |
+| What work exists? | `plan check` | `.metronome/plan.json` |
+| Where is one task? | `board` | `<state>/agents/<task>.json` |
+| Which sessions are live? | `tmux ls -F '#{session_name} #{@metronome_phase}'` | tmux server |
+| What did a turn print? | — | `<state>/runs/<task>/turn-<epoch>.log` |
+
+If the engine is missing, say so and stop: inventing a pipeline is worse than
+reporting that the binary is not installed.

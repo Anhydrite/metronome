@@ -23,4 +23,9 @@ fi
 cd "$ROOT/engine"
 echo "RUN: $(cargo --version) in $ROOT/engine"
 cargo test --quiet -- --nocapture
+
+# The skill documents commands; this proves every one of them is accepted by the
+# binary, so a skill cannot drift from the tool it drives.
+cd "$ROOT"
+bash "$ROOT/tests/engine-skill.sh"
 echo "PASS: the engine suite is green"

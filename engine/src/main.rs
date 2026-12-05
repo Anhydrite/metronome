@@ -21,7 +21,7 @@ mod tmux;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn usage() -> ! {
+fn usage(code: i32) -> ! {
     eprintln!(
         "usage:
   metronome plan check [PATH]                      (default .metronome/plan.json)
@@ -35,7 +35,7 @@ fn usage() -> ! {
                  [--command TEMPLATE] [--dry-run]
   metronome daemon [--interval SECS] (same options as tick)"
     );
-    std::process::exit(2)
+    std::process::exit(code)
 }
 
 /// `--key value` and `--key=value` flags, so a caller can quote a value with
@@ -81,6 +81,10 @@ fn plan_path(flags: &BTreeMap<String, String>) -> PathBuf {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--help` anywhere is a question, not a command: answer it and stop.
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") || args.first().map(String::as_str) == Some("help") {
+        usage(0);
+    }
     let code = match args.first().map(String::as_str) {
         Some("plan") => cmd_plan(&args[1..]),
         Some("board") => cmd_board(&args[1..]),
@@ -88,7 +92,7 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("tick") => cmd_tick(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
-        _ => usage(),
+        _ => usage(2),
     };
     std::process::exit(code);
 }
@@ -96,7 +100,7 @@ fn main() {
 fn cmd_plan(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("check") => {}
-        _ => usage(),
+        _ => usage(2),
     }
     let path = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".metronome/plan.json"));
     let plan = match plan::Plan::load(&path) {
@@ -147,10 +151,10 @@ fn cmd_annex(args: &[String]) -> i32 {
     let flags = flags(args);
     match args.first().map(String::as_str) {
         Some("report") => {}
-        _ => usage(),
+        _ => usage(2),
     }
     let (Some(task), Some(phase)) = (flags.get("task"), flags.get("phase")) else {
-        usage()
+        usage(2)
     };
     if !annex::phase_ok(phase) {
         eprintln!(
@@ -210,7 +214,7 @@ fn session_command(task: &str, role: &str, plan: &PathBuf, state_dir: &PathBuf, 
 
 fn cmd_run(args: &[String]) -> i32 {
     let flags = flags(args);
-    let Some(task_id) = flags.get("task") else { usage() };
+    let Some(task_id) = flags.get("task") else { usage(2) };
     let state = state_dir(&flags);
     let path = plan_path(&flags);
     let plan = match plan::Plan::load(&path) {
