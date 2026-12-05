@@ -222,6 +222,8 @@ base_ref = "main"
   local rel, relprob = config.validate(relative)
   eq(rel, nil, "relative repo refused")
   has(table.concat(relprob, " | "), "project.repo", "relative repo names the field")
+  has(table.concat(relprob, " | "), "project.repo must be an absolute path",
+    "relative repo keeps its own message")
 
   -- The conflict repair bound must be an integer inside 0–10.
   local function with_retries(value)
@@ -388,6 +390,55 @@ protected_paths = ]] .. value .. "\n")
     seen[entry] = true
   end
   eq(duplicates, 0, "the floor never duplicates a declared path")
+
+  -- A repository-carried config may omit project.repo: the file lives in
+  -- .metronome/, so the repository root is the directory that contains it.
+  local base = test_dir("config")
+  local repo_root = maki.fs.joinpath(base, "shop")
+  local dot_metronome = maki.fs.joinpath(repo_root, ".metronome")
+  maki.fs.mkdir(dot_metronome, { parents = true })
+  local carried_path = maki.fs.joinpath(dot_metronome, "config.toml")
+
+  local WITHOUT_REPO = [[
+[project]
+base_ref = "main"
+
+[roles.qualifier]
+model = "a/b"
+thinking = "high"
+
+[roles.analyst]
+model = "a/b"
+thinking = "low"
+
+[roles.implementer]
+model = "a/b"
+thinking = "max"
+
+[roles.reviewer]
+model = "a/b"
+thinking = "high"
+
+[roles.deployer]
+model = "a/b"
+thinking = "low"
+]]
+
+  maki.fs.write(carried_path, WITHOUT_REPO)
+  local carried, carried_err = config.load(carried_path)
+  eq(carried_err, nil, "a config carried in .metronome/ loads without project.repo")
+  eq(carried ~= nil and carried.project.repo, repo_root,
+    "a carried config reports the repository root as project.repo")
+
+  -- A relative path is still refused even inside .metronome/: the loader derives
+  -- a root only when the key is absent, never to repair a relative value.
+  maki.fs.write(carried_path, (WITHOUT_REPO:gsub(
+    'base_ref = "main"', 'repo = "shop"\nbase_ref = "main"', 1)))
+  local rel_carried, rel_carried_err = config.load(carried_path)
+  eq(rel_carried, nil, "a carried config with a relative repo is refused")
+  has(table.concat(rel_carried_err or {}, " | "), "project.repo must be an absolute path",
+    "a carried config keeps the relative-repo message")
+  rmtree(base)
 
   -- Loading the shipped template through the real loader.
   local loaded, lerr = config.load(maki.fs.joinpath(cwd, "templates", "config.toml"))

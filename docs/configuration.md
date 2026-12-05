@@ -13,7 +13,7 @@ The contract is `schemas/config.schema.json`. Unknown keys are refused, every ro
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `repo` | string, absolute path | required | The git repository Metronome drives. A file checked in at `.metronome/config.toml` may omit it: the repository root is the file's own parent (T-20261205-r3po in the plan). |
+| `repo` | string, absolute path | required unless carried | The git repository Metronome drives. A file checked in at `.metronome/config.toml` may omit it: the loader reports the repository root — the directory that contains `.metronome/` — as the value. A relative path is always refused. |
 | `base_ref` | string | required | The branch every task is cut from. |
 | `max_parallel` | integer, 1–16 | `2` | How many tasks may run at once. Parallelism is bounded only by `max_parallel` and `depends_on`; two tasks sharing a declared file may run concurrently, each in its own worktree, with the conflict resolved at merge. Retries and resumes count against the same cap: with no free slot a retried or resumed task is parked with the persisted `slot_wait = true` and waits for the scheduler instead of starting. |
 | `max_parallel_qualifiers` | integer, 1–16 | `4` | How many qualifier sessions may run at once when several intentions are submitted together. |

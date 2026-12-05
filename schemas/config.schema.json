@@ -9,7 +9,7 @@
   "properties": {
     "project": {
       "type": "object",
-      "required": ["repo", "base_ref"],
+      "required": ["base_ref"],
       "additionalProperties": false,
       "properties": {
         "repo": {

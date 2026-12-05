@@ -3,10 +3,10 @@
 # The plugin validates the whole file against schemas/config.schema.json, which
 # requires every role; the portable engine reads only the keys it acts on
 # (project.base_ref, project.max_parallel, roles.<name>.model, engine.backend)
-# and ignores the rest.
+# and ignores the rest. Because this file lives in .metronome/, it omits
+# project.repo: the loader reports the repository root as the value.
 
 [project]
-repo = "/absolute/path/to/your/repo"
 base_ref = "main"
 max_parallel = 2
 max_parallel_qualifiers = 4
