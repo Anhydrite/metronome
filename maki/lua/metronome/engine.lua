@@ -151,6 +151,49 @@ function M.plan_check(opts)
   return result.stdout
 end
 
+-- The convergence: did the task's own branch stay inside the three lists? The
+-- engine answers in one line and a reason, so the plugin reads that line instead
+-- of computing a diff of its own -- two engines disagree eventually.
+--
+-- The answer is a table even when the task diverged: a divergence is a verdict,
+-- not a failure to read. `ok` is the verdict; `reason` names the files.
+function M.converge(task, opts)
+  opts = opts or {}
+  local argv = { M.binary(opts), "converge", "check", "--task", task }
+  if opts.repo then
+    argv[#argv + 1] = "--repo"
+    argv[#argv + 1] = opts.repo
+  end
+  if opts.base_ref then
+    argv[#argv + 1] = "--base-ref"
+    argv[#argv + 1] = opts.base_ref
+  end
+  append_flags(argv, opts)
+  local result, err = run(argv, opts)
+  if not result then
+    return nil, err
+  end
+  if result.code ~= 0 and result.code ~= 1 then
+    return nil, refusal("converge check", result)
+  end
+  local verdict = { ok = result.code == 0, reason = nil }
+  for line in result.stdout:gmatch("[^\n]+") do
+    local word = line:match("^(%a+) changed=")
+    if word then
+      verdict.ok = word == "converged"
+      for key, value in line:gmatch(" (%a+)=(%d+)") do
+        verdict[key] = tonumber(value)
+      end
+    else
+      local trimmed = line:gsub("%s+$", "")
+      if trimmed:match("%S") and not verdict.reason then
+        verdict.reason = trimmed
+      end
+    end
+  end
+  return verdict
+end
+
 -- Where every setting comes from, as the engine prints it: one `key = value
 -- (source)` per line, decoded so the plugin can show the file it read.
 function M.config(opts)

@@ -68,42 +68,6 @@
       "role": "implementer"
     },
     {
-      "id": "T-20261205-lu4a",
-      "title": "the Lua plugin stops owning what the engine owns",
-      "epic": "E-20261205-v1e0",
-      "depends_on": [
-        "T-20261205-p1an"
-      ],
-      "files": [
-        "maki/lua/metronome/pipeline.lua",
-        "maki/lua/metronome/implement.lua",
-        "maki/lua/metronome/checks.lua",
-        "maki/lua/metronome/converge.lua",
-        "maki/lua/metronome/recover.lua",
-        "maki/init.lua"
-      ],
-      "may_change": [
-        "maki/lua/metronome/ui/panel.lua",
-        "maki/lua/metronome/ui/render.lua"
-      ],
-      "unchanged_files": [
-        "AGENTS.md",
-        ".metronome/plan.json"
-      ],
-      "acceptance": [
-        "no Lua module decides which task starts, parks, retries or is dead: that decision is `metronome tick`",
-        "no Lua module runs a task's checks or its convergence: that verdict is `metronome run`",
-        "the plugin reads the board with `metronome board --json` and draws it",
-        "tests/run-lua.sh stays green with the modules that remain"
-      ],
-      "checks": [
-        "bash tests/lint-structure.sh",
-        "bash tests/agent-docs.sh"
-      ],
-      "role": "implementer",
-      "base_ref": "metronome/engine-portable-skill-driven"
-    },
-    {
       "id": "T-20261205-w0rk",
       "title": "the skill says a turn runs in its own worktree, and how to read it",
       "epic": "E-20261205-v1e0",
@@ -126,6 +90,176 @@
       "checks": [
         "bash tests/engine-skill.sh",
         "bash tests/docs.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-c0nv",
+      "title": "the convergence is the engine's, and the Lua module goes",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-p1an"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "maki/lua/metronome/runtime.lua",
+        "maki/lua/metronome/converge.lua",
+        "tests/lua/converge_test.lua",
+        "tests/lua/converge_rename_test.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/engine.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "engine.lua gains converge(task, opts) wrapping `metronome converge check`, returning the same four lists and the reason",
+        "runtime calls that instead of the Lua module, and no Lua line computes a diff against the base any more",
+        "converge.lua is deleted, and the tests that drove it are replaced by bridge cases against a fake binary",
+        "bash tests/run-lua.sh stays green"
+      ],
+      "checks": [
+        "bash tests/run-lua.sh",
+        "bash tests/engine-skill.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-ch3k",
+      "title": "the checks are the engine's, and the Lua module goes",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-c0nv"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "maki/lua/metronome/runtime.lua",
+        "maki/lua/metronome/checks.lua",
+        "tests/lua/checks_test.lua",
+        "tests/lua/checks_report_test.lua",
+        "tests/lua/checks_report_failure_test.lua",
+        "tests/lua/checks_isolation_test.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/engine.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "engine.lua gains checks_run(task, opts) wrapping `metronome checks run`, and the report it returns is the one the board shows",
+        "no Lua module spawns a check, kills a process group or writes a checks report any more",
+        "checks.lua is deleted; the truncation rule (both ends kept, cut marked) lives only in engine/src/checks.rs",
+        "bash tests/run-lua.sh stays green"
+      ],
+      "checks": [
+        "bash tests/run-lua.sh",
+        "bash tests/engine-skill.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-r3cv",
+      "title": "a failure is typed by the engine, and the Lua module goes",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-ch3k"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "maki/lua/metronome/runtime.lua",
+        "maki/lua/metronome/recover.lua",
+        "tests/lua/recover_test.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/engine.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "engine.lua reads the typed failure the annex carries, and the plugin displays it instead of classifying a message",
+        "no Lua module decides whether waiting helps or when the next attempt is: that is `next_attempt_at` in the annex",
+        "recover.lua is deleted, including its reset-window parser (engine/src/recover.rs owns it)",
+        "bash tests/run-lua.sh stays green"
+      ],
+      "checks": [
+        "bash tests/run-lua.sh",
+        "bash tests/engine-skill.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-1mpl",
+      "title": "the worktree is the engine's, and the Lua module goes",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-r3cv"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "maki/lua/metronome/runtime.lua",
+        "maki/lua/metronome/implement.lua",
+        "tests/lua/implement_test.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/engine.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "the plugin never creates, reuses or commits a worktree: `<state>/worktrees/<task>` on `metronome/<task>` is `metronome run`'s business",
+        "implement.lua is deleted, and `git.lua` loses the worktree helpers only it used",
+        "bash tests/run-lua.sh stays green"
+      ],
+      "checks": [
+        "bash tests/run-lua.sh",
+        "bash tests/engine-skill.sh"
+      ],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261205-p1pe",
+      "title": "the loop is the engine's, and the Lua runtime goes",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-1mpl"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "maki/lua/metronome/runtime.lua",
+        "maki/lua/metronome/pipeline.lua",
+        "maki/init.lua",
+        "tests/lua/pipeline_test.lua",
+        "tests/lua/pipeline_parallel_cap_test.lua"
+      ],
+      "may_change": [
+        "maki/lua/metronome/engine.lua"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "what starts, waits, retries or is dead is decided by `metronome tick` and nowhere else",
+        "runtime.lua is reduced to what the panel needs: the board, the log tail, and the commands a human sends",
+        "the tools the conductor exposes answer from `metronome board --json` and `metronome send`, never from state.json",
+        "bash tests/run-lua.sh and scripts/e2e.sh stay green"
+      ],
+      "checks": [
+        "bash tests/run-lua.sh",
+        "bash tests/engine-skill.sh"
       ],
       "role": "implementer"
     }

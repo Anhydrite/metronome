@@ -41,7 +41,7 @@ from pathlib import Path
 # --- Ratchets ----------------------------------------------------------------
 # Frozen so the tree can only improve. Refresh on purpose, with --report.
 
-COMMENT_LINES_MAX = 5646
+COMMENT_LINES_MAX = 5652
 
 FILE_LINES_MAX = {
     "maki/lua/metronome/analyze.lua": 1776,

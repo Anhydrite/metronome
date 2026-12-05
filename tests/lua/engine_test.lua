@@ -29,6 +29,15 @@ return function()
     "    echo 'PASS 1 task(s), no blocking finding'",
     "    exit 0",
     "    ;;",
+    "  'converge check')",
+    "    if [ \"$4\" = \"T-drift\" ]; then",
+    "      echo 'diverged changed=2 missing=0 unexpected=1 unchanged=0 optional=0'",
+    "      echo 'convergence failed: changed outside the plan: engine/src/tick.rs'",
+    "      exit 1",
+    "    fi",
+    "    echo 'converged changed=2 missing=0 unexpected=0 unchanged=0 optional=1'",
+    "    exit 0",
+    "    ;;",
     "  'config show')",
     "    echo 'config = ./.metronome/config.toml'",
     "    echo 'project.base_ref = master (./.metronome/config.toml)'",
@@ -84,6 +93,21 @@ return function()
   eq(config_err, nil, "the configuration reads: " .. tostring(config_err))
   eq(settings["project.base_ref"].value, "master", "the base branch is read")
   eq(settings["project.base_ref"].source, "./.metronome/config.toml", "the source is kept")
+
+  -- The convergence is a verdict, not a failure: a divergence answers a table
+  -- with `ok = false` and the reason the engine printed, so the panel can show it
+  -- without re-deriving anything.
+  local met, met_err = engine.converge("T-1", { binary = fake, repo = ".", base_ref = "main" })
+  eq(met_err, nil, "a converged task answers: " .. tostring(met_err))
+  eq(met.ok, true, "the verdict is the engine's word")
+  eq(met.changed, 2, "the counts are read")
+  eq(met.optional, 1, "an allowed file is counted")
+  local drifted, drift_err = engine.converge("T-drift", { binary = fake, repo = "." })
+  eq(drift_err, nil, "a divergence is not a read failure")
+  eq(drifted.ok, false, "a diverged task says so")
+  eq(drifted.unexpected, 1, "the unexpected count is read")
+  has(drifted.reason, "changed outside the plan: engine/src/tick.rs",
+    "the engine's sentence is kept, file and all")
 
   -- A binary that does not exist is a named failure, never a silent nil.
   local dead, dead_err = engine.board({ binary = maki.fs.joinpath(base, "absent") })
