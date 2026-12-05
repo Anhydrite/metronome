@@ -208,7 +208,7 @@ return function()
         end,
         write_report = function() end,
       },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = env.review or {
         review = function() return { ok = true, approved = true, sha = "s1" } end,
       },

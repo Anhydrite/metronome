@@ -272,7 +272,7 @@ local function new_case(opts)
       verify = function() return { ok = true } end,
       write_report = function() end,
     },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       loop = function(o)
         if type(opts.review) == "function" then

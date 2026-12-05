@@ -334,7 +334,7 @@ return function()
   local fake_deps = {}
   for _, name in ipairs({
     "config", "state", "roles", "runner", "git", "qualify", "questions",
-    "analyze", "implement", "checks", "converge", "review", "merge",
+    "analyze", "implement", "checks", "engine", "review", "merge",
     "deploy", "calibrate", "pipeline", "fence", "mode",
   }) do
     fake_deps[name] = {}

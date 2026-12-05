@@ -148,7 +148,7 @@ return function()
         verify = function() return { ok = true } end,
         write_report = function() end,
       },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = {
         review = function() return { ok = true, approved = true, sha = "0123456" } end,
       },

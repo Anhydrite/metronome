@@ -162,7 +162,7 @@ local function case_stale_verdict_running(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       loop = function()
         -- The observed trigger: by the time the verdict lands, the task has
@@ -359,7 +359,7 @@ local function case_stale_verdict_reviewing(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       -- No `review` round is stored and no fix turn is run: the verdict is
       -- discarded by the review module itself, exactly as `discard_if_stale`
@@ -521,7 +521,7 @@ local function case_hand_back_untouched(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       -- An approved review: the turn ends on `pr_open`, a legitimate
       -- hand-back. The guard must do nothing.
@@ -647,7 +647,7 @@ local function case_release_is_idempotent(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { loop = function() return { ok = true, discarded = true, stale = true } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -761,7 +761,7 @@ local function case_refused_ticket_stalls(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       loop = function()
         tasks.T1.status = "running"

@@ -185,7 +185,7 @@ return function()
       end,
     },
     checks = checks,
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "s1" } end },
     git = {
       pr_open = function()

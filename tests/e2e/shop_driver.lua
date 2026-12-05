@@ -23,7 +23,7 @@ local analyze = load_module("analyze")
 local pipeline = load_module("pipeline")
 local implement = load_module("implement")
 local checks = load_module("checks")
-local converge = load_module("converge")
+local engine = load_module("engine")
 local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
@@ -331,23 +331,14 @@ local function run_one(scope)
   local pushed, push_err = git.push(impl.ctx.worktree, impl.ctx.branch, { remote = "origin" })
   check(pushed, scope .. ": the branch is pushed", push_err)
 
-  local sheet = read(maki.fs.joinpath(TASKS_DIR, id .. ".md"))
-  local converged = converge.run({
-    task = state.load(STATE_ROOT).tasks[id],
-    worktree = impl.ctx.worktree,
-    base = "origin/main",
-    git = git,
-    root = STATE_ROOT,
-    tasks_dir = TASKS_DIR,
-    sheet = sheet,
-    runner = function()
-      return { ok = true, text = "noop" }
-    end,
-    session_opts = SESSION,
-    state_root = RUNS,
-    ctx = "shop",
+  local converged, converge_err = engine.converge(id, {
+    repo = impl.ctx.worktree,
+    base_ref = "origin/main",
+    state_dir = STATE_ROOT,
+    cwd = REPO,
   })
-  check(converged.ok, scope .. ": the diff matches the sheet", converged.error)
+  check(converged ~= nil and converged.ok, scope .. ": the diff matches the sheet",
+    converge_err or (converged and converged.reason))
 
   state.transition(STATE_ROOT, id, "verifying", { phase = "verify" })
   state.transition(STATE_ROOT, id, "reviewing", { phase = "review" })

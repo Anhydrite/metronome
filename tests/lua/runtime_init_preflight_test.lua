@@ -94,7 +94,7 @@ return function()
       wait_turn_end = false,
       state = { load = function() return { tasks = {} } end },
       runner = {}, git = {}, qualify = {}, questions = {}, analyze = {},
-      implement = {}, checks = {}, converge = {}, review = {}, merge = {},
+      implement = {}, checks = {}, engine = {}, review = {}, merge = {},
       deploy = {}, calibrate = {}, pipeline = {}, fence = {}, mode = {},
     }
   end

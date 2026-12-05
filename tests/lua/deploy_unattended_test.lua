@@ -106,7 +106,7 @@ return function()
         verify = function() return { ok = true } end,
         write_report = function() end,
       },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = { review = function() return { ok = true, approved = true } end },
       git = {},
       merge = { run = function() return { ok = true } end },

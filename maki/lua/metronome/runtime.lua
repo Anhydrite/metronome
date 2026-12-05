@@ -518,7 +518,7 @@ function M.new(deps)
   deps = type(deps) == "table" and deps or {}
   local required = {
     "config", "state", "roles", "runner", "git", "qualify", "questions",
-    "analyze", "implement", "checks", "converge", "review", "merge",
+    "analyze", "implement", "checks", "engine", "review", "merge",
     "deploy", "calibrate", "pipeline", "fence", "mode",
   }
   for _, name in ipairs(required) do
@@ -2300,32 +2300,15 @@ function M.new(deps)
 
       -- The worktree is cut from origin/<base>, so the verdict must be read
       -- against the same ref, refreshed by the rebase above. The engine owns
-      -- the diff: the plugin only forwards the task and the place to read.
-      local converged
-      if deps.engine and type(deps.engine.converge) == "function" then
-        local verdict, verdict_err = deps.engine.converge(task_id, {
-          repo = worktree,
-          state_dir = paths.root,
-          base_ref = diff_base,
-          cwd = paths.repo,
-        })
-        converged = convergence_result(verdict, verdict_err)
-      else
-        local sheet = deps.implement.read_sheet(paths.root, task, { tasks_dir = paths.tasks })
-        converged = deps.converge.run({
-          task = task,
-          worktree = worktree,
-          base = diff_base,
-          git = deps.git,
-          root = paths.root,
-          tasks_dir = paths.tasks,
-          sheet = sheet,
-          runner = runner,
-          session_opts = session.implementer,
-          state_root = paths.runs,
-          ctx = opts.ctx,
-        })
-      end
+      -- the diff: the plugin only forwards the task and the place to read. The
+      -- engine is the only path -- there is no second diff to fall back on.
+      local verdict, verdict_err = deps.engine.converge(task_id, {
+        repo = worktree,
+        state_dir = paths.root,
+        base_ref = diff_base,
+        cwd = paths.repo,
+      })
+      local converged = convergence_result(verdict, verdict_err)
       if not converged.ok then
         return nil, converged
       end

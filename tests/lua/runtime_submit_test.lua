@@ -81,7 +81,7 @@ local function case_qualify_remap(env)
       fn()
     end,
     wait_turn_end = false,
-    runner = {}, git = {}, checks = {}, converge = {}, review = {}, merge = {},
+    runner = {}, git = {}, checks = {}, engine = {}, review = {}, merge = {},
     deploy = {}, calibrate = {}, fence = {}, mode = {},
     -- The real slugger: the epic branch is named after the intention.
     implement = { slug = function(text, max)
@@ -194,7 +194,7 @@ local function case_qualify_positions(env)
       fn()
     end,
     wait_turn_end = false,
-    runner = {}, checks = {}, converge = {}, review = {}, merge = {},
+    runner = {}, checks = {}, engine = {}, review = {}, merge = {},
     deploy = {}, calibrate = {}, fence = {}, mode = {},
     git = {
       branch_create = function(repo, name, from_ref)
@@ -280,7 +280,7 @@ local function case_qualify_t_form(env)
         fn()
       end,
       wait_turn_end = false,
-      runner = {}, checks = {}, converge = {}, review = {}, merge = {},
+      runner = {}, checks = {}, engine = {}, review = {}, merge = {},
       deploy = {}, calibrate = {}, fence = {}, mode = {},
       git = {
         branch_create = function(_, name)
@@ -405,7 +405,7 @@ local function case_retry_dispatch(env)
     wait_turn_end = false,
     runner = {}, git = {}, qualify = {}, questions = {},
     analyze = { gate = function() return { ok = true } end },
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     calibrate = {}, fence = {}, mode = {},
     -- `retry` requeues the task and lets the drain dispatch it, like the real
     -- `pipeline.tick`. This fixture's projection never moves, so the stub
@@ -500,7 +500,7 @@ local function case_background_ctx(env)
     wait_turn_end = false,
     qualify = {}, questions = {},
     analyze = { gate = function() return { ok = true } end },
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     calibrate = {}, fence = {}, mode = {}, git = {},
     -- `retry` only queues the task: the drain dispatches. The stub plays the
     -- tick the real scheduler would run once the task is parked with
@@ -577,7 +577,7 @@ local function case_auto_deploy(env)
       end,
       write_report = function() end,
     },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = {
@@ -693,7 +693,7 @@ local function case_parallelism(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = { run = function() return { ok = true } end },
@@ -764,7 +764,7 @@ local function case_stop_and_delete(env)
     end,
     async = true,
     wait_turn_end = false,
-    qualify = {}, questions = {}, analyze = {}, checks = {}, converge = {},
+    qualify = {}, questions = {}, analyze = {}, checks = {}, engine = {},
     review = {}, merge = {}, deploy = {}, calibrate = {}, pipeline = {},
     fence = {}, mode = {}, implement = {}, runner = {},
     git = {
@@ -870,7 +870,7 @@ local function case_resume(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = { run = function() return { ok = true } end },
@@ -924,7 +924,7 @@ local function case_merge_conflict(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -1088,7 +1088,7 @@ local function case_conflict_repair(env)
         read_sheet = function() return {} end,
       },
       checks = { verify = function() return { ok = true } end, write_report = function() end },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = { review = function() return { ok = true, approved = true, sha = "reviews ha" } end },
       git = {
         pr_open = function()
@@ -1543,7 +1543,7 @@ exit 1
           read_sheet = function() return {} end,
         },
         checks = { verify = function() return { ok = true } end, write_report = function() end },
-        converge = { run = function() return { ok = true } end },
+        engine = { converge = function() return { ok = true } end },
         review = { review = function() return { ok = true, approved = true } end },
         merge = {
           rebase = function() return { ok = true, base = "origin/main" } end,
@@ -2008,7 +2008,7 @@ local function case_prune(env)
     spawn = function(fn) fn() end,
     wait_turn_end = false,
     runner = {}, qualify = {}, questions = {}, analyze = {}, implement = {},
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     pipeline = {}, calibrate = {}, fence = {}, mode = {},
   }
   local rt11 = runtime.new(prune_deps)
@@ -2066,7 +2066,7 @@ local function case_prune(env)
     spawn = function(fn) fn() end,
     wait_turn_end = false,
     runner = {}, qualify = {}, questions = {}, analyze = {}, implement = {},
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     pipeline = {}, calibrate = {}, fence = {}, mode = {},
   }
   local rt12 = runtime.new(auto_deps)
@@ -2144,7 +2144,7 @@ auto_deploy = false
     spawn = function(fn) fn() end,
     wait_turn_end = false,
     runner = {}, qualify = {}, questions = {}, analyze = {}, implement = {},
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     pipeline = {}, calibrate = {}, fence = {}, mode = {},
   }
   local rt12 = runtime.new(cfg_deps)
@@ -2200,7 +2200,7 @@ local function case_review_loop(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = {
       loop = function(opts)
         loop_opts = opts
@@ -2351,7 +2351,7 @@ local function case_review_convergence(env)
         read_sheet = function() return {} end,
       },
       checks = { verify = function() return { ok = true } end, write_report = function() end },
-      converge = { run = converge_run or function() return { ok = true } end },
+      engine = { converge = converge_run or function() return { ok = true } end },
       review = {
         loop = function(opts)
           seen_loop = opts
@@ -2474,25 +2474,18 @@ local function case_review_convergence(env)
 
   -- (e) A convergence failure keeps its diagnosis' retry contract.
   --
-  -- converge.lua types a repairable failure in `result.diagnosis` (transient
-  -- and retryable). The review-cause override must not touch it: keying on any
-  -- top-level cause once forced these back to non-retryable and turned an
-  -- auto-retry into a human escalation.
+  -- The engine reports a repairable failure (a missing declared file) and the
+  -- runtime types it in `result.diagnosis` (transient and retryable). The
+  -- review-cause override must not touch it: keying on any top-level cause once
+  -- forced these back to non-retryable and turned an auto-retry into a human
+  -- escalation.
   local convergence = run_fixture({ max_rounds = 3 }, function()
     return { ok = true, approved = true, round = 1, sha = "s1", findings = {} }
   end, function()
     return {
       ok = false,
-      cause = "convergence_missing_change",
-      error = "convergence failed: f was not changed",
-      diagnosis = {
-        cause = "convergence_missing_change",
-        message = "f was not changed",
-        remedy = "change the declared file.",
-        transient = true,
-        retryable = true,
-        remediable = true,
-      },
+      missing = 1,
+      reason = "convergence failed: f was not changed",
     }
   end)
   eq(convergence.record.failure and convergence.record.failure.cause,
@@ -2566,7 +2559,7 @@ local function case_rebase_push(env)
       end,
       write_report = function() end,
     },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "abc" } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -2657,7 +2650,7 @@ local function case_rebase_conflict(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "s2" } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -2758,7 +2751,7 @@ local function case_second_conflict(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "s2" } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -2862,7 +2855,7 @@ local function case_epic_subtask(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function(opts) seen.converge_base = opts.base; return { ok = true } end },
+    engine = { converge = function(_, opts) seen.converge_base = opts.base_ref; return { ok = true } end },
     review = { review = function(opts) seen.review_base = opts.base; return { ok = true, approved = true } end },
     git = {
       pr_open = function(_, _, _, opts) seen.pr_base = opts.base; return { number = 1, url = "u", state = "open" } end,
@@ -2952,7 +2945,7 @@ local function case_epic_task(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() epic_seen.converge = epic_seen.converge + 1; return { ok = true } end },
+    engine = { converge = function() epic_seen.converge = epic_seen.converge + 1; return { ok = true } end },
     review = { review = function() epic_seen.review = epic_seen.review + 1; return { ok = true } end },
     git = {
       -- The epic branch already exists on the remote after the subtask merges:
@@ -3150,7 +3143,7 @@ local function case_epic_conflict(env)
         read_sheet = function() return {} end,
       },
       checks = { verify = function() return { ok = true } end, write_report = function() end },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = { review = function() return { ok = true, approved = true } end },
       git = {
         fetch = function() return true end,
@@ -3600,7 +3593,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() return { ok = true } end },
+    engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = {
       pr_open = function() return { number = 1, url = "u", state = "open" } end,
@@ -3714,7 +3707,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -3805,7 +3798,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = {
       loop = function()
         held_reviews = held_reviews + 1
@@ -3938,7 +3931,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -4008,7 +4001,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -4070,7 +4063,7 @@ local function case_failure_policy(env)
         return { ok = true, started = {} }
       end,
     },
-    implement = {}, checks = {}, converge = {}, review = {}, git = {}, merge = {},
+    implement = {}, checks = {}, engine = {}, review = {}, git = {}, merge = {},
     deploy = {}, qualify = {}, questions = {},
     analyze = { gate = function() return { ok = true } end },
     paths = transient_deps.paths,
@@ -4106,7 +4099,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function(opts) fresh_seen.converge = opts.base; return { ok = true } end },
+    engine = { converge = function(_, opts) fresh_seen.converge = opts.base_ref; return { ok = true } end },
     review = { review = function(opts) fresh_seen.review = opts.base; return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = {
@@ -4167,7 +4160,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = { verify = function() return { ok = true } end, write_report = function() end },
-    converge = { run = function() fetch_converged = true; return { ok = true } end },
+    engine = { converge = function() fetch_converged = true; return { ok = true } end },
     review = transient_deps.review,
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = {
@@ -4248,7 +4241,7 @@ local function case_failure_policy(env)
       end,
       write_report = function() end,
     },
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = { classify = classify, pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = {
@@ -4323,7 +4316,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = { classify = classify, pr_open = function() return { number = 1, url = "u", state = "open" } end },
     merge = {
@@ -4401,7 +4394,7 @@ local function case_failure_policy(env)
         read_sheet = function() return {} end,
       },
       checks = transient_deps.checks,
-      converge = transient_deps.converge,
+      engine = transient_deps.engine,
       review = transient_deps.review,
       git = { classify = classify, pr_open = function() return { number = 9, url = "u", state = "open" } end },
       merge = {
@@ -4540,7 +4533,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = {
       -- Mimic the real loop: it calls fix and keeps only its error string.
       loop = function(opts)
@@ -4612,7 +4605,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -4699,7 +4692,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -4818,7 +4811,7 @@ local function case_failure_policy(env)
         read_sheet = function() return {} end,
       },
       checks = { verify = function() return { ok = true } end, write_report = function() end },
-      converge = { run = function() return { ok = true } end },
+      engine = { converge = function() return { ok = true } end },
       review = {
         review = function(review_opts)
           escalated_round_at_review = escalated_record.review and escalated_record.review.round
@@ -4938,7 +4931,7 @@ local function case_failure_policy(env)
         read_sheet = function() return {} end,
       },
       checks = transient_deps.checks,
-      converge = transient_deps.converge,
+      engine = transient_deps.engine,
       review = transient_deps.review,
       git = transient_deps.git,
       merge = transient_deps.merge,
@@ -5053,7 +5046,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -5160,7 +5153,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -5252,7 +5245,7 @@ local function case_failure_policy(env)
       read_sheet = function() return {} end,
     },
     checks = transient_deps.checks,
-    converge = transient_deps.converge,
+    engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
     merge = transient_deps.merge,
@@ -5366,7 +5359,7 @@ local function case_failure_policy(env)
     roles = deps.roles,
     implement = deps.implement or {},
     qualify = {}, analyze = {}, pipeline = {}, runner = {}, git = {},
-    checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+    checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
     calibrate = {}, fence = {}, mode = {}, questions = {},
   }
   local rt_status = runtime.new(status_deps)
@@ -5500,7 +5493,7 @@ return function()
         return { tasks = {} }
       end,
     },
-    runner = {}, git = {}, checks = {}, converge = {}, review = {}, merge = {},
+    runner = {}, git = {}, checks = {}, engine = {}, review = {}, merge = {},
     deploy = {}, calibrate = {}, fence = {}, mode = {},
     -- The real slugger: the epic branch is named after the intention.
     implement = { slug = function(text, max)
@@ -5707,7 +5700,7 @@ return function()
     pipeline = load_module("pipeline"),
     paths = function() return status_paths end,
     roles = {}, runner = {}, git = {}, qualify = {}, questions = {},
-    analyze = {}, checks = {}, converge = {}, review = {}, merge = {},
+    analyze = {}, checks = {}, engine = {}, review = {}, merge = {},
     deploy = {}, calibrate = {}, fence = {}, mode = {}, implement = {},
   })
   local status_result = status_rt.status({})
@@ -5739,7 +5732,7 @@ return function()
     pipeline = load_module("pipeline"),
     paths = function() return status_paths end,
     roles = {}, runner = {}, git = {}, qualify = {}, questions = {},
-    analyze = {}, checks = {}, converge = {}, review = {}, merge = {},
+    analyze = {}, checks = {}, engine = {}, review = {}, merge = {},
     deploy = {}, calibrate = {}, fence = {}, mode = {}, implement = {},
   })
   local broken_result = broken_rt.status({})

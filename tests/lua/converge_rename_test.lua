@@ -1,6 +1,6 @@
 -- Tests that the convergence bridge keeps a rename/delete diagnosis verbatim.
 --
--- Rename detection used to live in converge.lua. It lives in the engine now, so
+-- Rename detection used to live in a Lua module. It lives in the engine now, so
 -- the bridge must not reinterpret or re-derive anything: whatever sentence the
 -- engine prints is the reason the task carries, including the file it names.
 -- A fake `metronome` script is the whole evidence.

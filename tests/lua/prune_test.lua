@@ -53,7 +53,7 @@ return function()
       spawn = function(fn) fn() end,
       wait_turn_end = false,
       runner = {}, qualify = {}, questions = {}, analyze = {}, implement = {},
-      checks = {}, converge = {}, review = {}, merge = {}, deploy = {},
+      checks = {}, engine = {}, review = {}, merge = {}, deploy = {},
       pipeline = {}, calibrate = {}, fence = {}, mode = {},
     }
     return runtime.new(deps)
