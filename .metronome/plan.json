@@ -105,7 +105,9 @@
         "maki/lua/metronome/runtime.lua",
         "maki/lua/metronome/converge.lua",
         "tests/lua/converge_test.lua",
-        "tests/lua/converge_rename_test.lua"
+        "tests/lua/converge_rename_test.lua",
+        "tests/e2e/driver.lua",
+        "scripts/e2e.sh"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -123,7 +125,8 @@
       ],
       "checks": [
         "bash tests/run-lua.sh",
-        "bash tests/engine-skill.sh"
+        "bash tests/engine-skill.sh",
+        "bash scripts/e2e.sh"
       ],
       "role": "implementer"
     },
@@ -141,7 +144,9 @@
         "tests/lua/checks_test.lua",
         "tests/lua/checks_report_test.lua",
         "tests/lua/checks_report_failure_test.lua",
-        "tests/lua/checks_isolation_test.lua"
+        "tests/lua/checks_isolation_test.lua",
+        "tests/e2e/driver.lua",
+        "scripts/e2e.sh"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -159,7 +164,8 @@
       ],
       "checks": [
         "bash tests/run-lua.sh",
-        "bash tests/engine-skill.sh"
+        "bash tests/engine-skill.sh",
+        "bash scripts/e2e.sh"
       ],
       "role": "implementer"
     },
@@ -174,7 +180,9 @@
       "files": [
         "maki/lua/metronome/runtime.lua",
         "maki/lua/metronome/recover.lua",
-        "tests/lua/recover_test.lua"
+        "tests/lua/recover_test.lua",
+        "tests/e2e/driver.lua",
+        "scripts/e2e.sh"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -192,7 +200,8 @@
       ],
       "checks": [
         "bash tests/run-lua.sh",
-        "bash tests/engine-skill.sh"
+        "bash tests/engine-skill.sh",
+        "bash scripts/e2e.sh"
       ],
       "role": "implementer"
     },
@@ -207,7 +216,9 @@
       "files": [
         "maki/lua/metronome/runtime.lua",
         "maki/lua/metronome/implement.lua",
-        "tests/lua/implement_test.lua"
+        "tests/lua/implement_test.lua",
+        "tests/e2e/driver.lua",
+        "scripts/e2e.sh"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -224,7 +235,8 @@
       ],
       "checks": [
         "bash tests/run-lua.sh",
-        "bash tests/engine-skill.sh"
+        "bash tests/engine-skill.sh",
+        "bash scripts/e2e.sh"
       ],
       "role": "implementer"
     },
@@ -241,7 +253,9 @@
         "maki/lua/metronome/pipeline.lua",
         "maki/init.lua",
         "tests/lua/pipeline_test.lua",
-        "tests/lua/pipeline_parallel_cap_test.lua"
+        "tests/lua/pipeline_parallel_cap_test.lua",
+        "tests/e2e/driver.lua",
+        "scripts/e2e.sh"
       ],
       "may_change": [
         "maki/lua/metronome/engine.lua"
@@ -259,7 +273,8 @@
       ],
       "checks": [
         "bash tests/run-lua.sh",
-        "bash tests/engine-skill.sh"
+        "bash tests/engine-skill.sh",
+        "bash scripts/e2e.sh"
       ],
       "role": "implementer"
     }
