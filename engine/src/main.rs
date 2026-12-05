@@ -19,6 +19,7 @@ mod plan;
 mod run;
 mod sched;
 mod serve;
+mod worktree;
 mod tmux;
 
 use std::collections::BTreeMap;
@@ -33,14 +34,16 @@ fn usage(code: i32) -> ! {
                        [--session NAME] [--model M] [--progress TEXT]
                        [--tokens N] [--started-at EPOCH]
   metronome run --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
-                [--plan PATH] [--session NAME] [--model M]
+                [--plan PATH] [--session NAME] [--model M] [--repo DIR]
+                [--base-ref BRANCH] [--cwd DIR] [--timeout-secs N]
   metronome tick [--plan PATH] [--state-dir DIR] [--max-parallel N] [--cwd DIR]
                  [--command TEMPLATE] [--dry-run]
   metronome daemon [--interval SECS] (same options as tick)
   metronome config show [--config PATH] [--cwd DIR]
   metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]
   metronome serve --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
-                  [--plan PATH] [--cwd DIR] [--timeout-secs N]
+                  [--plan PATH] [--cwd DIR] [--timeout-secs N] [--repo DIR]
+                  [--base-ref BRANCH]
   metronome send --task ID --message TEXT [--state-dir DIR]"
     );
     std::process::exit(code)
@@ -264,10 +267,29 @@ fn cmd_run(args: &[String]) -> i32 {
         .get("timeout-secs")
         .and_then(|value| value.parse().ok())
         .unwrap_or(checks::DEFAULT_TIMEOUT_SECS);
-    match run::run_turn(&state, task, &role, &backend, model, session, &cwd, timeout_secs) {
+    let repo_path = flags.get("repo").map(PathBuf::from);
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| plan.base_ref.clone())
+        .or_else(|| config.project.base_ref.clone())
+        .unwrap_or_else(|| "main".to_string());
+    match run::run(run::Turn {
+        state_dir: &state,
+        task,
+        role: &role,
+        command: &backend,
+        model,
+        session,
+        cwd: &cwd,
+        timeout_secs,
+        message: "",
+        repo: repo_path.as_deref(),
+        base_ref: &base_ref,
+    }) {
         Ok(outcome) => {
             println!(
-                "{} {} tokens={} log={} checks={}",
+                "{} {} tokens={} log={} checks={} commit={} worktree={}",
                 outcome.annex.task,
                 outcome.annex.phase,
                 outcome.annex.tokens.total(),
@@ -276,7 +298,13 @@ fn cmd_run(args: &[String]) -> i32 {
                     .checks
                     .as_ref()
                     .map(|report| if report.ok { "green".to_string() } else { "red".to_string() })
-                    .unwrap_or_else(|| "not run".to_string())
+                    .unwrap_or_else(|| "not run".to_string()),
+                outcome.commit.clone().unwrap_or_else(|| "-".to_string()),
+                outcome
+                    .worktree
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".to_string())
             );
             0
         }
@@ -451,17 +479,26 @@ fn cmd_serve(args: &[String]) -> i32 {
                 .or_else(|| config.engine.backend.clone())
                 .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
             let model = flags.get("model").cloned().or_else(|| config.role_model(&role));
-            let outcome = run::run_turn_with(
-                &state,
+            let repo_path = flags.get("repo").map(PathBuf::from);
+            let base_ref = flags
+                .get("base-ref")
+                .cloned()
+                .or_else(|| plan.base_ref.clone())
+                .or_else(|| config.project.base_ref.clone())
+                .unwrap_or_else(|| "main".to_string());
+            let outcome = run::run(run::Turn {
+                state_dir: &state,
                 task,
-                &role,
-                &backend,
+                role: &role,
+                command: &backend,
                 model,
-                session.clone(),
-                &cwd,
+                session: session.clone(),
+                cwd: &cwd,
                 timeout_secs,
-                &message,
-            );
+                message: &message,
+                repo: repo_path.as_deref(),
+                base_ref: &base_ref,
+            });
             match outcome {
                 Ok(outcome) => println!(
                     "{} {} tokens={} log={}",

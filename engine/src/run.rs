@@ -89,35 +89,58 @@ pub struct Outcome {
     pub annex: Annex,
     pub log: PathBuf,
     pub checks: Option<checks::Report>,
+    /// The worktree the turn ran in, when it ran in one.
+    pub worktree: Option<PathBuf>,
+    /// The commit the turn produced, when it produced one.
+    pub commit: Option<String>,
+}
+
+/// Everything one turn needs, named once: a caller that grows a parameter does
+/// not silently reorder another.
+pub struct Turn<'a> {
+    pub state_dir: &'a Path,
+    pub task: &'a Task,
+    pub role: &'a str,
+    pub command: &'a str,
+    pub model: Option<String>,
+    pub session: String,
+    pub cwd: &'a str,
+    pub timeout_secs: u64,
+    /// What a human said when they woke the session; empty for the first turn.
+    pub message: &'a str,
+    /// The repository to give the task its own worktree in, when it has one.
+    pub repo: Option<&'a Path>,
+    pub base_ref: &'a str,
 }
 
 /// Run one turn for `task`. The command's first word resolves against `PATH`.
-pub fn run_turn(
-    state_dir: &Path,
-    task: &Task,
-    role: &str,
-    command: &str,
-    model: Option<String>,
-    session: String,
-    cwd: &str,
-    timeout_secs: u64,
-) -> Result<Outcome, String> {
-    run_turn_with(state_dir, task, role, command, model, session, cwd, timeout_secs, "")
-}
+/// Run one turn for `task`.
+pub fn run(turn: Turn) -> Result<Outcome, String> {
+    let Turn {
+        state_dir,
+        task,
+        role,
+        command,
+        model,
+        session,
+        cwd,
+        timeout_secs,
+        message,
+        repo,
+        base_ref,
+    } = turn;
 
-/// One turn, with the instruction that woke the session appended to the prompt.
-#[allow(clippy::too_many_arguments)]
-pub fn run_turn_with(
-    state_dir: &Path,
-    task: &Task,
-    role: &str,
-    command: &str,
-    model: Option<String>,
-    session: String,
-    cwd: &str,
-    timeout_secs: u64,
-    message: &str,
-) -> Result<Outcome, String> {
+    // A task with a repository gets its own worktree and branch; a task without
+    // one runs where the caller pointed, which is what the tests use.
+    let (cwd_path, worktree) = match repo {
+        Some(repo) => {
+            let path = crate::worktree::ensure(repo, state_dir, &task.id, base_ref)?;
+            (path.display().to_string(), Some(path))
+        }
+        None => (cwd.to_string(), None),
+    };
+    let cwd = cwd_path.as_str();
+
     let prompt = render_prompt(task, role, message);
     let runs = state_dir.join("runs").join(&task.id);
     std::fs::create_dir_all(&runs).map_err(|err| format!("cannot create {}: {err}", runs.display()))?;
@@ -147,6 +170,10 @@ pub fn run_turn_with(
     let status = Command::new("sh")
         .arg("-c")
         .arg(command)
+        // The backend must work in the task's worktree, not wherever `metronome`
+        // happened to be started: a turn that writes into the wrong tree is a
+        // turn whose checks are red for the wrong reason.
+        .current_dir(cwd)
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(output))
         .stderr(Stdio::from(errors))
@@ -179,9 +206,24 @@ pub fn run_turn_with(
         record.phase = "blocked".to_string();
         record.progress = Some(format!("turn failed: {}", status.code().map(|c| c.to_string()).unwrap_or_else(|| "killed".to_string())));
     }
+    // The turn's work is committed on its own branch, with the task named, and
+    // only when there is something to commit.
+    let mut commit = None;
+    if let Some(path) = &worktree {
+        if status.success() {
+            commit = crate::worktree::commit_if_dirty(path, &task.id, message)?;
+        }
+    }
+    if let Some(sha) = &commit {
+        record.progress = Some(format!(
+            "{} · {}",
+            record.progress.clone().unwrap_or_default(),
+            &sha[..7.min(sha.len())]
+        ));
+    }
     annex::write(state_dir, &record)?;
     annex::set_tmux_options(&session, &record);
-    Ok(Outcome { annex: record, log, checks: verdict })
+    Ok(Outcome { annex: record, log, checks: verdict, worktree, commit })
 }
 
 #[cfg(test)]
@@ -244,8 +286,20 @@ mod tests {
         let state = std::env::temp_dir().join(format!("metronome-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
-        let outcome = run_turn(&state, &task(), "implementer", "false", None, "metronome/T-20261202-abcd".to_string(), state.to_str().unwrap(), 5)
-            .expect("the wrapper must not fail on a failed turn");
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task(),
+            role: "implementer",
+            command: "false",
+            model: None,
+            session: "metronome/T-20261202-abcd".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 5,
+            message: "",
+            repo: None,
+            base_ref: "main",
+        })
+        .expect("the wrapper must not fail on a failed turn");
         assert_eq!(outcome.annex.phase, "blocked");
         assert!(outcome.log.exists());
         let stored = annex::read(&state, "T-20261202-abcd").expect("annex");
@@ -259,8 +313,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
         let command = r#"sh -c cat; printf '{"usage":{"input_tokens":7,"output_tokens":3}}\n'"#;
-        let outcome = run_turn(&state, &task(), "implementer", command, Some("m".to_string()), "metronome/T-20261202-abcd".to_string(), state.to_str().unwrap(), 5)
-            .expect("run");
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task(),
+            role: "implementer",
+            command,
+            model: Some("m".to_string()),
+            session: "metronome/T-20261202-abcd".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 5,
+            message: "",
+            repo: None,
+            base_ref: "main",
+        })
+        .expect("run");
         assert_eq!(outcome.annex.phase, "done");
         assert_eq!(outcome.annex.tokens.total(), 10);
         assert_eq!(outcome.annex.model.as_deref(), Some("m"));
@@ -272,7 +338,20 @@ mod tests {
         let state = std::env::temp_dir().join(format!("metronome-run-stdin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
-        let outcome = run_turn(&state, &task(), "implementer", "cat", None, "s".to_string(), state.to_str().unwrap(), 5).expect("run");
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task(),
+            role: "implementer",
+            command: "cat",
+            model: None,
+            session: "s".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 5,
+            message: "",
+            repo: None,
+            base_ref: "main",
+        })
+        .expect("run");
         let log = std::fs::read_to_string(&outcome.log).unwrap();
         assert!(log.contains("You are the implementer for task T-20261202-abcd."), "{log}");
         let _ = std::fs::remove_dir_all(&state);

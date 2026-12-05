@@ -166,6 +166,9 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
+- Worktrees: `metronome run --repo …` gives each task `<state>/worktrees/<task>`
+  on `metronome/<task>`, reuses it by git's own canonical answer (no
+  `worktree_exists` loop), and commits only what the turn changed.
 - Parking: `metronome serve` is what a session runs -- one turn, then it waits on
   its tmux channel; `metronome send` queues an instruction and wakes it, so a
   finished agent waits instead of dying with its context.

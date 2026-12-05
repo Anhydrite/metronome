@@ -22,6 +22,7 @@ metronome annex report --task T-… --phase blocked --progress "…"
 metronome config show                # where every setting comes from
 metronome checks run --task T-…      # re-run the task's own checks
 metronome send --task T-… --message "…"   # wake a parked session for one more turn
+metronome run --task T-… --repo PATH      # one turn in the task's own worktree
 ```
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
@@ -57,6 +58,13 @@ metronome send --task T-… --message "…"   # wake a parked session for one mo
    `metronome annex report --task T-… --phase blocked --progress "the check
    tests/docs.sh fails: <the last line>"`. Use `blocked` when a human must decide,
    `done` only when the task's own checks are green.
+
+## Nothing lands on the base branch
+
+With `--repo`, a task works in `<state>/worktrees/<task>` on `metronome/<task>`:
+its own tree, its own branch, committed only when the turn changed something. The
+base branch stays untouched until a merge. If a turn "succeeded" but the commit is
+`-`, nothing changed -- say so instead of inventing progress.
 
 ## A session parks; a message wakes it
 

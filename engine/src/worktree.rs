@@ -1,0 +1,175 @@
+//! One worktree, one branch, one task.
+//!
+//! A task never runs in the repository the human is working in: it gets its own
+//! worktree on its own branch, cut from the plan's `base_ref`. Two rules earn
+//! their comments here, because both have already cost a pipeline a night:
+//!
+//! * a worktree is **reused**, never re-created -- re-adding an existing path is
+//!   the `worktree_exists` loop, and the check is done on git's own canonical
+//!   answer (`worktree list --porcelain`), not on a string we built;
+//! * a commit happens only when there is something to commit, and it names the
+//!   task, so an empty turn leaves no empty commit behind.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn branch_for(task: &str) -> String {
+    format!("metronome/{task}")
+}
+
+pub fn path_for(state_dir: &Path, task: &str) -> PathBuf {
+    state_dir.join("worktrees").join(task)
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// The worktrees git itself reports, canonical paths included.
+pub fn registered(repo: &Path) -> Vec<PathBuf> {
+    git(repo, &["worktree", "list", "--porcelain"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// An absolute path: git resolves a relative one against *its* working
+/// directory, so a relative state dir would put the worktree inside the
+/// repository and neither reuse nor the checks would find it.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The task's worktree, created on first use and reused afterwards.
+pub fn ensure(repo: &Path, state_dir: &Path, task: &str, base_ref: &str) -> Result<PathBuf, String> {
+    let repo = absolute(repo);
+    let repo = repo.as_path();
+    let target = absolute(&path_for(state_dir, task));
+    let wanted = canonical(&target);
+
+    // Reuse: the path is already a worktree of this repository.
+    if registered(repo).iter().any(|path| canonical(path) == wanted) {
+        return Ok(target);
+    }
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    // A directory that git does not know about is a leftover: it cannot be added
+    // over, so it is removed before the worktree is created.
+    if target.exists() {
+        std::fs::remove_dir_all(&target)
+            .map_err(|err| format!("cannot clear the leftover {}: {err}", target.display()))?;
+    }
+
+    let branch = branch_for(task);
+    let target_arg = target.display().to_string();
+    let exists = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+    if exists {
+        git(repo, &["worktree", "add", &target_arg, &branch])?;
+    } else {
+        git(repo, &["worktree", "add", "-b", &branch, &target_arg, base_ref])?;
+    }
+    Ok(target)
+}
+
+/// Commit the turn's work when there is some. `None` means "nothing to commit",
+/// which is not an error: a turn can legitimately change no file.
+pub fn commit_if_dirty(worktree: &Path, task: &str, message: &str) -> Result<Option<String>, String> {
+    let status = git(worktree, &["status", "--porcelain"])?;
+    if status.trim().is_empty() {
+        return Ok(None);
+    }
+    git(worktree, &["add", "-A"])?;
+    let subject = if message.trim().is_empty() {
+        format!("feat({task}): the turn's work")
+    } else {
+        format!("feat({task}): {}", message.trim())
+    };
+    git(
+        worktree,
+        &[
+            "-c", "user.name=metronome", "-c", "user.email=metronome@localhost",
+            "commit", "-q", "-m", &subject,
+        ],
+    )?;
+    Ok(Some(git(worktree, &["rev-parse", "HEAD"])?.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("metronome-wt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = canonical(&dir);
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_worktree_is_created_once_and_reused_afterwards() {
+        let repo = repo("reuse");
+        let state = repo.join("state");
+        let first = ensure(&repo, &state, "T-1", "main").expect("create");
+        assert!(first.join(".git").exists());
+        // The second call must reuse: re-adding the path is the loop this guards.
+        let second = ensure(&repo, &state, "T-1", "main").expect("reuse");
+        assert_eq!(first, second);
+        let listed = registered(&repo);
+        assert_eq!(listed.iter().filter(|path| canonical(path) == canonical(&first)).count(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_branch_is_cut_from_the_base_ref_and_named_after_the_task() {
+        let repo = repo("branch");
+        let state = repo.join("state");
+        let worktree = ensure(&repo, &state, "T-2", "main").unwrap();
+        let branch = git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "metronome/T-2");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_turn_that_changed_nothing_leaves_no_commit() {
+        let repo = repo("empty");
+        let state = repo.join("state");
+        let worktree = ensure(&repo, &state, "T-3", "main").unwrap();
+        assert_eq!(commit_if_dirty(&worktree, "T-3", "").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_turns_work_is_committed_on_the_task_branch_with_the_task_named() {
+        let repo = repo("commit");
+        let state = repo.join("state");
+        let worktree = ensure(&repo, &state, "T-4", "main").unwrap();
+        std::fs::write(worktree.join("file.txt"), "work\n").unwrap();
+        let sha = commit_if_dirty(&worktree, "T-4", "tests/docs.sh is mine now").unwrap().expect("a commit");
+        assert_eq!(sha.len(), 40);
+        let subject = git(&worktree, &["log", "-1", "--pretty=%s"]).unwrap();
+        assert_eq!(subject.trim(), "feat(T-4): tests/docs.sh is mine now");
+        // The repository itself is untouched: only the worktree moved.
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap().trim(), git(&repo, &["rev-parse", "main"]).unwrap().trim());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+}

@@ -312,3 +312,87 @@ fn a_finished_session_parks_and_a_message_wakes_it_for_the_next_turn() {
     let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-sup-0006"]).status();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_turn_in_a_repository_runs_in_its_own_worktree_and_commits_on_its_branch() {
+    // No tmux needed: `run` is the wrapper a session executes, and its git
+    // behaviour is what this proves.
+    let dir = workspace("delivery");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let base_sha = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+    // A backend that does the task's work: write the file the plan declares.
+    let backend = dir.join("backend.sh");
+    std::fs::write(&backend, "#!/bin/sh\ncat > /dev/null\nprintf 'work\\n' > done.txt\n").unwrap();
+
+    // The plan declares the file and a check that proves it.
+    let plan = dir.join("plan.json");
+    std::fs::write(
+        &plan,
+        r#"{"version":1,"base_ref":"main","epics":[],"tasks":[
+            {"id":"T-del-0001","title":"write done.txt","files":["done.txt"],
+             "acceptance":["done.txt exists with the work"],"checks":["grep -q work done.txt"],
+             "role":"implementer"}]}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args([
+            "run",
+            "--task", "T-del-0001",
+            "--plan", plan.to_str().unwrap(),
+            "--state-dir", dir.join("state").to_str().unwrap(),
+            "--repo", repo.to_str().unwrap(),
+            "--base-ref", "main",
+            "--command", &format!("sh {}", backend.display()),
+        ])
+        .output()
+        .expect("run");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("done"), "the turn is done: {text}");
+    assert!(text.contains("checks=green"), "{text}");
+    assert!(text.contains("commit="), "{text}");
+
+    // The work landed on the task's branch, not on the base.
+    let branch = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(dir.join("state").join("worktrees").join("T-del-0001"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "metronome/T-del-0001");
+    let main = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&main.stdout).trim(), base_sha, "the base is untouched");
+    let subject = Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(dir.join("state").join("worktrees").join("T-del-0001"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&subject.stdout).contains("T-del-0001"), "the commit names the task");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

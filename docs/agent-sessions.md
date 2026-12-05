@@ -125,6 +125,32 @@ When no session is listening, `send` exits non-zero and says so: the message sta
 queued, and the next `tick` will report the task `dead`. A queued message is never
 presented as delivered.
 
+## The worktree: one task, one branch, one tree
+
+A turn never writes in the repository the human is working in. With `--repo`, the
+engine gives the task its own worktree, cut from `--base-ref` (the flag, else the
+plan's, else the configuration's, else `main`):
+
+```bash
+metronome run --task T-… --repo /path/to/repo --base-ref main
+```
+
+```text
+<state>/worktrees/<task>   on branch metronome/<task>
+```
+
+Two rules earn their keep. A worktree is **reused**, never re-created: the check
+is git's own `worktree list --porcelain` compared by canonical path, because
+re-adding a path git already knows is the `worktree_exists` loop. And a commit
+happens only when the turn left something to commit, on the task's branch, with
+the task in the subject (`feat(T-…): …`) -- an empty turn leaves no empty commit.
+The base branch is untouched: nothing lands there until a merge.
+
+Paths are made absolute before git sees them: git resolves a relative worktree
+path against its own working directory, so a relative `--state-dir` would put the
+tree *inside* the repository, where neither the reuse check nor the checks would
+find it.
+
 ## The checks: the only proof a turn is done
 
 A backend saying "finished" is a claim; the task's own `checks` are the verdict.
@@ -232,6 +258,7 @@ executable truth: a subcommand the binary does not accept fails the gate.
 | When the next task starts | `metronome tick` / `metronome daemon` | the skill, a timer, or both |
 | How a turn is run | the harness command in that session | not the engine |
 | Is the task actually done? | `checks run` | `<state>/checks/<task>.json` |
+| Where does a task's work land? | `run --repo …` | `<state>/worktrees/<task>` on `metronome/<task>` |
 | How do I hand a parked agent the next step? | `send` | `<state>/inbox/<task>.jsonl` |
 
 The engine decides nothing: it validates the plan, records what a wrapper reports,
