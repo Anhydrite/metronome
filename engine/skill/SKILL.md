@@ -22,6 +22,7 @@ metronome daemon --interval 15       # the loop, if you are not the loop
 metronome annex report --task T-… --phase blocked --progress "…"
 metronome config show                # where every setting comes from
 metronome checks run --task T-…      # re-run the task's own checks
+metronome converge check --task T-… --repo PATH  # did the diff stay inside the plan?
 metronome send --task T-… --message "…"   # wake a parked session for one more turn
 metronome run --task T-… --repo PATH      # one turn in the task's own worktree
 metronome deliver --task T-… --repo PATH  # push the branch and open the PR
@@ -97,6 +98,9 @@ The message is queued first and then announced, so a lost wake-up costs one park
   human decision; an empty list is a blocking finding, not something to fill in.
 - **Never report `done` for a task whose checks you have not seen pass.** The
   annex is what every other reader trusts.
+- **Never call a turn finished because its checks are green.** The checks prove the
+  behaviour; `converge check` proves the blast radius. A green run that touched a
+  file the plan never declared is a `blocked` task, named by the file.
 - **Never retry a `blocked` task yourself.** Its typed `failure` decides: a
   `quota`/`timeout`/`network` cause carries `next_attempt_at`, and `tick` wakes the
   parked session when that moment passes. `unknown` means a human must decide.

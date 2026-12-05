@@ -206,6 +206,31 @@ which is where a runner names the assertion. A check that outlives
 Each stream is bounded to 8000 characters but keeps **both ends** around a marked
 cut, so a noisy check still shows the line that failed.
 
+## The diff: the turn must stay inside the plan
+
+The checks prove the behaviour; the diff proves the blast radius. A task declares
+three lists -- `files` (must change), `may_change` (allowed, reported) and
+`unchanged_files` (must not) -- and every finished turn is compared with the diff
+of its branch against the merge-base with `base_ref`:
+
+```bash
+metronome converge check --task T-20261202-bbbb --repo .
+converged changed=2 missing=0 unexpected=0 unchanged=0 optional=1
+```
+
+`metronome run` does this itself, after the commit and before it believes a green
+check, and a divergence parks the task `blocked` with one line naming the files --
+never `done`:
+
+```
+convergence failed: declared but untouched: engine/src/board.rs; changed outside the plan: engine/src/tick.rs; must not change but did: maki/init.lua
+```
+
+The verdict is the diff, never the backend's claim about what it touched: a file
+written but forgotten, or a "small fix" in a file someone else owns, is exactly
+what a scope is for. `changed` is `git diff --name-only base...HEAD`, so a turn
+that never commits has changed nothing and fails on the `missing` side.
+
 ## The supervisor: `run`, `tick`, `daemon`
 
 An agent runs in its own session, and the loop that starts it lives outside any

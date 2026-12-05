@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "serve" "send" "deliver"; do
+for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -58,6 +58,29 @@ CONFIG="$ROOT/engine/examples/config.toml"
 # parked task is exactly what a pass must not start.
 "$BIN" tick --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state-config" --config "$CONFIG" --dry-run \
   | grep -q 'would start' || fail "tick did not read the plan with a repository config"
+# The convergence the skill tells an agent to run: the diff against the plan, in
+# a throwaway repository, in both directions -- inside the plan and outside it.
+CVERSE="$TMP/converge"
+mkdir -p "$CVERSE/repo"
+git -C "$CVERSE/repo" init -q -b main
+git -C "$CVERSE/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+echo one > "$CVERSE/repo/a.txt"
+git -C "$CVERSE/repo" add -A
+git -C "$CVERSE/repo" -c user.name=t -c user.email=t@t commit -q -m "the base"
+python3 -c 'import json,sys; json.dump({"version":1,"base_ref":"main","epics":[],"tasks":[{"id":"T-skill-converge","title":"stay inside","files":["a.txt"],"unchanged_files":["b.txt"],"acceptance":["it works"],"checks":["true"],"role":"implementer"}]}, open(sys.argv[1],"w"))' "$CVERSE/plan.json"
+git -C "$CVERSE/repo" checkout -q -b metronome/T-skill-converge
+echo two > "$CVERSE/repo/a.txt"
+git -C "$CVERSE/repo" -c user.name=t -c user.email=t@t commit -q -am work
+"$BIN" converge check --plan "$CVERSE/plan.json" --task T-skill-converge --repo "$CVERSE/repo" --base-ref main \
+  | grep -q '^converged' || fail "converge check refused a diff that matches the plan"
+echo three > "$CVERSE/repo/b.txt"
+git -C "$CVERSE/repo" add -A
+git -C "$CVERSE/repo" -c user.name=t -c user.email=t@t commit -q -m drift
+"$BIN" converge check --plan "$CVERSE/plan.json" --task T-skill-converge --repo "$CVERSE/repo" --base-ref main \
+  >"$CVERSE/out" 2>&1 && fail "converge check accepted a file the plan says must not change"
+grep -q 'must not change but did: b.txt' "$CVERSE/out" || fail "converge check did not name the file that drifted"
+ok converge-check
+
 # `checks run` is the proof a task is done: green exits 0, red exits non-zero and
 # names the failing command with its last line. The plans are written here so the
 # test does not depend on a task in the example plan agreeing with a shell.

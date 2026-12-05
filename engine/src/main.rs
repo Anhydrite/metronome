@@ -16,6 +16,7 @@ mod board;
 mod checks;
 mod deliver;
 mod config;
+mod converge;
 mod plan;
 mod recover;
 mod run;
@@ -44,6 +45,7 @@ fn usage(code: i32) -> ! {
   metronome daemon [--interval SECS] (same options as tick)
   metronome config show [--config PATH] [--cwd DIR]
   metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]
+  metronome converge check --task ID --repo DIR [--base-ref BRANCH] [--plan PATH]
   metronome deliver --task ID --repo DIR [--base-ref BRANCH] [--state-dir DIR]
                     [--plan PATH] [--gh CMD] [--merge]
   metronome serve --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
@@ -123,6 +125,7 @@ fn main() {
         Some("checks") => cmd_checks(&args[1..]),
         Some("serve") => cmd_serve(&args[1..]),
         Some("deliver") => cmd_deliver(&args[1..]),
+        Some("converge") => cmd_converge(&args[1..]),
         Some("send") => cmd_send(&args[1..]),
         _ => usage(2),
     };
@@ -523,6 +526,58 @@ fn cmd_daemon(args: &[String]) -> i32 {
             eprintln!("metronome daemon: pass failed with {code}, continuing");
         }
         std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+fn cmd_converge(args: &[String]) -> i32 {
+    let flags = flags(args);
+    match args.first().map(String::as_str) {
+        Some("check") => {}
+        _ => usage(2),
+    }
+    let (Some(task_id), Some(repo)) = (flags.get("task"), flags.get("repo")) else { usage(2) };
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| plan.base_ref.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let worktree = crate::worktree::path_for(&state, &task.id);
+    let place = if worktree.exists() { worktree } else { PathBuf::from(repo) };
+    match converge::changed(&place, &base_ref) {
+        Ok(files) => {
+            let comparison = converge::compare(&files, task);
+            println!(
+                "{} changed={} missing={} unexpected={} unchanged={} optional={}",
+                if comparison.ok() { "converged" } else { "diverged" },
+                files.len(),
+                comparison.missing.len(),
+                comparison.unexpected.len(),
+                comparison.unchanged.len(),
+                comparison.optional.len()
+            );
+            if let Some(reason) = comparison.reason() {
+                println!("{reason}");
+                return 1;
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            1
+        }
     }
 }
 

@@ -187,20 +187,45 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     record.updated_at = annex::now();
     record.tokens = parse_usage(&text);
     let mut verdict = None;
+    // The turn's work is committed on its own branch, with the task named, and
+    // only when there is something to commit. The commit happens before the
+    // verdict: the convergence compares a diff, and a diff needs a commit.
+    let mut commit = None;
+    if let Some(path) = &worktree {
+        if status.success() {
+            commit = crate::worktree::commit_if_dirty(path, &task.id, message)?;
+        }
+    }
     if status.success() {
-        // A finished turn is a claim; the task's own checks are the verdict.
+        // A finished turn is a claim; two things are the verdict, and both must
+        // hold: the task's own checks, and the diff staying inside the plan. A
+        // green check on a file nobody declared is not a finished task.
         record.phase = "verifying".to_string();
         record.progress = Some("checks running".to_string());
         annex::write(state_dir, &record)?;
         annex::set_tmux_options(&session, &record);
+        let divergence = match &worktree {
+            Some(path) => match crate::converge::changed(path, base_ref) {
+                Ok(files) => crate::converge::compare(&files, task).reason(),
+                Err(err) => Some(format!("convergence unreadable: {err}")),
+            },
+            None => None,
+        };
         let report = checks::run(state_dir, &task.id, cwd, &task.checks, timeout_secs)?;
         record.updated_at = annex::now();
-        if report.ok {
-            record.phase = "done".to_string();
-            record.progress = Some(format!("{} check(s) green", report.ran));
-        } else {
-            record.phase = "blocked".to_string();
-            record.progress = report.failure();
+        match (divergence, report.ok) {
+            (Some(reason), _) => {
+                record.phase = "blocked".to_string();
+                record.progress = Some(reason);
+            }
+            (None, true) => {
+                record.phase = "done".to_string();
+                record.progress = Some(format!("{} check(s) green", report.ran));
+            }
+            (None, false) => {
+                record.phase = "blocked".to_string();
+                record.progress = report.failure();
+            }
         }
         verdict = Some(report);
     } else {
@@ -217,14 +242,6 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
         if failure.transient && record.attempts < crate::recover::MAX_ATTEMPTS {
             record.next_attempt_at =
                 Some(annex::now() + crate::recover::wait_secs(&failure, record.attempts));
-        }
-    }
-    // The turn's work is committed on its own branch, with the task named, and
-    // only when there is something to commit.
-    let mut commit = None;
-    if let Some(path) = &worktree {
-        if status.success() {
-            commit = crate::worktree::commit_if_dirty(path, &task.id, message)?;
         }
     }
     if let Some(sha) = &commit {
@@ -344,6 +361,84 @@ mod tests {
         assert_eq!(outcome.annex.tokens.total(), 10);
         assert_eq!(outcome.annex.model.as_deref(), Some("m"));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A repository shaped like the one the plan describes, so a turn can run in
+    /// a real worktree and the convergence has a real diff to compare.
+    fn repo_named(tag: &str) -> (PathBuf, PathBuf, Task) {
+        let root = std::env::temp_dir().join(format!("metronome-run-converge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let state = root.join("state");
+        std::fs::create_dir_all(repo.join("engine/src")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(repo.join("engine/src/run.rs"), "// base\n").unwrap();
+        std::fs::write(repo.join("docs/agent-sessions.md"), "# base\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "the base"]);
+        let mut task = task();
+        task.files = vec!["engine/src/run.rs".to_string()];
+        task.may_change = Vec::new();
+        task.unchanged_files = vec!["docs/agent-sessions.md".to_string()];
+        (repo, state, task)
+    }
+
+    #[test]
+    fn a_turn_that_changes_what_the_plan_declared_is_done() {
+        let (repo, state, task) = repo_named("in-plan");
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task,
+            role: "implementer",
+            command: "sh -c 'echo changed >> engine/src/run.rs'",
+            model: None,
+            session: "metronome/T-20261202-abcd".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 5,
+            message: "",
+            repo: Some(&repo),
+            base_ref: "main",
+        })
+        .expect("run");
+        assert_eq!(outcome.annex.phase, "done", "{:?}", outcome.annex.progress);
+        assert!(outcome.commit.is_some(), "the work is committed");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_turn_that_changes_a_file_outside_the_plan_is_blocked_and_named() {
+        let (repo, state, task) = repo_named("off-plan");
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task,
+            role: "implementer",
+            // The check is green and the turn exits zero: only the diff says no.
+            command: "sh -c 'echo changed >> engine/src/run.rs; echo changed >> docs/agent-sessions.md'",
+            model: None,
+            session: "metronome/T-20261202-abcd".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 5,
+            message: "",
+            repo: Some(&repo),
+            base_ref: "main",
+        })
+        .expect("run");
+        assert_eq!(outcome.annex.phase, "blocked", "{:?}", outcome.annex.progress);
+        let progress = outcome.annex.progress.unwrap_or_default();
+        assert!(progress.contains("must not change but did: docs/agent-sessions.md"), "{progress}");
+        assert!(outcome.checks.as_ref().expect("checks ran").ok, "the checks were green");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]

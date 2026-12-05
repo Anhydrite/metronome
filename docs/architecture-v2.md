@@ -146,6 +146,9 @@ the real lifecycle in real tmux sessions.
 - A red check can name its own failing assertion: the report is written by the CLI, which
   keeps head **and** tail of a truncated output instead of `text:sub(1, limit)`
   (`maki/lua/metronome/checks.lua:33` today).
+- A turn that drifts outside its declared files is `blocked`, named by the diff, never `done`
+  (`metronome converge check`: `files` / `may_change` / `unchanged_files` against
+  `git diff --name-only base...HEAD`).
 - No harness API in the engine path: the checklist of maki calls above becomes a checklist of
   zero.
 
