@@ -571,7 +571,7 @@ local function case_auto_deploy(env)
         return {}
       end,
     },
-    checks = {
+    verifier = {
       verify = function()
         return { ok = true }
       end,
@@ -692,7 +692,7 @@ local function case_parallelism(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
@@ -869,7 +869,7 @@ local function case_resume(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
@@ -923,7 +923,7 @@ local function case_merge_conflict(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = {
@@ -1087,7 +1087,7 @@ local function case_conflict_repair(env)
         end,
         read_sheet = function() return {} end,
       },
-      checks = { verify = function() return { ok = true } end, write_report = function() end },
+      verifier = { verify = function() return { ok = true } end, write_report = function() end },
       engine = { converge = function() return { ok = true } end },
       review = { review = function() return { ok = true, approved = true, sha = "reviews ha" } end },
       git = {
@@ -1542,7 +1542,7 @@ exit 1
           end,
           read_sheet = function() return {} end,
         },
-        checks = { verify = function() return { ok = true } end, write_report = function() end },
+        verifier = { verify = function() return { ok = true } end, write_report = function() end },
         engine = { converge = function() return { ok = true } end },
         review = { review = function() return { ok = true, approved = true } end },
         merge = {
@@ -2199,7 +2199,7 @@ local function case_review_loop(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = {
       loop = function(opts)
@@ -2350,7 +2350,7 @@ local function case_review_convergence(env)
         end,
         read_sheet = function() return {} end,
       },
-      checks = { verify = function() return { ok = true } end, write_report = function() end },
+      verifier = { verify = function() return { ok = true } end, write_report = function() end },
       engine = { converge = converge_run or function() return { ok = true } end },
       review = {
         loop = function(opts)
@@ -2552,7 +2552,7 @@ local function case_rebase_push(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = {
+    verifier = {
       verify = function()
         order[#order + 1] = "checks"
         return { ok = true }
@@ -2649,7 +2649,7 @@ local function case_rebase_conflict(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "s2" } end },
     git = {
@@ -2750,7 +2750,7 @@ local function case_second_conflict(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true, sha = "s2" } end },
     git = {
@@ -2854,7 +2854,7 @@ local function case_epic_subtask(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function(_, opts) seen.converge_base = opts.base_ref; return { ok = true } end },
     review = { review = function(opts) seen.review_base = opts.base; return { ok = true, approved = true } end },
     git = {
@@ -2944,7 +2944,7 @@ local function case_epic_task(env)
       run = function() epic_seen.implement = epic_seen.implement + 1; return { ok = false } end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() epic_seen.converge = epic_seen.converge + 1; return { ok = true } end },
     review = { review = function() epic_seen.review = epic_seen.review + 1; return { ok = true } end },
     git = {
@@ -3142,7 +3142,7 @@ local function case_epic_conflict(env)
         end,
         read_sheet = function() return {} end,
       },
-      checks = { verify = function() return { ok = true } end, write_report = function() end },
+      verifier = { verify = function() return { ok = true } end, write_report = function() end },
       engine = { converge = function() return { ok = true } end },
       review = { review = function() return { ok = true, approved = true } end },
       git = {
@@ -3592,7 +3592,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { review = function() return { ok = true, approved = true } end },
     git = {
@@ -3706,7 +3706,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -3797,7 +3797,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = {
       loop = function()
@@ -3930,7 +3930,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -4000,7 +4000,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -4098,7 +4098,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function(_, opts) fresh_seen.converge = opts.base_ref; return { ok = true } end },
     review = { review = function(opts) fresh_seen.review = opts.base; return { ok = true, approved = true } end },
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
@@ -4159,7 +4159,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() fetch_converged = true; return { ok = true } end },
     review = transient_deps.review,
     git = { pr_open = function() return { number = 1, url = "u", state = "open" } end },
@@ -4234,7 +4234,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = {
+    verifier = {
       verify = function()
         replay_seen.checks = replay_seen.checks + 1
         return { ok = true }
@@ -4315,7 +4315,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = { classify = classify, pr_open = function() return { number = 1, url = "u", state = "open" } end },
@@ -4393,7 +4393,7 @@ local function case_failure_policy(env)
         run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
         read_sheet = function() return {} end,
       },
-      checks = transient_deps.checks,
+      verifier = transient_deps.verifier,
       engine = transient_deps.engine,
       review = transient_deps.review,
       git = { classify = classify, pr_open = function() return { number = 9, url = "u", state = "open" } end },
@@ -4532,7 +4532,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = {
       -- Mimic the real loop: it calls fix and keeps only its error string.
@@ -4604,7 +4604,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -4691,7 +4691,7 @@ local function case_failure_policy(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -4810,7 +4810,7 @@ local function case_failure_policy(env)
         end,
         read_sheet = function() return {} end,
       },
-      checks = { verify = function() return { ok = true } end, write_report = function() end },
+      verifier = { verify = function() return { ok = true } end, write_report = function() end },
       engine = { converge = function() return { ok = true } end },
       review = {
         review = function(review_opts)
@@ -4930,7 +4930,7 @@ local function case_failure_policy(env)
         end,
         read_sheet = function() return {} end,
       },
-      checks = transient_deps.checks,
+      verifier = transient_deps.verifier,
       engine = transient_deps.engine,
       review = transient_deps.review,
       git = transient_deps.git,
@@ -5045,7 +5045,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -5152,7 +5152,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,
@@ -5244,7 +5244,7 @@ local function case_failure_policy(env)
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
       read_sheet = function() return {} end,
     },
-    checks = transient_deps.checks,
+    verifier = transient_deps.verifier,
     engine = transient_deps.engine,
     review = transient_deps.review,
     git = transient_deps.git,

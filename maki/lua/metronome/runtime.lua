@@ -518,7 +518,7 @@ function M.new(deps)
   deps = type(deps) == "table" and deps or {}
   local required = {
     "config", "state", "roles", "runner", "git", "qualify", "questions",
-    "analyze", "implement", "checks", "engine", "review", "merge",
+    "analyze", "implement", "engine", "review", "merge",
     "deploy", "calibrate", "pipeline", "fence", "mode",
   }
   for _, name in ipairs(required) do
@@ -526,6 +526,8 @@ function M.new(deps)
       return nil, "runtime is missing module: " .. name
     end
   end
+
+  local verifier = type(deps.verifier) == "table" and type(deps.verifier.verify) == "function" and deps.verifier or (type(deps.engine.verifier) == "function" and deps.engine.verifier()) or {}
 
   local runtime = {
     deps = deps,
@@ -981,15 +983,12 @@ function M.new(deps)
   end
 
   -- The durable half of a red verdict. The failure message sends the operator to
-  -- `checks/<task>.json`, so the report has to be on disk *before* the failure
-  -- is returned: a path cited by a message that does not exist is a dead end.
-  -- `checks.write_report` is the single writer for both verdicts; it returns the
-  -- absolute path it wrote, or nil and the reason it could not write.
+  -- `checks/<task>.json`, so the report has to be on disk before the verdict.
   local function write_checks_report(root, task_id, result)
-    if type(deps.checks.write_report) ~= "function" then
+    if type(verifier.write_report) ~= "function" then
       return nil, "the checks module has no write_report"
     end
-    local path, err = deps.checks.write_report(root, task_id, result, {})
+    local path, err = verifier.write_report(root, task_id, result, {})
     if is_non_empty(path) then
       return path, nil
     end
@@ -1214,7 +1213,7 @@ function M.new(deps)
             root = paths.root,
             remote = "origin",
             base = base,
-            checks = deps.checks,
+            checks = verifier,
             gh = "gh",
             method = cfg.merge.method,
             auto_rebase = auto_rebase,
@@ -1531,7 +1530,7 @@ function M.new(deps)
       end
       local cres, cerr = deps.merge.verify_after_merge({
         git = deps.git,
-        checks = deps.checks,
+        checks = verifier,
         repo = paths.repo,
         root = paths.root,
         task_id = task_id,
@@ -1564,8 +1563,8 @@ function M.new(deps)
     -- red, before the deploy guard reads it. A red post-merge run returns after
     -- the write, so its error can name the file a human will read.
     local checks_report_path = nil
-    if checks_result and type(deps.checks.write_report) == "function" then
-      checks_report_path = deps.checks.write_report(paths.root, task_id, checks_result)
+    if checks_result and type(verifier.write_report) == "function" then
+      checks_report_path = verifier.write_report(paths.root, task_id, checks_result)
     end
     if checks_result and checks_result.ok == false then
       local reason = "post-merge checks failed"
@@ -1600,7 +1599,7 @@ function M.new(deps)
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
-        checks = deps.checks,
+        checks = verifier,
       })
       if deploy_awaiting_confirmation(deployed) then
         -- The human gate held: the task stays `merged` and deploy.run has
@@ -2116,7 +2115,7 @@ function M.new(deps)
 
       local checks = task.checks or cfg.checks.default
       local timeout_ms = (cfg.checks.timeout_secs or 600) * 1000
-      local verified, verify_err = deps.checks.verify({
+      local verified, verify_err = verifier.verify({
         checks = checks,
         worktree = worktree,
         timeout_ms = timeout_ms,
@@ -2137,10 +2136,10 @@ function M.new(deps)
       -- mask the real diagnosis. Never a re-run loop, never a model turn on a
       -- transient false red.
       local function rollback_to_checkpoint()
-        if type(deps.checks.rollback) ~= "function" then
+        if type(verifier.rollback) ~= "function" then
           return nil
         end
-        local ok, rolled = pcall(deps.checks.rollback, {
+        local ok, rolled = pcall(verifier.rollback, {
           git = deps.git,
           state = deps.state,
           root = paths.root,
@@ -2153,7 +2152,7 @@ function M.new(deps)
         return rolled
       end
       local function rerun_checks_once()
-        if type(deps.checks.verify) ~= "function" or type(verified) ~= "table" then
+        if type(verifier.verify) ~= "function" or type(verified) ~= "table" then
           return nil
         end
         local isolated = {
@@ -2167,7 +2166,7 @@ function M.new(deps)
           root = fs.joinpath(paths.runs, "checks-rerun", tostring(task_id)),
           task_id = task_id,
         }
-        local ok, again = pcall(deps.checks.verify, isolated)
+        local ok, again = pcall(verifier.verify, isolated)
         if not ok or type(again) ~= "table" then
           return nil
         end
@@ -2233,8 +2232,8 @@ function M.new(deps)
           -- refused and the reviewer's evidence contradicts the verdict.
           verified = rerun
           verified.report_path = nil
-          if type(deps.checks.write_report) == "function" then
-            local canonical = deps.checks.write_report(paths.root, task_id, rerun, {})
+          if type(verifier.write_report) == "function" then
+            local canonical = verifier.write_report(paths.root, task_id, rerun, {})
             if is_non_empty(canonical) then
               verified.report_path = canonical
             end
@@ -2293,9 +2292,9 @@ function M.new(deps)
       -- A checks module from an older caller may not write the report itself:
       -- keep the green write so the deploy guard always finds the file. The real
       -- checks.verify returns report_path, so its own write is not duplicated.
-      if type(deps.checks.write_report) == "function"
+      if type(verifier.write_report) == "function"
         and not (type(verified) == "table" and is_non_empty(verified.report_path)) then
-        deps.checks.write_report(paths.root, task_id, verified, {})
+        verifier.write_report(paths.root, task_id, verified, {})
       end
 
       -- The worktree is cut from origin/<base>, so the verdict must be read
@@ -2654,7 +2653,7 @@ function M.new(deps)
           root = paths.root,
           remote = "origin",
           base = base,
-          checks = deps.checks,
+          checks = verifier,
           gh = "gh",
           method = cfg.merge.method,
           verify = cfg.checks.re_run_after_merge ~= false,
@@ -2816,7 +2815,7 @@ function M.new(deps)
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
-        checks = deps.checks,
+        checks = verifier,
       })
       if deploy_awaiting_confirmation(deployed) then
         -- The human gate held: the task stays `merged` and deploy.run has
@@ -4271,7 +4270,7 @@ function M.new(deps)
         session_opts = session.deployer,
         state_root = paths.runs,
         ctx = opts.ctx,
-        checks = deps.checks,
+        checks = verifier,
       })
       deployed = deployed_result.ok or false
       if deploy_awaiting_confirmation(deployed_result) then

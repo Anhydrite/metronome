@@ -123,7 +123,7 @@ return function()
           return {}
         end,
       },
-      checks = {
+      verifier = {
         verify = function()
           return { ok = true }
         end,

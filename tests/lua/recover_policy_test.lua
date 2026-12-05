@@ -827,11 +827,19 @@ return function()
   --    re-checked once in a separate environment --------------------------
 
   local runtime = load_module("runtime")
-  -- The false-red case pins the real report_path contract: a re-run writes a
-  -- report under its isolated root, and the verdict the deploy guard reads is
-  -- the canonical file at paths.root. Use the real writer so the test cannot
-  -- pass on a fallback branch no production caller takes.
-  local checks_mod = load_module("checks")
+  -- The engine owns the report now; this test writes the same file it would, so
+  -- the report_path contract is still a file a deploy guard can read.
+  local function checks_mod()
+    return {
+      write_report = function(root, task_id, result)
+        local dir = maki.fs.joinpath(root, "checks")
+        maki.fs.mkdir(dir, { parents = true })
+        local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+        maki.fs.write(path, maki.json.encode(result or {}))
+        return path
+      end,
+    }
+  end
 
   -- A stub state that behaves like the journal for one task: the status moves,
   -- the failure fields land on the record, and every `note` event is captured
@@ -910,7 +918,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = overrides.checks or {
+      verifier = overrides.verifier or {
         verify = function() return { ok = true } end,
         write_report = function() end,
       },
@@ -1025,7 +1033,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = {
+      verifier = {
         verify = function(opts)
           flaky_verifies[#flaky_verifies + 1] = opts
           local result
@@ -1036,7 +1044,7 @@ return function()
           end
           -- Mirror checks.verify: the report lands under opts.root and the
           -- result carries the path actually written.
-          result.report_path = checks_mod.write_report(opts.root, opts.task_id, result, {})
+          result.report_path = checks_mod().write_report(opts.root, opts.task_id, result, {})
           -- Capture the path as written: the runtime later repoints the shared
           -- result table at the canonical report on a green re-run.
           flaky_report_paths[#flaky_report_paths + 1] = result.report_path
@@ -1047,7 +1055,7 @@ return function()
           return { ok = true, checkpoint = "cp-f", sha = "sha-f" }
         end,
         write_report = function(root, task_id, result, opts)
-          return checks_mod.write_report(root, task_id, result, opts)
+          return checks_mod().write_report(root, task_id, result, opts)
         end,
       },
     })
@@ -1119,7 +1127,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = {
+      verifier = {
         verify = function()
           stuck_verifies = stuck_verifies + 1
           return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }
@@ -1171,7 +1179,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = {
+      verifier = {
         verify = function() return { ok = true } end,
         write_report = function() end,
       },
@@ -1235,7 +1243,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = {
+      verifier = {
         verify = function()
           infra_verifies = infra_verifies + 1
           -- The infrastructure failed before any check could run: no verdict.
@@ -1293,7 +1301,7 @@ return function()
         end,
         read_sheet = function() return {} end,
       },
-      checks = {
+      verifier = {
         verify = function()
           refused_verifies = refused_verifies + 1
           return { ok = false, error = "check failed: bash tests/run-lua.sh (exit 1)" }

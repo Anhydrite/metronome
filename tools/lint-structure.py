@@ -41,7 +41,7 @@ from pathlib import Path
 # --- Ratchets ----------------------------------------------------------------
 # Frozen so the tree can only improve. Refresh on purpose, with --report.
 
-COMMENT_LINES_MAX = 5547
+COMMENT_LINES_MAX = 5197
 
 FILE_LINES_MAX = {
     "maki/lua/metronome/analyze.lua": 1776,
@@ -57,7 +57,7 @@ FILE_LINES_MAX = {
     # +35: the engine's convergence verdict has to be turned into the failure the
     # task policy reads. This file is what p1pe shrinks; the ratchet comes down
     # with it, not before.
-    "maki/lua/metronome/runtime.lua": 6722,
+    "maki/lua/metronome/runtime.lua": 6721,
     "maki/lua/metronome/ui/panel.lua": 964,
     "maki/lua/metronome/ui/render.lua": 1238,
 }

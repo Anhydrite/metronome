@@ -161,7 +161,7 @@ local function case_stale_verdict_running(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = {
       loop = function()
@@ -358,7 +358,7 @@ local function case_stale_verdict_reviewing(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = {
       -- No `review` round is stored and no fix turn is run: the verdict is
@@ -520,7 +520,7 @@ local function case_hand_back_untouched(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = {
       -- An approved review: the turn ends on `pr_open`, a legitimate
@@ -646,7 +646,7 @@ local function case_release_is_idempotent(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = { loop = function() return { ok = true, discarded = true, stale = true } end },
     git = {
@@ -760,7 +760,7 @@ local function case_refused_ticket_stalls(env)
       end,
       read_sheet = function() return {} end,
     },
-    checks = { verify = function() return { ok = true } end, write_report = function() end },
+    verifier = { verify = function() return { ok = true } end, write_report = function() end },
     engine = { converge = function() return { ok = true } end },
     review = {
       loop = function()

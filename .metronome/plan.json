@@ -157,22 +157,26 @@
       ],
       "base_ref": "metronome/engine-portable-skill-driven",
       "files": [
-        "maki/lua/metronome/runtime.lua",
-        "maki/lua/metronome/checks.lua",
-        "tests/lua/checks_test.lua",
-        "tests/lua/checks_report_test.lua",
-        "tests/lua/checks_report_failure_test.lua",
-        "tests/lua/checks_isolation_test.lua",
-        "tests/e2e/driver.lua",
-        "scripts/e2e.sh",
+        "docs/agent-trust-criteria.md",
         "maki/init.lua",
+        "maki/lua/metronome/checks.lua",
+        "maki/lua/metronome/engine.lua",
+        "maki/lua/metronome/runtime.lua",
+        "scripts/e2e.sh",
+        "tests/e2e/driver.lua",
         "tests/e2e/shop_driver.lua",
-        "tests/lua/commands_test.lua",
+        "tests/e2e/stress_driver.lua",
+        "tests/lua/checks_isolation_test.lua",
+        "tests/lua/checks_report_failure_test.lua",
+        "tests/lua/checks_report_test.lua",
+        "tests/lua/checks_test.lua",
+        "tests/lua/deploy_test.lua",
         "tests/lua/deploy_unattended_test.lua",
-        "tests/lua/prune_test.lua",
+        "tests/lua/merge_concurrency_test.lua",
+        "tests/lua/merge_test.lua",
+        "tests/lua/process_hygiene_test.lua",
         "tests/lua/recover_policy_test.lua",
         "tests/lua/runtime_failure_message_test.lua",
-        "tests/lua/runtime_init_preflight_test.lua",
         "tests/lua/runtime_release_guard_test.lua",
         "tests/lua/runtime_scheduler_test.lua",
         "tests/lua/runtime_slot_test.lua",
@@ -180,9 +184,7 @@
         "tests/lua/runtime_submit_test.lua",
         "tests/lua/runtime_transition_test.lua"
       ],
-      "may_change": [
-        "maki/lua/metronome/engine.lua"
-      ],
+      "may_change": [],
       "unchanged_files": [
         "AGENTS.md",
         ".metronome/plan.json",
@@ -193,7 +195,8 @@
         "no Lua module spawns a check, kills a process group or writes a checks report any more",
         "checks.lua is deleted; the truncation rule (both ends kept, cut marked) lives only in engine/src/checks.rs",
         "bash tests/run-lua.sh stays green",
-        "no reference to the deleted module survives: `grep -rn deps.checks maki/` and any require of it finds nothing"
+        "no reference to the deleted module survives: `grep -rn deps.checks maki/` and any require of it finds nothing",
+        "a control that documented the Lua checks names engine/src/checks.rs instead"
       ],
       "checks": [
         "bash tests/run-lua.sh",

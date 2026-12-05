@@ -26,8 +26,33 @@ local questions = load_module("questions")
 local analyze = load_module("analyze")
 local pipeline = load_module("pipeline")
 local implement = load_module("implement")
-local checks = load_module("checks")
 local engine = load_module("engine")
+
+-- The checks are the engine's now: this bridge runs the task's declared checks
+-- and reads the report back. merge.lua still takes a checks table, so the same
+-- bridge is what it gets.
+local checks_bridge = {
+  run = function(_, opts)
+    opts = opts or {}
+    local timeout_secs = opts.timeout_secs
+    if not timeout_secs and opts.timeout_ms then
+      timeout_secs = math.floor(opts.timeout_ms / 1000)
+    end
+    return engine.checks_run(opts.task_id, {
+      binary = maki.uv.os_getenv("E2E_ENGINE") or nil,
+      cwd = opts.worktree or opts.cwd,
+      state_dir = opts.root or opts.state_dir,
+      timeout_secs = timeout_secs,
+    })
+  end,
+  write_report = function(root, task_id)
+    local path = maki.fs.joinpath(root, "checks", tostring(task_id) .. ".json")
+    if maki.fs.read(path) then
+      return path
+    end
+    return nil, "no checks report at " .. path
+  end,
+}
 local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
@@ -245,18 +270,16 @@ end
 
 local verified = nil
 if main_id and worktree then
-  verified = checks.verify({
-    checks = { "test -f app.txt" },
-    worktree = worktree,
-    timeout_ms = 30000,
-    rollback = false,
+  verified = engine.checks_run(main_id, {
+    binary = maki.uv.os_getenv("E2E_ENGINE") or nil,
+    state_dir = STATE_ROOT,
+    cwd = worktree,
+    timeout_secs = 30,
   })
   check(verified ~= nil and verified.ok, "checks: the declared check passes",
-    verified and verified.error)
+    verified and verified.reason)
   if verified then
-    local report = checks.write_report(STATE_ROOT, main_id, verified, {})
-    check(report ~= nil, "checks: the report is written on this run", report)
-    check(report ~= nil and read(report) ~= nil, "checks: the report file exists")
+    check(read(verified.report_path) ~= nil, "checks: the report file exists")
   end
 end
 
@@ -327,7 +350,7 @@ if main_id and worktree then
     root = STATE_ROOT,
     remote = "origin",
     base = "main",
-    checks = checks,
+    checks = checks_bridge,
     gh = "gh",
     method = "squash",
     verify = true,
@@ -356,7 +379,7 @@ if main_id then
     session_opts = SESSION,
     state_root = RUNS,
     ctx = "e2e",
-    checks = checks,
+    checks = checks_bridge,
     timeout_ms = 60000,
   })
   check(deployed.ok, "deploy: the plan runs", deployed.error)

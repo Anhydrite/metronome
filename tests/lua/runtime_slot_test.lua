@@ -144,7 +144,7 @@ return function()
           return {}
         end,
       },
-      checks = {
+      verifier = {
         verify = function() return { ok = true } end,
         write_report = function() end,
       },

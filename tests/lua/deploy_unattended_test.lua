@@ -102,7 +102,7 @@ return function()
       },
       state = state,
       implement = { run = function() return { ok = true } end, read_sheet = function() return {} end },
-      checks = {
+      verifier = {
         verify = function() return { ok = true } end,
         write_report = function() end,
       },

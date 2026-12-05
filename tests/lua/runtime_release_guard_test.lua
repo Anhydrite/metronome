@@ -268,7 +268,7 @@ local function new_case(opts)
       end,
       read_sheet = function() return {} end,
     },
-    checks = {
+    verifier = {
       verify = function() return { ok = true } end,
       write_report = function() end,
     },

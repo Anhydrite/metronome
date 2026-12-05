@@ -13,7 +13,6 @@ return function()
   local merge = load_module("merge")
   local git = load_module("git")
   local state = load_module("state")
-  local checks = load_module("checks")
   local deploy = load_module("deploy")
 
   -- test_dir() empties and recreates the per-test workspace, so two runs (or
@@ -35,6 +34,48 @@ return function()
     local res = maki.fn.jobwait(job, 30000)
     return res and res.exit_code or -1, res and (res.stdout .. res.stderr) or "no result"
   end
+
+  -- The engine owns running checks now; this test runs the same shell commands
+  -- through maki's job API so merge's checks contract is still exercised for
+  -- real, without a second Lua checks module.
+  local checks = {
+    run = function(commands, opts)
+      opts = opts or {}
+      local worktree = opts.worktree or opts.cwd or "."
+      local results, failed = {}, {}
+      for _, command in ipairs(commands or {}) do
+        local job = maki.fn.jobstart({ "sh", "-c", command }, { cwd = worktree, scope = "plugin" })
+        local res = maki.fn.jobwait(job, opts.timeout_ms or 30000)
+        local entry = {
+          command = command,
+          code = res and res.exit_code or nil,
+          ok = res and res.exit_code == 0 or false,
+          stdout = res and (res.stdout or "") or "",
+          stderr = res and (res.stderr or "") or "",
+          timed_out = res and res.exit_code == 124 or false,
+        }
+        results[#results + 1] = entry
+        if not entry.ok then
+          failed[#failed + 1] = entry
+        end
+      end
+      return { ok = #failed == 0, ran = #results, results = results, failed = failed }
+    end,
+    write_report = function(root_arg, task_id, result)
+      local dir = maki.fs.joinpath(root_arg, "checks")
+      maki.fs.mkdir(dir, { parents = true })
+      local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+      local payload = result or {}
+      payload.task_id = payload.task_id or task_id
+      payload.path = payload.path or path
+      payload.at = payload.at or os.date("!%Y-%m-%dT%H:%M:%SZ")
+      if payload.ok == false and not payload.cause then
+        payload.cause = "checks failed"
+      end
+      maki.fs.write(path, maki.json.encode(payload))
+      return path
+    end,
+  }
 
   local function read_log()
     return maki.fs.read(log) or ""

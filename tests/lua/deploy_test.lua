@@ -12,7 +12,6 @@ return function()
   local state = load_module("state")
   local git = load_module("git")
   local fence = load_module("fence")
-  local checks = load_module("checks")
 
   -- test_dir() empties and recreates the per-test workspace, so two runs (or
   -- two tests) never share a journal, a temporary repository or a worktree.
@@ -32,6 +31,15 @@ return function()
     "# Deploy plan\n\n1. " .. PLAN_STEP .. "\n2. verify /healthz returns 200\n")
 
   -- Helpers -------------------------------------------------------------------
+
+  -- The engine owns the report now; this test writes the same file it would.
+  local function write_report(root_arg, task_id, payload)
+    local dir = maki.fs.joinpath(root_arg, "checks")
+    maki.fs.mkdir(dir, { parents = true })
+    local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+    maki.fs.write(path, maki.json.encode(payload or {}))
+    return path
+  end
 
   local function write_checks(id, ok)
     local payload = {
@@ -193,7 +201,7 @@ return function()
   -- guard: the writer adds fields, it does not change the verdict the reader
   -- gates on.
   local id_written_red = "T-20261114-dp40"
-  local written_red = checks.write_report(root, id_written_red, {
+  local written_red = write_report(root, id_written_red, {
     ok = false,
     rolled_back = false,
     ran = 1,
@@ -287,7 +295,7 @@ return function()
 
   local id_written_red_guard = "T-20261114-dp41"
   make_task(id_written_red_guard)
-  checks.write_report(root, id_written_red_guard, {
+  write_report(root, id_written_red_guard, {
     ok = false,
     rolled_back = false,
     ran = 1,

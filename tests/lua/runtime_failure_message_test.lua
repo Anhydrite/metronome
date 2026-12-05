@@ -21,7 +21,17 @@
 return function()
   local runtime = load_module("runtime")
   local recover_mod = load_module("recover")
-  local checks = load_module("checks")
+
+  -- The engine owns the report now; the test writes the same file it would.
+  local function write_report(root, task_id, result)
+    local dir = maki.fs.joinpath(root, "checks")
+    maki.fs.mkdir(dir, { parents = true })
+    local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+    local payload = result or {}
+    payload.path = path
+    maki.fs.write(path, maki.json.encode(payload))
+    return path
+  end
 
   -- The journal is kept under the state dir metronome-tests tree so
   -- tests/run-lua.sh can scan the runtime.log this file writes for the generic
@@ -202,7 +212,7 @@ return function()
           return {}
         end,
       },
-      checks = env.checks or {
+      verifier = env.verifier or {
         verify = function()
           return { ok = true }
         end,
@@ -476,7 +486,7 @@ return function()
     local env = {
       state = fake_state(tasks),
       pipeline = { tick = tick_dispatching({ "T1" }) },
-      checks = {
+      verifier = {
         verify = function()
           return {
             ok = false,
@@ -486,7 +496,7 @@ return function()
           }
         end,
         -- The real writer, so the cited path is a file the runtime created.
-        write_report = checks.write_report,
+        write_report = write_report,
       },
     }
     local _, drain = drive(env)

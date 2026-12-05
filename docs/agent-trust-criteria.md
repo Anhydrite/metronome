@@ -10,7 +10,7 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
 
 | # | Criterion | Enforced by | Status |
 | --- | --- | --- | --- |
-| C1 | Done means the declared commands exit 0, never that a model said so | `maki/lua/metronome/checks.lua`, `tests/lua/checks_test.lua` | enforced |
+| C1 | Done means the declared commands exit 0, never that a model said so | `engine/src/checks.rs`, `tests/lua/checks_test.lua` | enforced |
 | C2 | The review gates one exact commit; a branch that moves is refused | `maki/lua/metronome/review.lua`, `tests/lua/review_test.lua` | enforced |
 | C3 | The base is proven before the merge and again after it, with the project suite | `maki/lua/metronome/merge.lua`, `tests/lua/merge_base_gate_test.lua` | enforced |
 | C4 | Enforcement is code, not prose: lint, static checks, CI, not a paragraph | `tools/lint-structure.py`, `scripts/validate.sh`, `.github/workflows/ci.yml` | enforced |

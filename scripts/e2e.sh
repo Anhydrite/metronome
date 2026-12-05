@@ -117,6 +117,23 @@ if [[ "${1:-} ${2:-}" == "converge check" ]]; then
   printf 'converged changed=1 missing=0 unexpected=0 unchanged=0 optional=0\n'
   exit 0
 fi
+if [[ "${1:-} ${2:-}" == "checks run" ]]; then
+  shift 2
+  task=""; state=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --task) task="$2"; shift 2 ;;
+      --state-dir) state="$2"; shift 2 ;;
+      --cwd|--timeout-secs|--plan) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  mkdir -p "$state/checks"
+  report="$state/checks/$task.json"
+  printf '{"task":"%s","ok":true,"ran":1,"failed":[],"results":[{"command":"true","code":0,"ok":true,"duration_ms":1,"timed_out":false,"stdout":"","stderr":""}],"ran_at":1}\n' "$task" >"$report"
+  echo "$task green 1 check(s) report=$report"
+  exit 0
+fi
 echo "unexpected: $*" >&2
 exit 2
 ENGINE

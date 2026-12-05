@@ -194,6 +194,61 @@ function M.converge(task, opts)
   return verdict
 end
 
+local function is_non_empty(value)
+  return type(value) == "string" and value:match("%S") ~= nil
+end
+
+-- The task's own checks: the engine runs the declared commands in the working
+-- tree, bounds both ends of their output and writes `<state>/checks/<task>.json`.
+-- The report read back is that same file -- the one the board and the delivery
+-- gate read -- so a red verdict is a report, not a failure to read. A non-zero
+-- exit is the engine's verdict (`ok = false`), never a refused command.
+function M.checks_run(task, opts)
+  opts = opts or {}
+  local argv = { M.binary(opts), "checks", "run", "--task", tostring(task) }
+  if opts.cwd then
+    argv[#argv + 1] = "--cwd"
+    argv[#argv + 1] = opts.cwd
+  end
+  if opts.state_dir then
+    argv[#argv + 1] = "--state-dir"
+    argv[#argv + 1] = opts.state_dir
+  end
+  if opts.plan then
+    argv[#argv + 1] = "--plan"
+    argv[#argv + 1] = opts.plan
+  end
+  if opts.timeout_secs then
+    argv[#argv + 1] = "--timeout-secs"
+    argv[#argv + 1] = tostring(math.floor(tonumber(opts.timeout_secs) or 600))
+  end
+  local result, err = run(argv, opts)
+  if not result then
+    return nil, err
+  end
+  -- 0 is green, 1 is red: both carry a report. Anything else is a refusal.
+  if result.code ~= 0 and result.code ~= 1 then
+    return nil, refusal("checks run", result)
+  end
+  local path = opts.report_path
+  if not is_non_empty(path) and is_non_empty(opts.state_dir) then
+    path = maki.fs.joinpath(opts.state_dir, "checks", tostring(task) .. ".json")
+  end
+  if not is_non_empty(path) then
+    return nil, "checks run has no state dir to read the report from"
+  end
+  local text = maki.fs.read(path)
+  if type(text) ~= "string" then
+    return nil, "checks run wrote no report at " .. path
+  end
+  local decoded, decode_err = maki.json.decode(text)
+  if type(decoded) ~= "table" then
+    return nil, "checks report is not JSON: " .. tostring(decode_err)
+  end
+  decoded.report_path = path
+  return decoded
+end
+
 -- Where every setting comes from, as the engine prints it: one `key = value
 -- (source)` per line, decoded so the plugin can show the file it read.
 function M.config(opts)
@@ -218,6 +273,116 @@ function M.config(opts)
     end
   end
   return settings
+end
+
+-- The verifier table the runtime drives: the engine owns running the checks and
+-- writing the report, so `run` forwards to `checks_run` and `write_report` only
+-- names the file already on disk. Rollback is a git reset to the last
+-- checkpoint, passed in by the caller -- it is not a second checks run.
+function M.verifier()
+  local verifier = {}
+
+  local function non_empty(value)
+    return type(value) == "string" and value:match("%S") ~= nil
+  end
+
+  function verifier.last_checkpoint(opts)
+    opts = type(opts) == "table" and opts or {}
+    if non_empty(opts.checkpoint) then
+      return opts.checkpoint
+    end
+    if type(opts.state) ~= "table" or type(opts.state.load) ~= "function"
+      or not non_empty(opts.root) or not non_empty(opts.task_id) then
+      return nil, "last_checkpoint needs a state module, a root and a task id"
+    end
+    local loaded = opts.state.load(opts.root)
+    local task = loaded and loaded.tasks and loaded.tasks[opts.task_id]
+    local checkpoints = type(task) == "table" and type(task.checkpoints) == "table"
+      and task.checkpoints or {}
+    local last = checkpoints[#checkpoints]
+    if not non_empty(last) then
+      return nil, "no checkpoint to return to"
+    end
+    return last
+  end
+
+  function verifier.rollback(opts)
+    opts = type(opts) == "table" and opts or {}
+    local sha, serr = verifier.last_checkpoint(opts)
+    if not sha then
+      return nil, serr
+    end
+    if type(opts.git) ~= "table" or type(opts.git.reset_hard) ~= "function"
+      or not non_empty(opts.worktree) then
+      return nil, "rollback needs a git module with reset_hard and a worktree"
+    end
+    local head, herr = opts.git.reset_hard(opts.worktree, sha)
+    if not head then
+      return nil, herr
+    end
+    return { ok = true, checkpoint = sha, sha = head }
+  end
+
+  function verifier.run(_, opts)
+    opts = type(opts) == "table" and opts or {}
+    local timeout_secs = opts.timeout_secs
+    if not timeout_secs and opts.timeout_ms then
+      timeout_secs = math.floor(opts.timeout_ms / 1000)
+    end
+    local report, err = M.checks_run(opts.task_id, {
+      cwd = opts.worktree or opts.cwd,
+      state_dir = opts.root or opts.state_dir,
+      plan = opts.plan,
+      timeout_secs = timeout_secs,
+    })
+    if not report then
+      return nil, err
+    end
+    -- The merge reads the failing entries, not only their command names: shape
+    -- them from the results the engine recorded, without touching the file.
+    local failed = {}
+    for _, entry in ipairs(type(report.results) == "table" and report.results or {}) do
+      if type(entry) == "table" and entry.ok == false then
+        failed[#failed + 1] = entry
+      end
+    end
+    if type(report.failed) ~= "table" or #report.failed ~= #failed then
+      report.failed = failed
+    end
+    return report
+  end
+
+  function verifier.verify(opts)
+    opts = type(opts) == "table" and opts or {}
+    local verdict, err = verifier.run(opts.checks, opts)
+    if not verdict then
+      return nil, err
+    end
+    verdict.rolled_back = false
+    if verdict.ok ~= true and opts.rollback ~= false then
+      local rolled, rerr = verifier.rollback(opts)
+      if not rolled then
+        return nil, rerr
+      end
+      verdict.rolled_back = true
+      verdict.checkpoint = rolled.checkpoint
+      verdict.sha = rolled.sha
+    end
+    return verdict
+  end
+
+  function verifier.write_report(root, task_id)
+    if not non_empty(root) or not non_empty(task_id) then
+      return nil, "no checks report path"
+    end
+    local path = maki.fs.joinpath(root, "checks", tostring(task_id) .. ".json")
+    if not maki.fs.metadata(path) then
+      return nil, "no checks report at " .. path
+    end
+    return path
+  end
+
+  return verifier
 end
 
 return M
