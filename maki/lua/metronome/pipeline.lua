@@ -166,24 +166,18 @@ local function is_non_empty(s)
   return type(s) == "string" and trim(s) ~= ""
 end
 
--- The recovery policy: injected through `opts.recover` so the scheduler stays
--- testable without loading the module. When it is not injected, load it once
--- and cache it; a missing module is not an error, only a fallback to the
--- failure fields the task already carries.
-local cached_recover
+-- The recovery policy is the engine's: a failure carries its own deadline in
+-- `next_retry_at`, and the scheduler only honours it. The review budget reset
+-- is plugin state, so it comes from the injected `state` module. `opts.recover`
+-- stays as an injection seam for fixtures; production has no policy module.
 local function recover_module(opts)
   if type(opts) == "table" and type(opts.recover) == "table" then
     return opts.recover
   end
-  if cached_recover ~= nil then
-    return cached_recover or nil
+  if type(opts) == "table" and type(opts.state) == "table"
+    and type(opts.state.is_review_escalation) == "function" then
+    return opts.state
   end
-  local ok, mod = pcall(require, "metronome.recover")
-  if ok and type(mod) == "table" then
-    cached_recover = mod
-    return mod
-  end
-  cached_recover = false
   return nil
 end
 
@@ -759,7 +753,8 @@ function M.resume(state, root, opts)
     -- a human acts, so a reload does not loop it forever. A review escalation is
     -- the exception: it is not retried automatically, but a `/reload` relaunch
     -- is exactly the human act that grants it a fresh review budget.
-    if phase and (task.status ~= "failed" or retryable(task, opts) or is_review_escalation(task, opts)) then
+    local policy_opts = { recover = opts.recover, state = state }
+    if phase and (task.status ~= "failed" or retryable(task, opts) or is_review_escalation(task, policy_opts)) then
       if task.status == "failed" and type(task.failure) == "table" and is_non_empty(task.failure.phase) then
         phase = task.failure.phase
       end
@@ -769,7 +764,7 @@ function M.resume(state, root, opts)
         phase = phase,
         path = RESUME_PATH[task.status],
         task = task,
-        review_reset = task.status == "failed" and review_reset(task, opts) or nil,
+        review_reset = task.status == "failed" and review_reset(task, policy_opts) or nil,
       }
     end
   end

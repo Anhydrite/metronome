@@ -57,7 +57,6 @@ local review = load_module("review")
 local merge = load_module("merge")
 local deploy = load_module("deploy")
 local fence = load_module("fence")
-local recover = load_module("recover")
 
 local out = {}
 local failed = false
@@ -191,9 +190,19 @@ check(main_id ~= nil, "scheduler: the task has an id")
 -- machine-readable `automatic retry:` note an external verifier reads.
 if main_id then
   local now = os.time()
-  local failure = recover.record(
-    "fatal: unable to access 'https://example/e2e': connection reset by peer",
-    nil, { phase = "implement", now = now, max_attempts = 3 })
+  local failure = {
+    cause = "network",
+    message = "fatal: unable to access 'https://example/e2e': connection reset by peer",
+    remedy = "check the network, the remote and the credentials, then retry.",
+    transient = true,
+    retryable = true,
+    remediable = true,
+    attempts = 1,
+    at = now,
+    -- The engine's planned deadline: a retry is due only after this wait.
+    next_retry_at = now + 30,
+    phase = "implement",
+  }
   check(failure.cause == "network", "retry: the injected failure is transient", failure.cause)
 
   local failed_task, fail_err = state.transition(STATE_ROOT, main_id, "failed", {
@@ -488,9 +497,18 @@ if NEG_STATE then
   check(neg_created ~= nil, "retry-proof: the unrecovered task is created", neg_create_err)
 
   if neg_created then
-    local neg_failure = recover.record(
-      "fatal: Authentication failed for 'https://example/e2e'",
-      nil, { phase = "implement", now = os.time(), max_attempts = 3 })
+    local neg_failure = {
+      cause = "auth",
+      message = "fatal: Authentication failed for 'https://example/e2e'",
+      remedy = "refresh the credentials, then retry.",
+      transient = false,
+      retryable = false,
+      remediable = true,
+      attempts = 1,
+      at = os.time(),
+      next_retry_at = os.time(),
+      phase = "implement",
+    }
     check(neg_failure.cause == "auth",
       "retry-proof: the negative failure is terminal", neg_failure.cause)
     local neg_failed, neg_fail_err = state.transition(NEG_STATE, unrecovered_id, "failed", {

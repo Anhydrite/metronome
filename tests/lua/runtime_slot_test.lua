@@ -28,7 +28,6 @@ return function()
   local runtime = load_module("runtime")
   local pipeline = load_module("pipeline")
   local state = load_module("state")
-  local recover_mod = load_module("recover")
 
   local base = maki.env.state_dir()
   local root = maki.fs.joinpath(base, "metronome-tests", "runtime-slot")
@@ -103,7 +102,6 @@ return function()
           return { system = "", model_spec = "test/model", thinking = "low", tools = {} }
         end,
       },
-      recover = recover_mod,
       state = state,
       implement = {
         run = function(opts)
@@ -132,7 +130,23 @@ return function()
           -- (the automatic retry and its backoff) without a real error.
           if type(env.fail_calls) == "number" and env.fail_calls > 0 then
             env.fail_calls = env.fail_calls - 1
-            return { ok = false, error = env.fail_error or "timed out after 30s" }
+            local message = env.fail_error or "timed out after 30s"
+            -- The engine types the failure it sees; the fixture hands the
+            -- runtime the same typed diagnosis the engine would leave, so the
+            -- retry deadline comes from the failure, not from a classifier here.
+            return {
+              ok = false,
+              error = message,
+              diagnosis = {
+                cause = "timeout",
+                message = message,
+                remedy = "retry the turn.",
+                transient = true,
+                retryable = true,
+                remediable = true,
+                retry_in = 30,
+              },
+            }
           end
           return {
             ok = true,

@@ -27,7 +27,7 @@ Every module returns a table and never raises into maki. Fallible functions retu
 | `calibrate.lua` | Analyze the repository and generate `review-rules.md`; ingest feedback. |
 | `pipeline.lua` | Scheduler: dependencies, `max_parallel` (a retry or a resume is parked `slot_wait` when no slot is free), runs-alone rule for undeclared files, stall detection, resume. A `slot_wait` task is a dispatch candidate whatever its (non-terminal) status and is not counted in flight. |
 | `runtime.lua` | The production runtime the tools and commands call: paths, init, config (read and merge-update), submit, status (including the named dependency and slot wait), answer, retry, abandon, calibrate, panel, resume, feedback, mode. A turn ending while the task it piloted is still in an active status (`running`, `verifying`, `reviewing`, `merging`) is released instead of left without a pilot: a note and a `runtime.log` line name the cause, and the task is re-dispatched through the drain (`slot_wait`, phase `implement`); only a refused release (the journal refuses the ticket) marks it `stalled` with the same ticket and a note, so the existing resume machinery takes it. |
-| `recover.lua` | Classify a run error into a closed, typed cause — including `review_stuck`, a gating finding that survived its correction — with an actionable remedy, then record and decide a bounded exponential-backoff retry (`auto_retry`, `human` or `none`). A review escalation is relaunchable with a fresh round budget. No I/O, never raises. |
+| `engine.lua` | Run the `metronome` binary: plan check, board, converge, checks, config. `engine.failure` reads the typed cause and `next_attempt_at` the engine wrote in a task's annex — the plugin displays that verdict and never classifies a message or computes a wait. |
 | `mode.lua` | Persist the on/off routing flag, contribute a routing prompt hint evaluated before every run, and guard the main session from `write`/`edit`/`bash` while the mode is on. |
 | `fence.lua` | Wrap untrusted output in sentinels and escape forged sentinels. |
 | `tools.lua` | The twelve agent tools, as thin adapters over an injected runtime. |
@@ -139,10 +139,10 @@ Several tasks in flight fetch the same clone at once, and the sandbox offers nei
 
 ## Recovery
 
-A task that fails is never lost: `failed` is resumable from its last stable state. The recovery loop is `recover.lua` → scheduler → per-task spawn, and it never runs a task synchronously in the scheduler's loop.
+A task that fails is never lost: `failed` is resumable from its last stable state. The engine types the failure and plans the retry; the recovery loop is `engine.failure` (annex) → scheduler → per-task spawn, and it never runs a task synchronously in the scheduler's loop.
 
-1. **Typed diagnosis** — `recover.lua` classifies a run error into a closed set of causes (`nothing_to_commit`, `git_identity`, `network`, `binary_missing`, `timeout`, `killed`, `session_dead`, `quota`, `conflict`, `git_lock`, `checks_failed`, `auth`, …) and attaches an actionable remedy. It is pure: no I/O, never raises. `nothing_to_commit` is benign — a tree already at the requested state is not a failure. `git_lock` reaches here only after the caller's bounded replay is exhausted (see *Git concurrency*); it keeps the task's worktree, branch, checkpoints and transcript.
-2. **Bounded decision** — `recover.decide` returns `auto_retry`, `human` or `none` with an exponential backoff computed from `recover.DEFAULTS`:
+1. **Typed diagnosis** — `engine/src/recover.rs` classifies a run error into a closed set of causes (`nothing_to_commit`, `git_identity`, `network`, `binary_missing`, `timeout`, `killed`, `session_dead`, `quota`, `conflict`, `git_lock`, `checks_failed`, `auth`, …) and attaches an actionable remedy. It is pure: no I/O, never raises. `nothing_to_commit` is benign — a tree already at the requested state is not a failure. `git_lock` reaches here only after the caller's bounded replay is exhausted (see *Git concurrency*); it keeps the task's worktree, branch, checkpoints and transcript.
+2. **Bounded decision** — the engine writes `next_attempt_at` in the annex; the plugin reads it and never computes a wait. The engine's bounds are constants:
 
    | Constant | Default | Meaning |
    | --- | --- | --- |
@@ -151,7 +151,7 @@ A task that fails is never lost: `failed` is resumable from its last stable stat
    | `backoff_max_secs` | `900` | Ceiling on the backoff delay. |
    | `factor` | `2` | Multiplier applied to the delay per attempt. |
 
-   These bounds are constants, not `config.toml` keys: `[limits]` exposes budget, timeout and question cap only.
+   These bounds are constants in `engine/src/recover.rs`, not `config.toml` keys: `[limits]` exposes budget, timeout and question cap only.
 3. **Scheduler never stops** — `pipeline.lua` never halts on a `failed` task and never runs `run_task` on its own turn: `dispatch_one` only calls `spawn`, so each task runs in its own plugin-lifetime spawn (a strong reference, because a task finishing its own run must keep the shared upvalues alive). A retry queue therefore never blocks the drain: other ready tasks keep starting while a failed one is being redone.
 4. **Human relaunch** — `metronome_retry`, `metronome_answer`, `metronome_feedback` and a `/reload` followed by resume all re-dispatch the workflow through the same scheduler path; the task resumes from its last checkpoint, keeping its worktree, branch, checkpoints and transcript. That path obeys `max_parallel`: with no free slot the task is parked `slot_wait` with the reason `waiting for a free slot` and waits for the scheduler instead of starting immediately.
 

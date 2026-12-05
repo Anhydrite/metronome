@@ -27,7 +27,6 @@ return function()
   local runtime = load_module("runtime")
   local pipeline = load_module("pipeline")
   local state = load_module("state")
-  local recover_mod = load_module("recover")
 
   local base = maki.env.state_dir()
   local root = maki.fs.joinpath(base, "metronome-tests", "runtime-scheduler")
@@ -179,7 +178,6 @@ return function()
           return { system = "", model_spec = "test/model", thinking = "low", tools = {} }
         end,
       },
-      recover = recover_mod,
       state = state,
       implement = {
         run = function(opts)

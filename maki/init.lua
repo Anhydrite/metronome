@@ -28,7 +28,6 @@ local modules = {
   "metronome.commands",
   "metronome.mode",
   "metronome.runtime",
-  "metronome.recover",
   "metronome.ui.render",
   "metronome.ui.panel",
 }
@@ -64,9 +63,6 @@ local function wire()
     fence = require("metronome.fence"),
     preflight = require("metronome.preflight"),
     mode = require("metronome.mode"),
-    -- The typed failure policy: every failed run is classified, recorded on the
-    -- task and either retried within bounds or escalated to the human.
-    recover = require("metronome.recover"),
     ui_render = require("metronome.ui.render"),
     ui_panel = require("metronome.ui.panel"),
     -- Several tasks progress at once: each one runs in its own plugin-lifetime

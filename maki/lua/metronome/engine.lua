@@ -133,6 +133,54 @@ function M.row(board, task)
   return nil, "no task " .. tostring(task) .. " on the board"
 end
 
+local function is_non_empty(value)
+  return type(value) == "string" and value:match("%S") ~= nil
+end
+
+-- One task's annex: the durable record the engine's turn wrapper writes, with
+-- the typed failure it left behind when the turn failed. Read, not derived --
+-- the engine classified the failure, parsed any announced window and planned
+-- `next_attempt_at`; the plugin only reads what the file says.
+function M.annex(task, opts)
+  opts = opts or {}
+  if not is_non_empty(opts.state_dir) then
+    return nil, "annex needs a state dir to read"
+  end
+  local path = maki.fs.joinpath(opts.state_dir, "agents", tostring(task) .. ".json")
+  local text = maki.fs.read(path)
+  if type(text) ~= "string" then
+    return nil, "no annex at " .. path
+  end
+  local decoded, decode_err = maki.json.decode(text)
+  if type(decoded) ~= "table" then
+    return nil, "annex is not JSON: " .. tostring(decode_err)
+  end
+  return decoded
+end
+
+-- The typed failure the annex carries, shaped for display. `failure` is the
+-- closed cause the engine wrote; `progress` is the message it recorded; and
+-- `next_attempt_at` is the engine's own retry deadline, in unix seconds. The
+-- plugin never classifies the message and never computes the wait: it shows
+-- what the engine decided.
+function M.failure(task, opts)
+  local annex, err = M.annex(task, opts)
+  if not annex then
+    return nil, err
+  end
+  if not is_non_empty(annex.failure) then
+    return nil, "the annex for " .. tostring(task) .. " carries no typed failure"
+  end
+  return {
+    cause = annex.failure,
+    message = is_non_empty(annex.progress) and annex.progress or nil,
+    attempts = tonumber(annex.attempts),
+    next_attempt_at = tonumber(annex.next_attempt_at),
+    phase = annex.phase,
+    at = tonumber(annex.updated_at),
+  }, annex
+end
+
 -- The plan contract, judged by the engine: named refusals instead of a boolean,
 -- so a sheet that lost its acceptance says so.
 function M.plan_check(opts)
@@ -192,10 +240,6 @@ function M.converge(task, opts)
     end
   end
   return verdict
-end
-
-local function is_non_empty(value)
-  return type(value) == "string" and value:match("%S") ~= nil
 end
 
 -- The task's own checks: the engine runs the declared commands in the working

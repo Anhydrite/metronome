@@ -2968,23 +2968,22 @@ function M.new(deps)
     return handle or true
   end
 
-  -- The typed failure policy: classify, record and decide. `deps.recover` is
-  -- the seam; the module is loaded once when the wiring leaves it out, so a
-  -- caller that only injects the pipeline modules still gets typed failures.
-  local cached_recover
+  -- The typed failure policy is the engine's. The plugin does not classify a
+  -- message and does not decide whether waiting helps: `engine.failure` reads
+  -- the typed cause and `next_attempt_at` from the annex. The only piece that
+  -- stays local is the review budget reset, which is plugin state. `deps.recover`
+  -- stays as an injection seam for fixtures that exercise the old projection.
   recover_module = function()
     if type(deps.recover) == "table" then
       return deps.recover
     end
-    if cached_recover ~= nil then
-      return cached_recover or nil
+    if type(deps.state) == "table"
+      and type(deps.state.is_review_escalation) == "function" then
+      return {
+        is_review_escalation = deps.state.is_review_escalation,
+        review_budget_reset = deps.state.review_budget_reset,
+      }
     end
-    local ok, mod = pcall(require, "metronome.recover")
-    if ok and type(mod) == "table" then
-      cached_recover = mod
-      return mod
-    end
-    cached_recover = false
     return nil
   end
 
@@ -3014,9 +3013,14 @@ function M.new(deps)
     return out
   end
 
+  -- The bounded wait a transient diagnosis gets when it names no window of its
+  -- own and no policy module is injected. The engine's own runs carry
+  -- `next_attempt_at`; this is the legacy runtime's fallback only.
+  local RETRY_FALLBACK_SECS = 30
+
   -- A single bounded line, so a git message with newlines or a runaway
   -- transcript excerpt never bloats the persisted reason, the journal or the
-  -- status projection. Mirrors `recover.one_line` for the fallback path below.
+  -- status projection.
   local function one_line(value, max)
     local text = tostring(value or ""):gsub("%s+", " ")
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -3133,11 +3137,17 @@ function M.new(deps)
       or (recover and type(recover.automatic) == "function"
         and recover.automatic(failure.cause))
     if automatic then
-      local backoff = recover and type(recover.retry_delay) == "function"
-        and recover.retry_delay(failure, opts) or 0
+      -- The wait is the engine's: the step's own typed diagnosis may carry the
+      -- deadline it planned (`retry_in`), otherwise the injected policy decides
+      -- in fixtures. The plugin never parses a message for a window.
+      local backoff = tonumber(diagnosis.retry_in)
+        or (recover and type(recover.retry_delay) == "function"
+          and recover.retry_delay(failure, opts)) or RETRY_FALLBACK_SECS
       failure.next_retry_at = at + backoff
     else
-      failure.next_retry_at = at
+      -- No planned deadline: nothing to schedule, so a reader must not mistake
+      -- `next_retry_at = now` for an automatic retry.
+      failure.next_retry_at = nil
     end
     return failure
   end
@@ -4705,7 +4715,28 @@ function M.new(deps)
       decision = recover.decide(failure, ropts)
     end
     if type(decision) ~= "table" then
-      decision = { action = "human", delay_secs = 0, max_attempts = 1, phase = phase }
+      -- No policy module: the engine's own `next_retry_at` is the decision.
+      -- A failure that carries a planned deadline and a live attempt budget is
+      -- retried; anything else waits for a human. The plugin computes no cause
+      -- and no window here.
+      local next_at = tonumber(failure.next_retry_at)
+      local attempts = tonumber(failure.attempts) or 1
+      local cap = tonumber(ropts.max_attempts) or 3
+      local automatic = next_at ~= nil and attempts < cap and ropts.auto_retry ~= false
+      local at = tonumber(failure.at) or next_at or 0
+      local delay = automatic and math.max(0, next_at - at) or 0
+      -- A deadline already reached still gets one bounded wait: an immediate
+      -- re-enqueue would retry inside the same drain instead of deferring.
+      if automatic and delay <= 0 then
+        delay = RETRY_FALLBACK_SECS
+      end
+      decision = {
+        action = automatic and "auto_retry" or "human",
+        delay_secs = delay,
+        max_attempts = cap,
+        phase = phase,
+        cause = failure.cause,
+      }
     end
     -- One `failed` transition per turn. A module may already have written it —
     -- `review.escalate`, a merge that gave up — and that module is the
@@ -5591,12 +5622,36 @@ function M.new(deps)
     return best
   end
 
-  -- The typed last error: the structured `failure` when the task carries one,
-  -- otherwise the legacy `failure_reason` string that older journals wrote.
-  -- Mapping the string through the classifier keeps the cause and the remedy
-  -- readable, but the action stays `manual`: a legacy journal has no attempt
-  -- accounting, so only a human can decide to resume it.
-  local function status_last_error(task)
+  -- The typed last error: what the engine wrote in the task's annex, else the
+  -- structured `failure` the task carries, else the legacy `failure_reason`
+  -- string. The plugin classifies nothing: a legacy reason is shown as written
+  -- and stays `manual`, because it has no attempt accounting.
+  local function annex_last_error(task, paths)
+    if type(deps.engine) ~= "table" or type(deps.engine.failure) ~= "function"
+      or type(task) ~= "table" or not is_non_empty(tostring(task.id or "")) then
+      return nil
+    end
+    local state_dir = type(paths) == "table" and paths.root or nil
+    local typed = deps.engine.failure(task.id, { state_dir = state_dir })
+    if type(typed) ~= "table" then
+      return nil
+    end
+    return {
+      cause = typed.cause or "unknown",
+      message = typed.message,
+      transient = typed.cause == "quota" or typed.cause == "timeout"
+        or typed.cause == "network",
+      at = typed.at,
+      next_attempt_at = typed.next_attempt_at,
+      attempts = typed.attempts,
+    }
+  end
+
+  local function status_last_error(task, paths)
+    local annex_error = annex_last_error(task, paths)
+    if annex_error then
+      return annex_error, nil
+    end
     local failure = type(task) == "table" and task.failure or nil
     if type(failure) == "table" and (failure.cause ~= nil or failure.message ~= nil) then
       return {
@@ -5609,20 +5664,11 @@ function M.new(deps)
     end
     local reason = type(task) == "table" and task.failure_reason or nil
     if is_non_empty(reason) then
-      local recover = recover_module()
-      local diagnosis
-      if recover and type(recover.classify) == "function" then
-        local ok, classified = pcall(recover.classify, reason)
-        if ok and type(classified) == "table" then
-          diagnosis = classified
-        end
-      end
       return {
-        cause = (diagnosis and diagnosis.cause) or "unknown",
+        cause = "unknown",
         message = one_line(reason, 300),
-        remedy = (diagnosis and diagnosis.remedy)
-          or "inspect the transcript and the worktree, then retry with metronome_retry.",
-        transient = diagnosis and diagnosis.transient == true or false,
+        remedy = "inspect the transcript and the worktree, then retry with metronome_retry.",
+        transient = false,
         at = type(task) == "table" and task.failed_at or nil,
       }, nil
     end
@@ -5671,35 +5717,43 @@ function M.new(deps)
   -- What a user can do next, in the vocabulary the panel and the agent share.
   -- `action` is the policy's own (`auto_retry`, `human`, `none`); a legacy
   -- journal without a structured failure yields `manual`.
-  local function status_retry_action(task, opts)
-    local last, failure = status_last_error(task)
+  local function status_retry_action(task, opts, paths)
+    local last, failure = status_last_error(task, paths)
     if not last then
       return { action = "none", attempts = 0, max_attempts = retry_bound(opts), tool = RETRY_TOOL }
     end
     if not failure then
+      -- The annex is the engine's projection: it carries the deadline the
+      -- engine planned, so the view reports it instead of deciding a wait.
+      if last.next_attempt_at then
+        return {
+          action = "auto_retry",
+          attempts = tonumber(last.attempts) or 0,
+          max_attempts = retry_bound(opts),
+          next_attempt_at = last.next_attempt_at,
+          cause = last.cause,
+          tool = RETRY_TOOL,
+        }
+      end
       return {
         action = "manual",
-        attempts = 0,
+        attempts = tonumber(last.attempts) or 0,
         max_attempts = retry_bound(opts),
         next_retry_at = nil,
+        cause = last.cause,
         tool = RETRY_TOOL,
       }
     end
-    local recover = recover_module()
-    local decision
-    if recover and type(recover.policy) == "function" then
-      local ok, decided = pcall(recover.policy, failure, opts)
-      if ok and type(decided) == "table" then
-        decision = decided
-      end
-    elseif recover and type(recover.decide) == "function" then
-      local ok, decided = pcall(recover.decide, failure, opts)
-      if ok and type(decided) == "table" then
-        decision = decided
-      end
+    local max_attempts = retry_bound(opts)
+    local attempts = tonumber(failure.attempts) or 0
+    local action
+    if tonumber(failure.next_retry_at) ~= nil and attempts < max_attempts then
+      action = "auto_retry"
+    elseif failure.transient == true and attempts < max_attempts then
+      action = "auto_retry"
+    else
+      action = "human"
     end
-    local action = decision and decision.action
-      or (failure.transient and "auto_retry" or "human")
     -- `auto_retry = false` is the project saying an automatic cause still needs
     -- a human; report that, not a retry the scheduler will not perform.
     if action == "auto_retry" and opts.auto_retry == false then
@@ -5707,9 +5761,8 @@ function M.new(deps)
     end
     return {
       action = action,
-      attempts = tonumber(failure.attempts) or 0,
-      max_attempts = (decision and tonumber(decision.max_attempts))
-        or retry_bound(opts),
+      attempts = attempts,
+      max_attempts = max_attempts,
       next_retry_at = failure.next_retry_at,
       cause = failure.cause,
       tool = RETRY_TOOL,
@@ -5754,9 +5807,9 @@ function M.new(deps)
     view.slot_wait_flag = task.slot_wait and true or nil
     view.wait_reason = wait_reason
     view.slot_wait = slot_wait
-    local last_error = status_last_error(task)
+    local last_error = status_last_error(task, paths)
     view.last_error = last_error
-    local retry = status_retry_action(task, opts)
+    local retry = status_retry_action(task, opts, paths)
     view.retry_action = retry
     -- Both spellings are exposed: the documented projection reads
     -- `retry_action`, older notes called the block `retry_actions`.

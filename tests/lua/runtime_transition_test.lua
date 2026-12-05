@@ -16,7 +16,6 @@
 
 return function()
   local runtime = load_module("runtime")
-  local recover_mod = load_module("recover")
 
   local root = mktmpdir("metronome-runtime-transition")
   local config = maki.fs.joinpath(root, "config.toml")
@@ -112,7 +111,6 @@ return function()
           return { system = "", model_spec = "test/model", thinking = "low", tools = {} }
         end,
       },
-      recover = recover_mod,
       state = env.state,
       implement = {
         run = env.implement_run or function()

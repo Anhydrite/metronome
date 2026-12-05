@@ -2304,7 +2304,6 @@ local function case_review_convergence(env)
   -- minor/nit alone ship the PR; a typed review_stuck escalation names the
   -- finding, its file and the SHA; a budget escalation carries the last round's
   -- findings; and the configured threshold reaches the review loop verbatim.
-  local recover = load_module("recover")
   local function run_fixture(review_cfg, review_loop, converge_run)
     local record = {
       id = "T1", status = "ready", title = "t", checks = { "true" },
@@ -2328,7 +2327,6 @@ local function case_review_convergence(env)
         end,
       },
       roles = { session_opts = function() return { system = "", model_spec = "m", thinking = "low", tools = {} } end },
-      recover = load_module("recover"),
       state = {
         load = function() return { tasks = { T1 = record } } end,
         transition = function(_, id, status, extra)
@@ -2509,9 +2507,10 @@ local function case_review_convergence(env)
       { severity = "blocking", message = "still broken", path = "maki/a.lua" },
     } },
   }
-  eq(recover.is_review_escalation(stuck_task), true,
+  local state_mod = load_module("state")
+  eq(state_mod.is_review_escalation(stuck_task), true,
     "(f) a review_stuck escalation is recognised as a review escalation")
-  local reset = recover.review_budget_reset(stuck_task)
+  local reset = state_mod.review_budget_reset(stuck_task)
   eq(type(reset), "table", "(f) a review_stuck escalation gets a fresh review budget")
   eq(reset and reset.review and reset.review.round, 0,
     "(f) the relaunch resets the review round counter")
@@ -3503,13 +3502,15 @@ local function case_failure_policy(env)
   -- scheduler's turn: the drain must return while the tasks are in flight.
 
   -- The typed failure policy the production wiring injects.
-  local recover_mod = load_module("recover")
 
   -- A stub state that behaves like the journal for one task: a status move
   -- keeps every artefact, a failure field event replaces the diagnosis, and a
   -- move back to `running` resets the attempt budget.
+  local state_module = load_module("state")
   local function mem_state(record)
     return {
+      is_review_escalation = state_module.is_review_escalation,
+      review_budget_reset = state_module.review_budget_reset,
       load = function()
         return { tasks = { [record.id] = record } }
       end,
@@ -3583,12 +3584,25 @@ local function case_failure_policy(env)
       end,
     },
     roles = { session_opts = function() return { system = "", model_spec = "m", thinking = "low", tools = {} } end },
-    recover = recover_mod,
     state = mem_state(transient_record),
     implement = {
       run = function()
         transient_meta.impl = transient_meta.impl + 1
-        return { ok = false, error = "fatal: unable to access 'https://github.com/x/y': could not resolve host: github.com" }
+        local message = "fatal: unable to access 'https://github.com/x/y': could not resolve host: github.com"
+        -- The engine types the turn's failure; the fixture hands the runtime
+        -- that same typed diagnosis instead of a bare string to classify.
+        return {
+          ok = false,
+          error = message,
+          diagnosis = {
+            cause = "network",
+            message = message,
+            remedy = "check the network and the remote, then retry.",
+            transient = true,
+            retryable = true,
+            remediable = true,
+          },
+        }
       end,
       read_sheet = function() return {} end,
     },
@@ -3661,8 +3675,10 @@ local function case_failure_policy(env)
     "the persisted reason names the cause")
   eq(transient_tick_opts and transient_tick_opts.max_attempts, 0,
     "the drain tick never retries a failed task: schedule_retry is the only authority")
-  eq(type(transient_tick_opts and transient_tick_opts.recover), "table",
-    "the drain tick still receives the recovery policy")
+  -- The engine owns the retry policy now: the tick carries the project's
+  -- attempt bound, not a Lua policy module.
+  eq(type(transient_tick_opts and transient_tick_opts.max_attempts), "number",
+    "the drain tick receives the attempt bound")
   local typed_result = type(rt_transient.last_background) == "table"
     and type(rt_transient.last_background.results) == "table"
     and rt_transient.last_background.results[1] or nil
@@ -3697,12 +3713,23 @@ local function case_failure_policy(env)
   local auth_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(auth_record),
     implement = {
       run = function()
         auth_impl = auth_impl + 1
-        return { ok = false, error = "fatal: Authentication failed for 'https://github.com/x/y.git/'" }
+        local message = "fatal: Authentication failed for 'https://github.com/x/y.git/'"
+        return {
+          ok = false,
+          error = message,
+          diagnosis = {
+            cause = "auth",
+            message = message,
+            remedy = "refresh the credentials, then retry.",
+            transient = false,
+            retryable = false,
+            remediable = true,
+          },
+        }
       end,
       read_sheet = function() return {} end,
     },
@@ -3789,7 +3816,6 @@ local function case_failure_policy(env)
   local held_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = held_state,
     implement = {
       run = function()
@@ -3918,13 +3944,24 @@ local function case_failure_policy(env)
   local guard_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(guard_record),
     implement = {
       run = function()
         guard_impl = guard_impl + 1
         if guard_impl == 1 then
-          return { ok = false, error = "could not resolve host: github.com" }
+          local message = "could not resolve host: github.com"
+          return {
+            ok = false,
+            error = message,
+            diagnosis = {
+              cause = "network",
+              message = message,
+              remedy = "check the network and the remote, then retry.",
+              transient = true,
+              retryable = true,
+              remediable = true,
+            },
+          }
         end
         return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" }
       end,
@@ -4153,7 +4190,6 @@ local function case_failure_policy(env)
       end,
     },
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(fetch_record),
     implement = {
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
@@ -4228,7 +4264,6 @@ local function case_failure_policy(env)
   local replay_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(replay_record),
     implement = {
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
@@ -4309,7 +4344,6 @@ local function case_failure_policy(env)
       end,
     },
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(exhausted_record),
     implement = {
       run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
@@ -4387,8 +4421,7 @@ local function case_failure_policy(env)
         end,
       },
       roles = transient_deps.roles,
-      recover = recover_mod,
-      state = mem_state(record),
+        state = mem_state(record),
       implement = {
         run = function() return { ok = true, ctx = { worktree = "/tmp/wt", branch = "b" }, sha = "abc" } end,
         read_sheet = function() return {} end,
@@ -4510,7 +4543,6 @@ local function case_failure_policy(env)
       end,
     },
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(fix_record),
     implement = {
       run = function()
@@ -4595,12 +4627,23 @@ local function case_failure_policy(env)
   local retry_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(retry_record),
     implement = {
       run = function()
         retried_impl = retried_impl + 1
-        return { ok = false, error = "still down: connection refused" }
+        local message = "still down: connection refused"
+        return {
+          ok = false,
+          error = message,
+          diagnosis = {
+            cause = "network",
+            message = message,
+            remedy = "check the network and the remote, then retry.",
+            transient = true,
+            retryable = true,
+            remediable = true,
+          },
+        }
       end,
       read_sheet = function() return {} end,
     },
@@ -4682,7 +4725,6 @@ local function case_failure_policy(env)
   local async_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = mem_state(async_record),
     implement = {
       run = function()
@@ -4801,8 +4843,7 @@ local function case_failure_policy(env)
     local escalated_deps = {
       config = transient_deps.config,
       roles = transient_deps.roles,
-      recover = recover_mod,
-      state = escalated_state,
+        state = escalated_state,
       implement = {
         run = function(run_opts)
           escalated_feedback = run_opts.feedback
@@ -4922,8 +4963,7 @@ local function case_failure_policy(env)
     local untouched_deps = {
       config = transient_deps.config,
       roles = transient_deps.roles,
-      recover = recover_mod,
-      state = mem_state(untouched_record),
+        state = mem_state(untouched_record),
       implement = {
         run = function()
           return { ok = false, error = "still down: connection refused" }
@@ -4973,8 +5013,7 @@ local function case_failure_policy(env)
     local dispatched = {}
     local resumed_result = pipeline.resume(resume_state, "/tmp/nowhere", {
       apply = true,
-      recover = recover_mod,
-      max_attempts = 3,
+        max_attempts = 3,
       dispatch = function(task) dispatched[#dispatched + 1] = task end,
     })
     eq(type(resumed_result), "table", "the resume reports its work")
@@ -5019,7 +5058,6 @@ local function case_failure_policy(env)
   local q_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = {
       load = function()
         return { tasks = { ["T-blocked"] = q_blocked, ["T-ready"] = q_ready } }
@@ -5128,7 +5166,6 @@ local function case_failure_policy(env)
   local e_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = {
       load = function()
         return { tasks = { ["T-blocked"] = e_blocked, ["T-ready"] = e_ready } }
@@ -5221,7 +5258,6 @@ local function case_failure_policy(env)
   local r_deps = {
     config = transient_deps.config,
     roles = transient_deps.roles,
-    recover = recover_mod,
     state = {
       load = function()
         if r_fixed then r_blocked.quarantine = nil end
@@ -5346,7 +5382,6 @@ local function case_failure_policy(env)
   }
   local status_deps = {
     config = { load = function() return { project = { repo = "/tmp/repo" } } end },
-    recover = recover_mod,
     state = {
       load = function()
         return { tasks = { T1 = status_record, T2 = legacy_record, T3 = escalated_status_record, T4 = quarantined_record } }

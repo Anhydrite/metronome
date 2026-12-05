@@ -249,7 +249,8 @@
         "tests/lua/runtime_submit_test.lua",
         "tests/lua/runtime_transition_test.lua",
         "tests/lua/state_test.lua",
-        "tests/retry-proof.sh"
+        "tests/retry-proof.sh",
+        "maki/lua/metronome/engine.lua"
       ],
       "unchanged_files": [
         "AGENTS.md",
@@ -348,7 +349,8 @@
         "tests/lua/ui_render_test.lua",
         "tests/retry-proof.sh",
         "tests/run-lua.sh",
-        "tests/stress16.sh"
+        "tests/stress16.sh",
+        "maki/lua/metronome/engine.lua"
       ],
       "unchanged_files": [
         "AGENTS.md",
@@ -442,7 +444,8 @@
         "tests/shop-e2e.sh",
         "tests/spike-findings-doc.sh",
         "tests/spike-sync-plan.sh",
-        "tests/validate-task.sh"
+        "tests/validate-task.sh",
+        "maki/lua/metronome/engine.lua"
       ],
       "unchanged_files": [
         "AGENTS.md",

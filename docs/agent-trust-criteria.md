@@ -21,7 +21,7 @@ only mechanism is a sentence in this file, it is a *gap*, and it says so.
 | C9 | Verification runs the real thing: real git, a real remote, a real session | `scripts/e2e.sh`, `scripts/e2e-tmux.sh`, `tests/e2e/driver.lua` | enforced |
 | C10 | Invariants are properties, and the verifier is proven by a negative control | `tests/loss_verify.py`, `tests/loss-verifier-selftest.sh` | enforced |
 | C11 | The rules and the harness are untouchable by the work they judge | `maki/lua/metronome/config.lua`, `tests/lua/protected_floor_test.lua` | enforced |
-| C12 | A failure is diagnosed at the root cause, bounded, and resumable | `maki/lua/metronome/recover.lua`, `maki/lua/metronome/state.lua` | enforced |
+| C12 | A failure is diagnosed at the root cause, bounded, and resumable | `engine/src/recover.rs`, `maki/lua/metronome/engine.lua`, `maki/lua/metronome/state.lua` | enforced |
 | C13 | A module that must be loaded to change one line is a context tax | `tools/lint-structure.py` | partial |
 | C14 | A prompt or skill change is measured, not assumed better | `evals/lib.py`, `evals/run.sh`, `tests/evals.sh` | partial |
 | C15 | A pull request stays small enough to review and to revert | `maki/lua/metronome/review.lua`, `tests/lua/review_diff_bound_test.lua` | enforced |

@@ -20,7 +20,6 @@
 
 return function()
   local runtime = load_module("runtime")
-  local recover_mod = load_module("recover")
 
   -- The engine owns the report now; the test writes the same file it would.
   local function write_report(root, task_id, result)
@@ -202,7 +201,6 @@ return function()
           return { system = "", model_spec = "test/model", thinking = "low", tools = {} }
         end,
       },
-      recover = recover_mod,
       state = env.state,
       implement = {
         run = env.implement_run or function()
@@ -533,9 +531,12 @@ return function()
     eq(decoded and decoded.results and decoded.results[1] and decoded.results[1].code, 1,
       "the report keeps the non-zero exit code")
 
-    local rendered = recover_mod.describe(tasks.T1.failure)
+    -- The plugin no longer classifies or renders through a policy module: the
+    -- failure the engine/step typed already carries the message and remedy.
+    local rendered = tostring(tasks.T1.failure and tasks.T1.failure.message or "")
+      .. " " .. tostring(tasks.T1.failure and tasks.T1.failure.remedy or "")
     has(rendered, "read the checks report at ",
-      "the rendered remedy points at the report")
+      "the typed remedy points at the report")
     eq(rendered:find("read the checks report and fix the code", 1, true), nil,
       "the remedy is not the generic sentence")
   end

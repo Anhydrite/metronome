@@ -28,7 +28,6 @@ return function()
   local merge = load_module("merge")
   local git = load_module("git")
   local state = load_module("state")
-  local recover = load_module("recover")
 
   -- test_dir() empties and recreates the per-test workspace.
   local base_dir = test_dir("merge-concurrency")
@@ -445,7 +444,16 @@ return function()
       phase = "merge",
       at = 0,
     }
-    return recover.decide(failure, { now = 0, max_attempts = 3 })
+    -- The engine's policy in miniature: a transient cause retries while the
+    -- budget holds; anything else waits for a human. The plugin no longer owns
+    -- this decision, so the test models the engine's answer directly.
+    if failure.transient ~= true then
+      return { action = "human", reason = tostring(failure.cause) .. ": permanent" }
+    end
+    if (attempts or 1) >= 3 then
+      return { action = "human", reason = tostring(failure.cause) .. ": budget spent" }
+    end
+    return { action = "auto_retry", reason = tostring(failure.cause) }
   end
 
   -- Four branches, the same file, a base that moves between each merge -------

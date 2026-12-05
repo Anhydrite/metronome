@@ -245,6 +245,23 @@ if ! grep -q 'automatic retry: cause=' "$E2E_STATE/state.jsonl"; then
 fi
 echo "ok[journal]: an automatic retry was attempted"
 
+# The retry is driven by the typed failure the engine leaves, not by a message
+# classifier: the note must name the injected cause and a positive wait, so a
+# retry with `cause=unknown` or `delay=0s` cannot pass as the autonomy proof.
+RETRY_NOTE="$(grep -o 'automatic retry: cause=[^"]*' "$E2E_STATE/state.jsonl" | head -n 1)"
+case "$RETRY_NOTE" in
+  *cause=network*) ;;
+  *)
+    echo "FAIL: the automatic retry does not carry the typed cause: ${RETRY_NOTE:-none}" >&2
+    exit 1
+    ;;
+esac
+if [[ "$RETRY_NOTE" == *delay=0s* ]]; then
+  echo "FAIL: the automatic retry waits no time: $RETRY_NOTE" >&2
+  exit 1
+fi
+echo "ok[journal]: the automatic retry carries the typed cause and a planned wait"
+
 # Deploy cleanup: no git lock or interrupted rebase may survive the run.
 if [[ -e "$E2E_REPO/.git/index.lock" ]]; then
   echo "FAIL: the run left a git index.lock behind" >&2
