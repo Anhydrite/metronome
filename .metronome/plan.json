@@ -101,6 +101,32 @@
         "bash tests/agent-docs.sh"
       ],
       "role": "implementer"
+    },
+    {
+      "id": "T-20261205-w0rk",
+      "title": "the skill says a turn runs in its own worktree, and how to read it",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-p1an"
+      ],
+      "files": [
+        "engine/skill/SKILL.md",
+        "docs/agent-sessions.md"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json"
+      ],
+      "acceptance": [
+        "engine/skill/SKILL.md says that a task with a repository runs in its own worktree on the branch metronome/<task>, and that tick gives the session the repository it was started in",
+        "docs/agent-sessions.md says what a worktree means for a task -- one branch, one commit, one diff for the convergence -- and that a directory without a repository keeps running in place",
+        "every command the skill documents still runs: tests/engine-skill.sh stays green"
+      ],
+      "checks": [
+        "bash tests/engine-skill.sh",
+        "bash tests/docs.sh"
+      ],
+      "role": "implementer"
     }
   ]
 }
