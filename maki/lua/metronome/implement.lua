@@ -41,6 +41,30 @@ function M.worktree_path(root, task_id, opts)
   return fs.joinpath(base, tostring(task_id))
 end
 
+local function canonical_path(path)
+  if type(path) ~= "string" or path == "" then
+    return path
+  end
+  local fn = type(maki.fn) == "table" and maki.fn or nil
+  if fn and type(fn.jobstart) == "function" and type(fn.jobwait) == "function" then
+    local ok, job = pcall(fn.jobstart,
+      { "sh", "-c", 'cd -- "$1" 2>/dev/null && pwd -P', "metronome-path", path },
+      { scope = "plugin" })
+    local res
+    if ok and job ~= nil then
+      local waited
+      waited, res = pcall(fn.jobwait, job, 10000)
+      if not waited then res = nil end
+    end
+    local out = type(res) == "table" and res.exit_code == 0
+      and (tostring(res.stdout or ""):gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    if out ~= "" then
+      return (out:gsub("(.)/+$", "%1"))
+    end
+  end
+  return (path:gsub("(.)/+$", "%1"))
+end
+
 -- Accents are folded rather than dropped so a French title keeps its words:
 -- "Tarte aux pommes à 4,5 €" becomes "tarte-aux-pommes-a-4-5", not a chain of
 -- dashes. The table is applied literally, one key at a time, so the multi-byte
@@ -451,13 +475,15 @@ function M.prepare(opts)
     return nil, lerr, ldiag
   end
   local reuse = false
+  local wanted = canonical_path(worktree)
   for _, path in ipairs(listed) do
-    if path == worktree then
+    if path == worktree or canonical_path(path) == wanted then
       -- A registered path whose directory is gone is a stale registration: a
       -- reset state root or a crashed run left it behind. Reusing it would
       -- make every git call fail with "cannot change to <worktree>".
-      if fs.metadata(worktree) then
+      if fs.metadata(path) then
         reuse = true
+        worktree = path
       elseif type(opts.git.worktree_prune) == "function" then
         opts.git.worktree_prune(opts.repo)
       end
