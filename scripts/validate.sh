@@ -292,6 +292,22 @@ else
   echo "note: no tests/validate-task.sh under $ROOT; task contract skipped for this partial fixture"
 fi
 
+# Task plan ------------------------------------------------------------------
+
+# The plan is the contract an agent reads before it touches anything, so the
+# example the docs point at is judged against the schema -- a contract and its
+# example cannot drift apart. The Rust checker itself is the engine's job
+# (scripts/test-engine.sh).
+if [[ -f "$SELF_ROOT/tools/validate-plan.py" ]]; then
+  if plan_out="$(python3 "$SELF_ROOT/tools/validate-plan.py" 2>&1)"; then
+    ok "plan"
+  else
+    fail "$plan_out"
+  fi
+else
+  fail "missing tools/validate-plan.py"
+fi
+
 # Structure ------------------------------------------------------------------
 
 # Static checks a Lua tree cannot get from a compiler: no duplicated document,

@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "base_ref": "main",
+  "epics": [
+    {
+      "id": "E-20261202-aaaa",
+      "title": "a portable engine the skill can drive"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T-20261202-bbbb",
+      "title": "the plan lives in the repository",
+      "epic": "E-20261202-aaaa",
+      "files": [".metronome/plan.json", "engine/src/plan.rs"],
+      "may_change": ["schemas/plan.schema.json"],
+      "unchanged_files": ["maki/init.lua"],
+      "acceptance": ["metronome plan check exits 0 on this repository"],
+      "checks": ["cargo test --quiet"],
+      "role": "implementer"
+    },
+    {
+      "id": "T-20261202-cccc",
+      "title": "one agent, one tmux session, one annex",
+      "epic": "E-20261202-aaaa",
+      "depends_on": ["T-20261202-bbbb"],
+      "files": ["engine/src/annex.rs", "engine/src/board.rs"],
+      "acceptance": ["tmux ls -F shows the task and the phase of the session"],
+      "checks": ["cargo test --quiet"],
+      "role": "implementer"
+    }
+  ]
+}

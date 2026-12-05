@@ -148,3 +148,20 @@ the real lifecycle in real tmux sessions.
   (`maki/lua/metronome/checks.lua:33` today).
 - No harness API in the engine path: the checklist of maki calls above becomes a checklist of
   zero.
+
+## What already exists (cut a, partially)
+
+The session half of this proposal is implemented and tested, not sketched:
+
+- `schemas/plan.schema.json` + `engine/examples/plan.json` — the in-repository plan
+  contract, judged by `tools/validate-plan.py` in `scripts/validate.sh`.
+- `engine/` — the `metronome` binary: `plan check` (contract, dependencies,
+  cycles, empty sheets), `annex report` (one file per sub-agent plus the tmux
+  user options of its session), `board` (plan + annexes, text or JSON).
+- `engine/tests/tmux.rs` — a real tmux session, reported through the real binary
+  and read back with `tmux ls -F`.
+- `scripts/test-engine.sh` and an `engine` job in `.github/workflows/ci.yml`.
+
+See `docs/agent-sessions.md` for the contract. Still missing from the proposal:
+the supervisor (`metronome daemon` / `metronome tick`), the wrapper that runs a
+turn in its session, and the skill that drives them.

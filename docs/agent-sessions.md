@@ -1,0 +1,118 @@
+# Tasks, sessions and the board
+
+Metronome keeps its work in JSON and its agents in tmux. Two homes, one rule: the
+plan is a decision and lives in the repository, the runtime is a fact and lives
+outside it.
+
+## The plan: `.metronome/plan.json`
+
+A commit, reviewed in a diff. It says what work exists, how it depends on other
+work, and what each task must satisfy:
+
+```json
+{
+  "version": 1,
+  "base_ref": "main",
+  "epics": [{ "id": "E-20261202-aaaa", "title": "a portable engine" }],
+  "tasks": [
+    {
+      "id": "T-20261202-bbbb",
+      "title": "the plan lives in the repository",
+      "epic": "E-20261202-aaaa",
+      "depends_on": [],
+      "files": [".metronome/plan.json"],
+      "may_change": ["schemas/plan.schema.json"],
+      "unchanged_files": ["maki/init.lua"],
+      "acceptance": ["metronome plan check exits 0"],
+      "checks": ["cargo test --quiet"],
+      "role": "implementer"
+    }
+  ]
+}
+```
+
+The contract is `schemas/plan.schema.json`; the checker is the engine:
+
+```bash
+metronome plan check                      # default .metronome/plan.json
+metronome plan check engine/examples/plan.json
+```
+
+It refuses, by name, the defects that used to reach an agent: a duplicate id, a
+title two tasks share, a dependency the plan does not declare, a dependency
+cycle (named by its members), a task that belongs to an epic that does not exist,
+a file listed both as `may_change` and as must-change or must-not-change, and --
+the one worth the whole contract -- a sheet with no `files`, no `acceptance` or
+no `checks`. Two tasks touching one file is only `info`: each has its own
+worktree and branch.
+
+## The runtime: one annex per sub-agent
+
+```text
+$XDG_STATE_HOME/metronome/agents/<task>.json
+```
+
+```json
+{
+  "task": "T-20261202-bbbb",
+  "role": "implementer",
+  "phase": "verifying",
+  "session": "metronome/T-20261202-bbbb",
+  "model": "opencode-go/mimo-v2.5-high",
+  "progress": "2/3 checks green",
+  "tokens": { "input": 4120, "output": 268 },
+  "started_at": 1796503847,
+  "updated_at": 1796504101
+}
+```
+
+The wrapper that runs a turn writes it (atomically: temporary file and rename), so
+a reader never sees half a record. `phase` is a closed set -- `running`,
+`verifying`, `done`, `blocked`, `dead` -- and the engine refuses anything else, so
+no reader has to guess what a word means.
+
+## The same truth in tmux, for free
+
+One agent, one session, named `metronome/<task-id>`. The report also sets the
+session's user options, so an overview costs one fork and no file parsing:
+
+```bash
+tmux ls -F '#{session_name} #{@metronome_phase} #{@metronome_tokens}'
+tmux attach -t metronome/T-20261202-bbbb
+```
+
+`@metronome_task`, `@metronome_role`, `@metronome_phase`, `@metronome_started`,
+`@metronome_tokens`, `@metronome_updated`, plus `@metronome_model` and
+`@metronome_progress` when they are known. A session that is gone is not an
+error: the file is the record and tmux is the fast reader in front of it.
+
+## The board
+
+```bash
+metronome board                   # aligned table, plan order
+metronome board --json            # the same rows, for a panel or a script
+```
+
+```text
+plan: base main · 2 task(s) · epic(s) E-20261202-aaaa (a portable engine) · 1 in flight
+TASK              PHASE      ELAPSED  TOKENS  MODEL                        TITLE
+T-20261202-bbbb   done       0:04:12  4388    opencode-go/mimo-v2.5-high   the plan lives in the repository
+T-20261202-cccc   running    0:00:37  912     -                            one agent, one tmux session (2/3 checks green)
+```
+
+A task the plan knows but no agent has touched reads `queued`; a task whose
+dependency has not reported `done` carries `[waiting on T-...]`; a report with no
+task in the plan is shown and noted instead of silently dropped.
+
+## What owns what
+
+| Question | Answer | Reader |
+| --- | --- | --- |
+| What work exists, and what must it satisfy? | `.metronome/plan.json` | `metronome plan check`, the skill |
+| Where is one task, and what did it cost? | `agents/<task>.json` | `metronome board`, the skill |
+| Where is it right now, in one fork? | tmux session options | `tmux ls -F`, `tmux attach` |
+| How a turn is run | the harness in that session | not the engine |
+
+The engine decides nothing: it validates the plan, records what a wrapper reports,
+and merges the two durable halves into one answer. That is what lets a skill drive
+the whole pipeline and leaves the harness as visual comfort.

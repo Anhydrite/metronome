@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Anhydrite/metronome/schemas/plan.schema.json",
+  "title": "Metronome task plan",
+  "description": "The repository's task plan, committed at .metronome/plan.json: which work items exist, how they depend on each other, and what each one must satisfy. The plan is a decision, so it is reviewed in a diff; runtime facts (tokens, elapsed time, phase) never live here -- they are the per-agent annex in the state directory.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "tasks"],
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Contract version. A reader refuses a version it does not know instead of guessing."
+    },
+    "base_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The branch every task forks from, unless the task or its epic names another."
+    },
+    "epics": {
+      "type": "array",
+      "description": "Groups a plan can cut and merge as a unit. A task may name one.",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^E-[0-9]{8}-[a-z0-9]{4}$",
+            "description": "Stable identifier, never reused.",
+            "examples": ["E-20261202-aaaa"]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line a human can scan."
+          },
+          "base_ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The branch this epic forks from, overriding the plan's."
+          }
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "description": "The work items, in plan order.",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "files", "acceptance", "checks"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^T-[0-9]{8}-[a-z0-9]{4}$",
+            "description": "Stable identifier, never reused, and the name of the task's annex and tmux session.",
+            "examples": ["T-20261202-bbbb"]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line a human can scan in the board. Two tasks may not share one."
+          },
+          "epic": {
+            "type": "string",
+            "description": "The epic this task belongs to; it must be declared in `epics`."
+          },
+          "depends_on": {
+            "type": "array",
+            "default": [],
+            "description": "Tasks that must be merged before this one is dispatched. A cycle is a blocking finding, named by its members.",
+            "items": {"type": "string"}
+          },
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "description": "The files this task must change. An empty list is not a task.",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "may_change": {
+            "type": "array",
+            "default": [],
+            "description": "Files the task may change without being required to. Naming one here and again in `files` or `unchanged_files` is a contradiction.",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "unchanged_files": {
+            "type": "array",
+            "default": [],
+            "description": "Files the task must leave alone; the convergence step compares the diff with this list.",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "acceptance": {
+            "type": "array",
+            "minItems": 1,
+            "description": "What must be true when the task is done, in the user's words. An empty list is not a task.",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "checks": {
+            "type": "array",
+            "minItems": 1,
+            "description": "The commands that prove it, run in the task worktree. An empty list is not a task.",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "base_ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The branch this task forks from, overriding its epic's and the plan's."
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The role whose prompt and model run the implementation turn.",
+            "examples": ["implementer"]
+          }
+        }
+      }
+    }
+  }
+}

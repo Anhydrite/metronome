@@ -41,6 +41,7 @@ for item in \
   "scripts/e2e-shop.sh" \
   "scripts/e2e-stress.sh" \
   "scripts/e2e-tmux.sh" \
+  "scripts/test-engine.sh" \
   "templates/config.toml" \
   "schemas/config.schema.json" \
   "schemas/task.schema.json" \
@@ -58,9 +59,10 @@ for item in \
 done
 ok stress
 
-# scripts/ holds exactly the six live scripts.
+# scripts/ holds exactly the seven live scripts: the plugin's own (install,
+# validate, the e2e harnesses) plus the portable engine's.
 count="$(find "$ROOT/scripts" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-[[ "$count" == "6" ]] || fail "scripts/ has $count files, expected 6"
+[[ "$count" == "7" ]] || fail "scripts/ has $count files, expected 7"
 ok scripts
 
 # The active docs no longer point at the retired layer.
