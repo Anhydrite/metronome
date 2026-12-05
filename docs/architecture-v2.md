@@ -166,7 +166,9 @@ The session half of this proposal is implemented and tested, not sketched:
   dead, wait) and `metronome daemon`. The backend is a command template, so the
   tests drive the whole loop in real tmux with a shell script instead of a model.
 
-- Delivery: `metronome deliver` pushes the task branch and opens the PR, refusing
+- Delivery: `metronome tick --deliver` closes the loop on its own -- a task whose
+  turn is done, whose checks are green and which has no PR yet is pushed and
+  opened once; `metronome deliver` pushes the task branch and opens the PR, refusing
   a task with nothing to push, no checks report, or a red one; `--gh` is a command
   so the tests run against a fake GitHub. Merge is opt-in (`--merge`).
 - Worktrees: `metronome run --repo …` gives each task `<state>/worktrees/<task>`

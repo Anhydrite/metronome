@@ -15,6 +15,17 @@ use crate::plan::Plan;
 /// Phases that mean "an agent is working right now".
 pub const IN_FLIGHT: [&str; 2] = ["running", "verifying"];
 
+/// Tasks whose turn is done, whose checks are green, and which carry no pull
+/// request yet: the ones delivery may push without asking twice.
+pub fn deliverable(annexes: &[Annex], green: &[String]) -> Vec<String> {
+    annexes
+        .iter()
+        .filter(|annex| annex.phase == "done" && annex.pr.is_none())
+        .filter(|annex| green.iter().any(|task| task == &annex.task))
+        .map(|annex| annex.task.clone())
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decision {
     /// Tasks to launch, in plan order.
@@ -122,6 +133,20 @@ mod tests {
 
     fn annex(task: &str, phase: &str) -> Annex {
         Annex::new(task, phase)
+    }
+
+    #[test]
+    fn only_a_done_task_with_green_checks_and_no_pr_may_be_delivered() {
+        let mut pending = annex("T-1", "done");
+        let green = vec!["T-1".to_string()];
+        assert_eq!(deliverable(&[pending.clone()], &green), vec!["T-1".to_string()]);
+        // Already delivered: never twice.
+        pending.pr = Some("https://example/pull/1".to_string());
+        assert!(deliverable(&[pending.clone()], &green).is_empty());
+        // Red checks: not deliverable, whatever the phase says.
+        assert!(deliverable(&[annex("T-2", "done")], &green).is_empty());
+        // Still working: not deliverable.
+        assert!(deliverable(&[annex("T-3", "running")], &["T-3".to_string()]).is_empty());
     }
 
     #[test]

@@ -38,7 +38,8 @@ fn usage(code: i32) -> ! {
                 [--plan PATH] [--session NAME] [--model M] [--repo DIR]
                 [--base-ref BRANCH] [--cwd DIR] [--timeout-secs N]
   metronome tick [--plan PATH] [--state-dir DIR] [--max-parallel N] [--cwd DIR]
-                 [--command TEMPLATE] [--dry-run]
+                 [--command TEMPLATE] [--dry-run] [--deliver] [--deliver-merge]
+                 [--repo DIR] [--base-ref BRANCH] [--gh CMD]
   metronome daemon [--interval SECS] (same options as tick)
   metronome config show [--config PATH] [--cwd DIR]
   metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]
@@ -65,9 +66,20 @@ fn flags(args: &[String]) -> BTreeMap<String, String> {
                 i += 1;
                 continue;
             }
-            let value = args.get(i + 1).cloned().unwrap_or_default();
-            out.insert(rest.to_string(), value);
-            i += 2;
+            // A flag with no value is `--flag` followed by another flag (or by
+            // nothing): taking the next token as its value would swallow the
+            // option that follows, which is how a bare `--deliver` once ate the
+            // `--gh` command and called the wrong tool.
+            match args.get(i + 1) {
+                Some(next) if !next.starts_with("--") => {
+                    out.insert(rest.to_string(), next.clone());
+                    i += 2;
+                }
+                _ => {
+                    out.insert(rest.to_string(), "true".to_string());
+                    i += 1;
+                }
+            }
             continue;
         }
         i += 1;
@@ -210,7 +222,15 @@ fn cmd_annex(args: &[String]) -> i32 {
 
 /// Render the command a session runs: this binary, `run`, the task, and every
 /// option the wrapper needs. Quoted once, here, so nothing else has to know how.
-fn session_command(task: &str, role: &str, plan: &PathBuf, state_dir: &PathBuf, backend: &str) -> String {
+fn session_command(
+    task: &str,
+    role: &str,
+    plan: &PathBuf,
+    state_dir: &PathBuf,
+    backend: &str,
+    repo: Option<&String>,
+    base_ref: &str,
+) -> String {
     let exe = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "metronome".to_string());
@@ -228,6 +248,17 @@ fn session_command(task: &str, role: &str, plan: &PathBuf, state_dir: &PathBuf, 
         "--command",
         backend,
     ];
+    // A session must know where the task works, or the turn has no worktree and
+    // the delivery pass finds nothing to push.
+    let mut words: Vec<&str> = words.to_vec();
+    let repo_flag;
+    let base_flag;
+    if let Some(repo) = repo {
+        repo_flag = repo.as_str();
+        words.extend(["--repo", repo_flag]);
+    }
+    base_flag = base_ref;
+    words.extend(["--base-ref", base_flag]);
     words.iter().map(|word| tmux::shell_quote(word)).collect::<Vec<_>>().join(" ")
 }
 
@@ -356,6 +387,12 @@ fn cmd_tick(args: &[String]) -> i32 {
         eprintln!("FAIL tmux is not installed: an agent runs in its own session");
         return 1;
     }
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| plan.base_ref.clone())
+        .or_else(|| config.project.base_ref.clone())
+        .unwrap_or_else(|| "main".to_string());
     let live = tmux::sessions();
     let annexes = annex::read_all(&state);
     let decision = sched::decide(&plan, &annexes, &live, max_parallel);
@@ -384,7 +421,7 @@ fn cmd_tick(args: &[String]) -> i32 {
             .task(task)
             .and_then(|entry| entry.role.clone())
             .unwrap_or_else(|| "implementer".to_string());
-        let command = session_command(task, &role, &path, &state, &backend);
+        let command = session_command(task, &role, &path, &state, &backend, flags.get("repo"), &base_ref);
         if dry_run {
             println!("would start {task}: tmux new-session -d -s {session} -c {cwd} {command}");
             continue;
@@ -394,6 +431,47 @@ fn cmd_tick(args: &[String]) -> i32 {
             return 1;
         }
         println!("start {task} in {session}");
+    }
+
+    // Delivery is a second decision, taken after the drain: a task whose turn is
+    // done, whose checks are green and which has no PR yet may be pushed. It is
+    // opt-in, because pushing is the one step that leaves the machine.
+    if flags.contains_key("deliver") {
+        let green = annex::read_all(&state)
+            .iter()
+            .filter(|annex| {
+                checks::report_path(&state, &annex.task)
+                    .exists()
+                    .then(|| std::fs::read_to_string(checks::report_path(&state, &annex.task)).ok())
+                    .flatten()
+                    .and_then(|text| serde_json::from_str::<checks::Report>(&text).ok())
+                    .map(|report| report.ok)
+                    .unwrap_or(false)
+            })
+            .map(|annex| annex.task.clone())
+            .collect::<Vec<String>>();
+        let gh_command = flags.get("gh").cloned().unwrap_or_else(|| "gh".to_string());
+        let merge = flags.contains_key("deliver-merge");
+        let base_ref = flags
+            .get("base-ref")
+            .cloned()
+            .or_else(|| plan.base_ref.clone())
+            .or_else(|| config.project.base_ref.clone())
+            .unwrap_or_else(|| "main".to_string());
+        for task in sched::deliverable(&annexes, &green) {
+            let Some(entry) = plan.task(&task) else { continue };
+            let worktree = crate::worktree::path_for(&state, &task);
+            if !worktree.exists() {
+                println!("skip {task} (no worktree to deliver)");
+                continue;
+            }
+            let title = entry.title.clone();
+            let body = format!("{}\n\nTask {task} from the plan.\n", entry.title);
+            match deliver::deliver(&state, &task, &worktree, &base_ref, &gh_command, &title, &body, merge) {
+                Ok(delivered) => println!("deliver {task} pr={} merged={}", delivered.pr, delivered.merged),
+                Err(err) => println!("FAIL deliver {task}: {err}"),
+            }
+        }
     }
 
     for task in &decision.waiting {
@@ -671,6 +749,21 @@ fn cmd_config(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_flag_does_not_swallow_the_option_after_it() {
+        let args: Vec<String> = ["--deliver", "--gh", "sh fake.sh", "--max-parallel", "2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let got = flags(&args);
+        assert_eq!(got["deliver"], "true");
+        assert_eq!(got["gh"], "sh fake.sh");
+        assert_eq!(got["max-parallel"], "2");
+        // A trailing bare flag is still a flag.
+        let tail: Vec<String> = ["--merge"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(flags(&tail)["merge"], "true");
+    }
 
     #[test]
     fn flags_take_both_spellings() {

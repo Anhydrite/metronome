@@ -212,6 +212,11 @@ purpose: the scheduler never re-burns the same turn.
   in flight, and the task reported neither `done`, `blocked`, `dead` nor a live
   `running`. It spawns `metronome/<task>` with `run` inside.
 - **wait** -- ready, but no free slot. Printed, so the wait is not a mystery.
+- **deliver** -- with `--deliver`, a task whose annex says `done`, whose checks
+  report is green and which carries no `pr` yet is pushed and opened as a pull
+  request (`--deliver-merge` merges it). It is opt-in: pushing is the one step that
+  leaves the machine. A task is never delivered twice, because the annex records
+  the URL.
 
 The backend is a template, never a hard-coded model:
 

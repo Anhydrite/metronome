@@ -28,12 +28,15 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Run a `gh`-shaped command through the shell, so `--gh "sh fake-gh.sh"` works
 /// and a project can point at its own wrapper.
-fn gh(command: &str, args: &[&str]) -> Result<String, String> {
+fn gh(command: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     let quoted: Vec<String> = args.iter().map(|arg| crate::tmux::shell_quote(arg)).collect();
     let line = format!("{command} {}", quoted.join(" "));
     let output = Command::new("sh")
         .arg("-c")
         .arg(&line)
+        // `gh` reads the repository it runs in: the task's worktree, never the
+        // directory the engine happened to be started from.
+        .current_dir(cwd)
         .output()
         .map_err(|err| format!("cannot run {command}: {err}"))?;
     if !output.status.success() {
@@ -43,6 +46,11 @@ fn gh(command: &str, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The directory `gh` must run in: the worktree itself.
+fn cwd_of(worktree: &Path) -> &Path {
+    worktree
 }
 
 #[derive(Debug)]
@@ -88,14 +96,14 @@ pub fn deliver(
     // 3. Push, then open the PR.
     let branch = crate::worktree::branch_for(task);
     git(worktree, &["push", "-q", "-u", "origin", &branch])?;
-    let pr = gh(gh_command, &["pr", "create", "--head", &branch, "--base", base_ref, "--title", title, "--body", body])?;
+    let pr = gh(gh_command, cwd_of(worktree), &["pr", "create", "--head", &branch, "--base", base_ref, "--title", title, "--body", body])?;
     if pr.is_empty() {
         return Err(format!("{gh_command} opened no PR for {branch}"));
     }
 
     let mut merged = false;
     if merge {
-        gh(gh_command, &["pr", "merge", &pr, "--squash", "--delete-branch"])?;
+        gh(gh_command, cwd_of(worktree), &["pr", "merge", &pr, "--squash", "--delete-branch"])?;
         merged = true;
     }
 

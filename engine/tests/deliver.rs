@@ -130,3 +130,98 @@ fn a_green_task_is_pushed_and_opened_as_a_pull_request() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The whole loop, through the supervisor: a tick starts the agent, the next
+/// tick delivers what is green. No model, no network, real git.
+#[test]
+fn a_tick_delivers_the_task_whose_turn_is_green() {
+    if Command::new("tmux").arg("-V").output().map(|out| out.status.success()).unwrap_or(false) == false {
+        eprintln!("skipping: no tmux on this host");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("metronome-loop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let origin = dir.join("origin.git");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for (args, cwd) in [
+        (vec!["init", "-q", "--bare", origin.to_str().unwrap()], dir.as_path()),
+        (vec!["init", "-q", "-b", "main"], repo.as_path()),
+        (vec!["remote", "add", "origin", origin.to_str().unwrap()], repo.as_path()),
+        (vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"], repo.as_path()),
+        (vec!["push", "-q", "-u", "origin", "main"], repo.as_path()),
+    ] {
+        let (ok, out) = run(Command::new("git").args(&args).current_dir(cwd));
+        assert!(ok, "git {args:?}: {out}");
+    }
+    let backend = dir.join("backend.sh");
+    std::fs::write(&backend, "#!/bin/sh\ncat > /dev/null\nprintf 'work\\n' > done.txt\n").unwrap();
+    let gh = dir.join("gh.sh");
+    let gh_log = dir.join("gh.log");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncase \"$1 $2\" in \"pr create\") echo https://github.com/o/r/pull/11 ;; esac\n",
+            gh_log.display()
+        ),
+    )
+    .unwrap();
+    let plan = dir.join("plan.json");
+    std::fs::write(
+        &plan,
+        r#"{"version":1,"base_ref":"main","epics":[],"tasks":[
+            {"id":"T-loop-0001","title":"write done.txt","files":["done.txt"],
+             "acceptance":["done.txt holds the work"],"checks":["grep -q work done.txt"],
+             "role":"implementer"}]}"#,
+    )
+    .unwrap();
+    let state = dir.join("state");
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-loop-0001"]).status();
+
+    let tick_args: Vec<String> = vec![
+        "tick".to_string(),
+        "--plan".to_string(), plan.display().to_string(),
+        "--state-dir".to_string(), state.display().to_string(),
+        "--repo".to_string(), repo.display().to_string(),
+        "--base-ref".to_string(), "main".to_string(),
+        "--max-parallel".to_string(), "1".to_string(),
+        "--command".to_string(), format!("sh {}", backend.display()),
+    ];
+    let (ok, out) = run(Command::new(binary()).args(&tick_args));
+    assert!(ok, "tick: {out}");
+    assert!(out.contains("start T-loop-0001"), "{out}");
+
+    let annex = state.join("agents").join("T-loop-0001.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(&annex).map(|text| text.contains("\"phase\": \"done\"")).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let text = std::fs::read_to_string(&annex).expect("annex");
+    assert!(text.contains("\"phase\": \"done\""), "{text}");
+
+    // The delivery pass: the same tick, told to push what is green.
+    let mut deliver_args = tick_args.clone();
+    deliver_args.push("--deliver".to_string());
+    deliver_args.push("--gh".to_string());
+    deliver_args.push(format!("sh {}", gh.display()));
+    let (ok, out) = run(Command::new(binary()).args(&deliver_args));
+    assert!(ok, "tick --deliver: {out}");
+    assert!(out.contains("deliver T-loop-0001 pr=https://github.com/o/r/pull/11"), "{out}");
+
+    let calls = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(calls.contains("pr create --head metronome/T-loop-0001 --base main"), "{calls}");
+    let annex = std::fs::read_to_string(&annex).unwrap();
+    assert!(annex.contains("https://github.com/o/r/pull/11"), "{annex}");
+
+    // And it does not deliver the same task twice.
+    let (ok, out) = run(Command::new(binary()).args(&deliver_args));
+    assert!(ok, "{out}");
+    assert!(!out.contains("deliver T-loop-0001"), "delivered twice: {out}");
+
+    let _ = Command::new("tmux").args(["kill-session", "-t", "metronome/T-loop-0001"]).status();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17,6 +17,7 @@ metronome plan check                 # is .metronome/plan.json sound?
 metronome board                      # where is every task? (text)
 metronome board --json               # the same, for a script
 metronome tick --max-parallel 2      # one drain pass: start, dead, wait
+metronome tick --deliver             # the same pass, plus push what is green
 metronome daemon --interval 15       # the loop, if you are not the loop
 metronome annex report --task T-… --phase blocked --progress "…"
 metronome config show                # where every setting comes from
@@ -42,7 +43,7 @@ metronome deliver --task T-… --repo PATH  # push the branch and open the PR
    re-run the check, and only then dispatch. A blocking finding means the dispatch
    would give an agent a sheet with no file to change, no acceptance, no check, an
    unknown dependency, or a dependency cycle.
-2. **To move work**, run `metronome tick`. It starts whatever is ready, marks dead
+2. **To move work**, run `metronome tick --deliver`. It starts whatever is ready, marks dead
    what lost its session, and prints what waits for a slot. Re-run it; do not sleep
    in a loop hoping time passes.
 3. **To answer "where are we"**, run `metronome board` (or `--json` when you need
