@@ -80,6 +80,13 @@ the turn without an explicit `--repo`. The base branch stays untouched until a
 merge. If a turn "succeeded" but the commit is `-`, nothing changed -- say so
 instead of inventing progress.
 
+## One branch, and nothing merged into it
+
+A turn owns its branch: the base plus its own commits. Do not merge, rebase onto or
+cherry-pick from another branch, even to reach a file you need -- say which file is
+missing instead. The engine parks the task `blocked` naming any merge above the
+base (`git log --merges base..HEAD`), and no checks can turn that back into `done`.
+
 ## A session parks; a message wakes it
 
 `tick` starts `metronome serve` in `metronome/<task>`: it runs one turn, then

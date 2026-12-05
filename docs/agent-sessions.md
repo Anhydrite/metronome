@@ -173,6 +173,18 @@ work tree, so a pass run from a checkout isolates the turn in
 worktree from, so it keeps running in place: refusing there would refuse every
 test.
 
+A task branch is one line of work: the base plus its own commits. A merge commit
+above the base means the turn pulled in work nobody declared, and the turn is
+parked `blocked` naming it -- before the file list, because the file list of a
+merge is long and says nothing about what was intended:
+
+```
+the task branch holds a merge the plan never declared: 1cc89ae Merge branch 'other' into metronome/T-1
+```
+
+"Descends from the base" would not catch it: merging a sibling branch keeps the
+base an ancestor. `git log --merges base..HEAD` is the honest question.
+
 Paths are made absolute before git sees them: git resolves a relative worktree
 path against its own working directory, so a relative `--state-dir` would put the
 tree *inside* the repository, where neither the reuse check nor the checks would

@@ -17,6 +17,32 @@ pub fn branch_for(task: &str) -> String {
     format!("metronome/{task}")
 }
 
+/// The merge commits between `base_ref` and the worktree's HEAD.
+///
+/// A task branch is the base plus its own commits, one line of work: a merge
+/// commit means the turn pulled in work the plan never declared, and the diff
+/// above it can only name that work after the fact. "Descends from the base" is
+/// not enough -- merging a sibling branch keeps the base an ancestor.
+pub fn merges_since(worktree: &Path, base_ref: &str) -> Result<Vec<String>, String> {
+    let range = format!("{base_ref}..HEAD");
+    let output = Command::new("git")
+        .args(["log", "--merges", "--format=%h %s", &range])
+        .current_dir(worktree)
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git log {range} failed: {} -- is {base_ref} readable here?",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
 /// Whether a directory is a git work tree root. A task runs in its own worktree
 /// when there is a repository to cut one from; a scratch directory has none, and
 /// pretending otherwise would refuse every test.
@@ -149,6 +175,48 @@ mod tests {
         let listed = registered(&repo);
         assert_eq!(listed.iter().filter(|path| canonical(path) == canonical(&first)).count(), 1);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_merged_branch_is_named_as_a_merge() {
+        let dir = std::env::temp_dir().join(format!("metronome-merges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        std::fs::write(dir.join("elsewhere.txt"), "not declared\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "work elsewhere"]);
+        git(&["checkout", "-q", "main"]);
+        git(&["checkout", "-q", "-b", "metronome/T-1"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git(&["commit", "-q", "-am", "the task's own work"]);
+
+        assert!(
+            merges_since(&dir, "main").expect("log").is_empty(),
+            "a task branch cut from the base has no merge"
+        );
+        git(&["merge", "-q", "--no-edit", "other"]);
+        let merges = merges_since(&dir, "main").expect("log");
+        assert_eq!(merges.len(), 1, "the merge is reported: {merges:?}");
+        assert!(merges[0].contains("Merge branch 'other'"), "the merge names its branch: {merges:?}");
+        assert!(
+            merges_since(&dir, "nowhere").is_err(),
+            "a base branch that cannot be read is an error, never a pass"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

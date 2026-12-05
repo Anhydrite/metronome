@@ -47,7 +47,12 @@ pub fn render_prompt(task: &Task, role: &str, message: &str) -> String {
     for line in &task.checks {
         out.push_str(&format!("- {line}\n"));
     }
-    out.push_str("\nCommit your work on the task's branch. Do not open a pull request.\n");
+    out.push_str(
+        "\nCommit your work on the task's branch. Do not open a pull request.\n\
+         Do not merge, rebase onto or cherry-pick from another branch: this turn owns\n\
+         one branch, cut from the base. If a file you need is not here, stop and say\n\
+         which one is missing instead of reaching for it.\n",
+    );
     if !message.trim().is_empty() {
         out.push_str(&format!("\nA human woke this session with:\n{}\n", message.trim()));
     }
@@ -205,8 +210,18 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
         annex::write(state_dir, &record)?;
         annex::set_tmux_options(&session, &record);
         let divergence = match &worktree {
-            Some(path) => match crate::converge::changed(path, base_ref) {
-                Ok(files) => crate::converge::compare(&files, task).reason(),
+            // A merge commit above the base means the turn pulled in work nobody
+            // declared. Say that before comparing files, because the file list
+            // of a merge is long and says nothing about what was intended.
+            Some(path) => match crate::worktree::merges_since(path, base_ref) {
+                Ok(merges) if !merges.is_empty() => Some(format!(
+                    "the task branch holds a merge the plan never declared: {}",
+                    merges.join(", ")
+                )),
+                Ok(_) => match crate::converge::changed(path, base_ref) {
+                    Ok(files) => crate::converge::compare(&files, task).reason(),
+                    Err(err) => Some(format!("convergence unreadable: {err}")),
+                },
                 Err(err) => Some(format!("convergence unreadable: {err}")),
             },
             None => None,
@@ -286,6 +301,8 @@ mod tests {
         assert!(prompt.contains("- the annex says done"));
         assert!(prompt.contains("Prove it by running:"), "{prompt}");
         assert!(prompt.contains("- true"), "{prompt}");
+        assert!(prompt.contains("Do not merge, rebase onto or cherry-pick"), "{prompt}");
+        assert!(prompt.contains("stop and say"), "the prompt says what to do instead: {prompt}");
     }
 
     #[test]
@@ -438,6 +455,51 @@ mod tests {
         let progress = outcome.annex.progress.unwrap_or_default();
         assert!(progress.contains("must not change but did: docs/agent-sessions.md"), "{progress}");
         assert!(outcome.checks.as_ref().expect("checks ran").ok, "the checks were green");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_turn_that_merges_another_branch_is_blocked_by_name() {
+        let (repo, state, task) = repo_named("merged");
+        // Another branch exists in the repository with a file nobody declared.
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["checkout", "-q", "-b", "elsewhere"]);
+        std::fs::write(repo.join("engine/not-declared.rs"), "// nobody asked\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "work elsewhere"]);
+        git(&["checkout", "-q", "main"]);
+
+        let outcome = run(Turn {
+            state_dir: &state,
+            task: &task,
+            role: "implementer",
+            // The turn's own file is right, its checks would be green: reaching
+            // for another branch is the only thing wrong, and it is named.
+            // The turn commits its own work first, then reaches for the other
+            // branch: a fast-forward would leave no merge to name, and the test
+            // is about the merge.
+            command: "sh -c 'echo changed >> engine/src/run.rs; git -c user.name=a -c user.email=a@a commit -qam work; git -c user.name=a -c user.email=a@a merge -q --no-edit elsewhere'",
+            model: None,
+            session: "metronome/T-20261202-abcd".to_string(),
+            cwd: state.to_str().unwrap(),
+            timeout_secs: 10,
+            message: "",
+            repo: Some(&repo),
+            base_ref: "main",
+        })
+        .expect("run");
+        assert_eq!(outcome.annex.phase, "blocked", "{:?}", outcome.annex.progress);
+        let progress = outcome.annex.progress.unwrap_or_default();
+        assert!(progress.contains("holds a merge the plan never declared"), "{progress}");
+        assert!(progress.contains("Merge branch 'elsewhere'"), "the merge is named: {progress}");
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
