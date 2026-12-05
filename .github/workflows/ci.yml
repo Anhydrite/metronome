@@ -28,6 +28,9 @@ jobs:
       - name: validate (schemas, roles, prompts, config, task contract, structure)
         run: bash scripts/validate.sh
 
+      - name: task-plan contract
+        run: bash tests/validate-plan.sh
+
       - name: validate refuses drift
         run: bash tests/validate.sh
 

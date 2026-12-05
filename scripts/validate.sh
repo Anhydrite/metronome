@@ -117,7 +117,7 @@ def ok(name):
 
 # 1. Schemas ---------------------------------------------------------------
 
-expected = ["config", "task", "event"]
+expected = ["config", "task", "event", "plan"]
 schemas = {}
 for name in expected:
     path = root / "schemas" / f"{name}.schema.json"

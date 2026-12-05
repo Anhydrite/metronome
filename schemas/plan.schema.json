@@ -1,0 +1,188 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Anhydrite/metronome/main/schemas/plan.schema.json",
+  "title": "Metronome task plan",
+  "description": "Task definitions and their organization for one run. This file is a read-only output for humans and contains definitions only: state.jsonl remains the authority for every live status and journal field.",
+  "type": "object",
+  "required": [
+    "version",
+    "intentions",
+    "tasks"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "description": "Version of the plan contract.",
+      "const": 1
+    },
+    "intentions": {
+      "type": "array",
+      "description": "The submitted intentions grouped by the epic branch that implements them.",
+      "items": {
+        "$ref": "#/definitions/intention"
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "description": "The task definitions, without runtime status or delivery state.",
+      "items": {
+        "$ref": "#/definitions/task"
+      }
+    }
+  },
+  "definitions": {
+    "intention": {
+      "type": "object",
+      "required": [
+        "id",
+        "origin",
+        "branch"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable identifier referenced by each task's intention field.",
+          "minLength": 1
+        },
+        "origin": {
+          "type": "string",
+          "description": "The user's original intention, preserved verbatim.",
+          "minLength": 1
+        },
+        "branch": {
+          "type": "string",
+          "description": "The epic branch that organizes this intention's tasks.",
+          "minLength": 1
+        }
+      }
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "id",
+        "intention",
+        "title",
+        "intent",
+        "files",
+        "may_change",
+        "unchanged_files",
+        "checks",
+        "acceptance",
+        "depends_on",
+        "questions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable task identifier, unique within this plan.",
+          "pattern": "^T-[0-9]{8}-[a-z0-9]{4}$",
+          "examples": [
+            "T-20261205-0007"
+          ]
+        },
+        "intention": {
+          "type": "string",
+          "description": "Identifier of the intention this task belongs to.",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "One non-empty line a human can scan.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "intent": {
+          "type": "string",
+          "description": "The detailed definition of this unit of work."
+        },
+        "files": {
+          "type": "array",
+          "description": "Files the task must change. The validator requires at least one.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "may_change": {
+          "type": "array",
+          "description": "Files the task may change as a declared repercussion. A path belongs to at most one of the three file lists.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unchanged_files": {
+          "type": "array",
+          "description": "Files the task touches conceptually but must not modify. A path belongs to at most one of the three file lists.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "checks": {
+          "type": "array",
+          "description": "Commands that prove the task is done. The validator requires at least one.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "acceptance": {
+          "type": "array",
+          "description": "Observable outcomes that prove the task is done.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "description": "Identifiers of tasks in this plan that must finish before this task starts.",
+          "items": {
+            "type": "string",
+            "pattern": "^T-[0-9]{8}-[a-z0-9]{4}$"
+          }
+        },
+        "questions": {
+          "type": "array",
+          "description": "Questions raised during qualification, including any binding answers.",
+          "items": {
+            "$ref": "#/definitions/question"
+          }
+        }
+      }
+    },
+    "question": {
+      "type": "object",
+      "required": [
+        "id",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "answer": {
+          "type": "string"
+        },
+        "asked_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "answered_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}
