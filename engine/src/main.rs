@@ -49,6 +49,9 @@ fn usage(code: i32) -> ! {
                  [--command TEMPLATE] [--dry-run] [--deliver] [--deliver-merge]
                  [--repo DIR] [--base-ref BRANCH] [--gh CMD]
   metronome daemon [--interval SECS] (same options as tick)
+  metronome dispatch \"ONE SENTENCE\" [--repo DIR] [--plan PATH] [--state-dir DIR]
+                     [--command TEMPLATE] [--max-parallel N] [--dry-run]
+                     (one sentence -> one sheet -> one tick: never edit by hand)
   metronome prompt --task ID [--role R] [--message TEXT] [--cwd DIR] [--plan PATH]
   metronome init [--cwd DIR] [--base-ref BRANCH] [--force]
   metronome doctor [--cwd DIR] [--plan PATH] [--maki-dir DIR] [--vibe-dir DIR]
@@ -129,6 +132,13 @@ fn plan_path(flags: &BTreeMap<String, String>) -> PathBuf {
 }
 
 fn main() {
+    // A CLI prints into pipes: `metronome board | head`, `| grep -q`, `| less`
+    // that quits early. Rust ignores SIGPIPE, so the first write after the reader
+    // leaves panics with `Broken pipe`; restoring the default makes the process
+    // die quietly, which is what every other shell tool does.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--help` anywhere is a question, not a command: answer it and stop.
     if args.iter().any(|arg| arg == "--help" || arg == "-h") || args.first().map(String::as_str) == Some("help") {
@@ -144,6 +154,7 @@ fn main() {
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
         Some("prompt") => cmd_prompt(&args[1..]),
+        Some("dispatch") => cmd_dispatch(&args[1..]),
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some("checks") => cmd_checks(&args[1..]),
@@ -988,6 +999,235 @@ fn cmd_deploy(args: &[String]) -> i32 {
     }
     println!("deploy {task_id} {}", if status { "ok" } else { "FAIL" });
     if status { 0 } else { 1 }
+}
+
+/// One model turn, with the prompt on stdin and everything it prints captured.
+/// Used where the answer *is* the product: a sheet, a verdict, a diagnosis.
+fn ask_backend(command: &str, cwd: &Path, prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot run `{command}`: {err}"))?;
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| "the backend has no stdin".to_string())?
+        .write_all(prompt.as_bytes())
+        .map_err(|err| format!("cannot write the prompt: {err}"))?;
+    let out = child.wait_with_output().map_err(|err| format!("the backend died: {err}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(text)
+}
+
+/// The prompt that turns one sentence into one sheet. It names the repository,
+/// the five fields, and the rule that a decision the model cannot take is a
+/// question -- never an invented file.
+fn dispatch_prompt(intention: &str, repo: &str) -> String {
+    format!(
+        "You are the qualifier. Turn one intention into exactly one task sheet for the\n\
+         repository at {repo}.\n\n\
+         The intention, in the human's words:\n{intention}\n\n\
+         Read the repository (README, the test command, the layout) before answering.\n\
+         Reply with ONE JSON object and nothing else:\n\
+         {{\"title\": \"...\", \"files\": [\"path/that/must/change\"], \"acceptance\": [\"what a human\n\
+         would accept, one line each\"], \"checks\": [\"the command that proves it\"]}}\n\n\
+         Rules: files must be real paths in this repository that this change must\n\
+         modify; a task with no file to change is not a task. checks must be a\n\
+         command that fails before the change and passes after. If the intention is\n\
+         an operation on a running system rather than a change to the code, reply\n\
+         {{\"title\": \"...\", \"kind\": \"ops\", \"acceptance\": [...], \"command\": \"...\"}}\n\
+         instead. If you cannot decide, reply {{\"question\": \"...\"}} and nothing else.\n"
+    )
+}
+
+/// The last JSON object in a transcript that looks like a sheet. A model wraps
+/// its answer in prose often enough that reading only the whole text would fail
+/// on a correct answer.
+fn extract_sheet(text: &str) -> Result<serde_json::Value, String> {
+    let bytes: Vec<char> = text.chars().collect();
+    let mut candidates: Vec<String> = Vec::new();
+    for start in 0..bytes.len() {
+        if bytes[start] != '{' {
+            continue;
+        }
+        let mut depth = 0i32;
+        for end in start..bytes.len() {
+            match bytes[end] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        candidates.push(bytes[start..=end].iter().collect());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for candidate in candidates.iter().rev() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
+            if value.get("question").is_some() {
+                return Ok(value);
+            }
+            let has_files = value.get("files").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            let is_ops = value.get("kind").and_then(|v| v.as_str()) == Some("ops");
+            if value.get("title").is_some() && (has_files || is_ops) {
+                return Ok(value);
+            }
+        }
+    }
+    Err("the backend answered with no sheet: nothing with a title and files (or an ops command)".to_string())
+}
+
+/// `T-YYYYMMDD-xxxx`, the identifier the plan schema demands.
+fn next_task_id(epoch: u64, salt: u64) -> String {
+    // Days since the epoch, then the civil date: no dependency, no clock skew.
+    let days = (epoch / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut n = salt;
+    let mut suffix = String::new();
+    for _ in 0..4 {
+        suffix.push(alphabet[(n % alphabet.len() as u64) as usize] as char);
+        n /= alphabet.len() as u64;
+    }
+    format!("T-{year:04}{m:02}{d:02}-{suffix}")
+}
+
+/// `metronome dispatch "<one sentence>"`: the whole gesture, in one call.
+///
+/// A session that has to hand-edit a file to answer a sentence will hand-edit the
+/// file. This gives it the honest alternative: one command that turns the
+/// sentence into a sheet, checks the plan and starts the agent.
+fn cmd_dispatch(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let repo = flags.get("repo").cloned().unwrap_or_else(|| cwd.clone());
+    // The sentence comes right after the subcommand: `metronome dispatch "add a
+    // label" --repo .`. Looking for "the first non-flag anywhere" would swallow a
+    // flag's value and dispatch a path as if it were the request.
+    let intention = flags
+        .get("intention")
+        .cloned()
+        .or_else(|| args.first().filter(|arg| !arg.starts_with("--")).cloned());
+    let Some(intention) = intention else {
+        eprintln!("FAIL dispatch needs the sentence: metronome dispatch \"add a label\"");
+        return 2;
+    };
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let config = config::load(&config::path_for(flags.get("config"), &repo))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let command = flags
+        .get("command")
+        .cloned()
+        .or_else(|| config.engine.backend.clone())
+        .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let prompt = dispatch_prompt(&intention, &repo);
+    let answer = match ask_backend(&command, Path::new(&cwd), &prompt) {
+        Ok(answer) => answer,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let sheet = match extract_sheet(&answer) {
+        Ok(sheet) => sheet,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    if let Some(question) = sheet.get("question").and_then(|value| value.as_str()) {
+        // The qualifier could not decide: that is a question for the human, not a
+        // sheet invented on their behalf.
+        println!("dispatch blocked: {question}");
+        return 0;
+    }
+    let mut plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 + d.as_secs())
+        .unwrap_or(0);
+    let mut task = sheet.clone();
+    if task.get("id").is_none() {
+        task["id"] = serde_json::Value::String(next_task_id(annex::now(), salt));
+    }
+    let id = task["id"].as_str().unwrap_or_default().to_string();
+    match serde_json::from_value::<plan::Task>(task) {
+        Ok(task) => plan.tasks.push(task),
+        Err(err) => {
+            eprintln!("FAIL the sheet is not a task: {err}");
+            return 1;
+        }
+    }
+    let text = match serde_json::to_string_pretty(&plan) {
+        Ok(text) => text + "\n",
+        Err(err) => {
+            eprintln!("FAIL cannot write the plan: {err}");
+            return 1;
+        }
+    };
+    if let Err(err) = std::fs::write(&path, &text) {
+        eprintln!("FAIL {err}");
+        return 1;
+    }
+    // The plan is the contract: a sheet that plan check refuses is rolled back
+    // rather than dispatched, because an agent given a broken sheet is worse off
+    // than a human told what is missing.
+    let findings: Vec<String> = plan.validate().iter().filter(|f| f.blocking()).map(|f| f.render()).collect();
+    if !findings.is_empty() {
+        let _ = std::fs::write(&path, before);
+        for finding in findings {
+            eprintln!("{finding}");
+        }
+        eprintln!("FAIL the sheet for {id} was refused and rolled back");
+        return 1;
+    }
+    println!("dispatch {id} queued in {}", path.display());
+    let mut tick_args: Vec<String> = vec![
+        "--plan".to_string(),
+        path.display().to_string(),
+        "--state-dir".to_string(),
+        state.display().to_string(),
+        "--repo".to_string(),
+        repo.clone(),
+    ];
+    if let Some(parallel) = flags.get("max-parallel") {
+        tick_args.extend(["--max-parallel".to_string(), parallel.clone()]);
+    }
+    if flags.contains_key("dry-run") {
+        tick_args.push("--dry-run".to_string());
+    }
+    cmd_tick(&tick_args)
 }
 
 fn cmd_prompt(args: &[String]) -> i32 {

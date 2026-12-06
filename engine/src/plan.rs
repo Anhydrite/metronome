@@ -12,11 +12,12 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Plan {
     #[serde(default = "one")]
     pub version: u32,
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
     #[serde(default)]
     pub epics: Vec<Epic>,
@@ -27,21 +28,23 @@ fn one() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Epic {
     pub id: String,
     #[allow(dead_code)]
     pub title: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[derive(Default)]
 pub struct Task {
     pub id: String,
     pub title: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub epic: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -61,19 +64,23 @@ pub struct Task {
     // plan spans several bases, the scheduler when it picks a role.
     #[serde(default)]
     #[allow(dead_code)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// `code` (the default) changes a tracked tree and ends in a branch to review
     /// and merge. `ops` acts on a running system: nothing to diff, nothing to
     /// merge -- the operation itself is the work, and its output is the proof.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// For an `ops` task: the command that performs the operation and prints what
     /// happened. It replaces both `files` and `checks`, because there is no tree
     /// to change and no suite to run.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
 

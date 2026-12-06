@@ -291,6 +291,58 @@ done
   || fail "the board does not mark an ops row"
 ok ops-one-shot
 
+# One sentence in, one sheet out, one tick: the gesture a session must prefer to
+# hand-editing. A qualifier that cannot decide asks a question instead of
+# inventing a file, and a sheet the plan refuses is rolled back, never dispatched.
+DISP="$TMP/dispatch"
+mkdir -p "$DISP/.metronome"
+git -C "$DISP" init -q -b main
+printf 'a\n' > "$DISP/a.txt"
+git -C "$DISP" -c user.name=t -c user.email=t@t add -A
+git -C "$DISP" -c user.name=t -c user.email=t@t commit -q -m base
+printf '{"version":1,"base_ref":"main","tasks":[]}\n' > "$DISP/.metronome/plan.json"
+cat > "$DISP/sheet.sh" <<'SH'
+#!/bin/sh
+echo 'thinking about it, here is my answer:'
+echo '{"title":"label a.txt","files":["a.txt"],"acceptance":["a.txt carries the label"],"checks":["grep -q label a.txt"]}'
+SH
+cat > "$DISP/ask.sh" <<'SH'
+#!/bin/sh
+echo '{"question":"which label: short or long?"}'
+SH
+cat > "$DISP/blank.sh" <<'SH'
+#!/bin/sh
+echo '{"title":"nothing to change","files":[],"acceptance":["x"],"checks":["true"]}'
+SH
+chmod +x "$DISP/sheet.sh" "$DISP/ask.sh" "$DISP/blank.sh"
+# Captured, not piped: the engine prints twice (the sheet, then the tick), and
+# `pipefail` would report the SIGPIPE of `grep -q` leaving early as a failure.
+DISPATCH_OUT="$("$BIN" dispatch "label a.txt" --repo "$DISP" --plan "$DISP/.metronome/plan.json" \
+  --state-dir "$TMP/state-dispatch" --command "sh $DISP/sheet.sh" --dry-run 2>&1)" \
+  || fail "dispatch refused a sound sentence: $DISPATCH_OUT"
+printf '%s' "$DISPATCH_OUT" | grep -q 'dispatch T-' \
+  || fail "dispatch did not turn a sentence into a sheet: $DISPATCH_OUT"
+python3 - "$DISP/.metronome/plan.json" <<'PY' || fail "the sheet dispatch wrote is not a task with a valid id"
+import json, re, sys
+plan = json.load(open(sys.argv[1]))
+task = plan["tasks"][0]
+assert re.fullmatch(r"T-[0-9]{8}-[a-z0-9]{4}", task["id"]), task
+assert task["files"] == ["a.txt"], task
+assert task["acceptance"] and task["checks"], task
+PY
+"$BIN" dispatch "label a.txt" --repo "$DISP" --plan "$DISP/.metronome/plan.json" \
+  --state-dir "$TMP/state-dispatch" --command "sh $DISP/blank.sh" --dry-run >/dev/null 2>&1 \
+  && fail "a sheet with no file to change was dispatched"
+python3 - "$DISP/.metronome/plan.json" <<'PY' || fail "a refused sheet was not rolled back"
+import json, sys
+assert len(json.load(open(sys.argv[1]))["tasks"]) == 1, "the refused sheet stayed in the plan"
+PY
+ASK_OUT="$("$BIN" dispatch "label a.txt" --repo "$DISP" --plan "$DISP/.metronome/plan.json" \
+  --state-dir "$TMP/state-dispatch" --command "sh $DISP/ask.sh" --dry-run 2>&1 || true)"
+printf '%s' "$ASK_OUT" | grep -q 'dispatch blocked: which label' \
+  || fail "a qualifier's question was not reported as one: $ASK_OUT"
+ok dispatch-one-sentence
+
 # A per-project state directory reaches the CLI by environment too: the engine
 # exports it for the agents it starts, and an agent that calls `metronome ask`
 # without flags must write where its own pipeline reads.
