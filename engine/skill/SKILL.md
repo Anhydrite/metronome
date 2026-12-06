@@ -43,6 +43,26 @@ never overwriting without `--force`); `metronome doctor` then names every gap th
 would stop a session -- no tmux, no plan, a backend missing from PATH, no skill --
 and its exit code is the verdict. It writes nothing.
 
+## Dispatching what a human asked for
+
+A human states intentions; you turn them into sheets and run the pipeline. One
+intention is one task, and two tasks must not declare the same file -- that is
+what keeps the merges conflict-free.
+
+1. Write `.metronome/plan.json`: one task per change, each with the files it will
+   touch, what done means, and a check that proves it (a `grep`, a `test -f`, the
+   real suite).
+2. `metronome plan check` -- a blocking finding is answered by editing the sheet,
+   never by dispatching anyway.
+3. `metronome tick --max-parallel 4 --deliver-merge --gh <cmd>` -- starts, waits
+   for checks and review, pushes, opens and merges. Repeat it; it never sleeps.
+4. `metronome deploy --task T-...` per task -- the repository's `[deploy]` command
+   on the merged base, then `metronome board` to show `[review: pass]` and
+   `[deploy: ok]` for every row.
+
+Report what the board says, not what you hoped: `queued`, `blocked` and `dead` are
+answers, and a task with a question is `blocked` until a human answers it.
+
 ## What to do, in order
 
 0. **Before anything**, run `metronome config show`. It prints each setting with
