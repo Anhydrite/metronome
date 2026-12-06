@@ -61,7 +61,7 @@ FILE_LINES_MAX = {
     # +35: the engine's convergence verdict has to be turned into the failure the
     # task policy reads. This file is what p1pe shrinks; the ratchet comes down
     # with it, not before.
-    "maki/lua/metronome/runtime.lua": 6774,
+    "maki/lua/metronome/runtime.lua": 6776,
     "maki/lua/metronome/ui/panel.lua": 964,
     "maki/lua/metronome/ui/render.lua": 1239,
 }

@@ -81,7 +81,7 @@ local RUNS = maki.fs.joinpath(STATE_ROOT, "runs")
 
 local state = load_module("state")
 local git = load_module("git")
-local implement = load_module("implement")
+local implement = load_module("engine")
 local merge = load_module("merge")
 local checks = make_checks()
 local config = load_module("config")

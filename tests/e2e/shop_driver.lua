@@ -21,7 +21,7 @@ local config = load_module("config")
 local qualify = load_module("qualify")
 local analyze = load_module("analyze")
 local pipeline = load_module("pipeline")
-local implement = load_module("implement")
+local implement = load_module("engine")
 local engine = load_module("engine")
 
 -- The Lua checks module is gone. The shop driver runs the declared commands

@@ -25,7 +25,6 @@ local qualify = load_module("qualify")
 local questions = load_module("questions")
 local analyze = load_module("analyze")
 local pipeline = load_module("pipeline")
-local implement = load_module("implement")
 local engine = load_module("engine")
 
 -- The checks are the engine's now: this bridge runs the task's declared checks
@@ -240,21 +239,17 @@ end
 local impl, worktree, branch = nil, nil, nil
 if main_id then
   local task = state.load(STATE_ROOT).tasks[main_id]
-  impl = implement.run({
+  impl = engine.run({
     task = task,
     repo = REPO,
     state = state,
     root = STATE_ROOT,
     git = git,
-    worktree_root = WORKTREES,
+    worktree_root = maki.fs.joinpath(STATE_ROOT, "worktrees"),
     tasks_dir = TASKS_DIR,
     remote = "origin",
     base_ref = "main",
-    runner = function(request)
-      local wt = maki.fs.joinpath(WORKTREES, request.task_id)
-      write(maki.fs.joinpath(wt, "app.txt"), "hello from metronome\n")
-      return { ok = true, text = "wrote app.txt" }
-    end,
+    binary = maki.uv.os_getenv("E2E_ENGINE") or nil,
     session_opts = SESSION,
     state_root = RUNS,
     ctx = "e2e",

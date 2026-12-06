@@ -113,6 +113,37 @@ cat >"$E2E_DIR/bin/metronome" <<'ENGINE'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"${E2E_ENGINE_LOG:?}"
+if [[ "${1:-} ${2:-}" == "run --task" ]]; then
+  shift
+  task=""; state=""; repo=""; base="main"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --task) task="$2"; shift 2 ;;
+      --state-dir) state="$2"; shift 2 ;;
+      --repo) repo="$2"; shift 2 ;;
+      --base-ref) base="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  wt="$state/worktrees/$task"
+  branch="metronome/$task"
+  mkdir -p "$state/worktrees"
+  if [[ ! -d "$wt" ]]; then
+    if git -C "$repo" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+      git -C "$repo" worktree add "$wt" "$branch" >/dev/null
+    else
+      git -C "$repo" worktree add -b "$branch" "$wt" "origin/$base" >/dev/null
+    fi
+  fi
+  printf 'hello from metronome\n' >"$wt/app.txt"
+  git -C "$wt" -c user.name=E2E -c user.email=e2e@example.com add -A
+  if ! git -C "$wt" -c user.name=E2E -c user.email=e2e@example.com diff --cached --quiet; then
+    git -C "$wt" -c user.name=E2E -c user.email=e2e@example.com commit -qm "feat: app"
+  fi
+  sha="$(git -C "$wt" rev-parse HEAD)"
+  printf '%s done tokens=0 log=- checks=green commit=%s worktree=%s\n' "$task" "$sha" "$wt"
+  exit 0
+fi
 if [[ "${1:-} ${2:-}" == "converge check" ]]; then
   printf 'converged changed=1 missing=0 unexpected=0 unchanged=0 optional=0\n'
   exit 0

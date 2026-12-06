@@ -293,6 +293,318 @@ function M.checks_run(task, opts)
   return decoded
 end
 
+-- Names and paths -----------------------------------------------------------
+
+-- The worktree is the engine's convention, not a second one: `<state>/worktrees
+-- /<task>` on `metronome/<task>`. This only names the path; the engine binary
+-- is what creates, reuses and commits it.
+function M.worktree_path(root, task_id, opts)
+  opts = opts or {}
+  local base = opts.worktree_root or maki.fs.joinpath(root, "worktrees")
+  return maki.fs.joinpath(base, tostring(task_id))
+end
+
+local ACCENTS = {
+  ["à"] = "a", ["â"] = "a", ["ä"] = "a", ["á"] = "a", ["ã"] = "a", ["å"] = "a",
+  ["ç"] = "c",
+  ["é"] = "e", ["è"] = "e", ["ê"] = "e", ["ë"] = "e",
+  ["î"] = "i", ["ï"] = "i", ["í"] = "i",
+  ["ô"] = "o", ["ö"] = "o", ["ó"] = "o", ["õ"] = "o",
+  ["ù"] = "u", ["û"] = "u", ["ü"] = "u", ["ú"] = "u",
+  ["ÿ"] = "y", ["ñ"] = "n", ["œ"] = "oe", ["æ"] = "ae",
+}
+
+-- A readable slug for an epic branch name. The feature, not the ticket number.
+function M.slug(text, max_len)
+  local s = tostring(text or ""):lower()
+  for from, to in pairs(ACCENTS) do
+    s = s:gsub(from, to)
+  end
+  s = s:gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  local limit = tonumber(max_len) or 48
+  if #s > limit then
+    s = s:sub(1, limit):gsub("%-+$", "")
+  end
+  return s
+end
+
+function M.branch_for(task_id, opts)
+  opts = opts or {}
+  local prefix = opts.branch_prefix or "metronome/"
+  local slug = M.slug(opts.title)
+  if slug == "" then
+    return prefix .. tostring(task_id)
+  end
+  local short = tostring(task_id):match("([0-9a-fA-F]+)$")
+  if short then
+    slug = slug .. "-" .. short
+  end
+  return prefix .. slug
+end
+
+-- Implementation turn -------------------------------------------------------
+
+-- The engine cuts or reuses the task's worktree, runs the configured backend,
+-- commits what changed, and records the annex. The plugin forwards the task,
+-- the repo and the base; it never touches the worktree itself.
+--
+-- The prompt is the engine's, rendered from a one-task plan built here from the
+-- sheet. Feedback and conflict facts are folded into that plan's acceptance so
+-- the model still reads the work list it must satisfy.
+local function is_string_list(value)
+  return type(value) == "table" and #value > 0
+end
+
+local function plan_task(task, base, opts)
+  local acceptance = {}
+  for _, line in ipairs(is_string_list(task.acceptance) and task.acceptance or {}) do
+    if type(line) == "string" and line:match("%S") then
+      acceptance[#acceptance + 1] = line
+    end
+  end
+  for _, finding in ipairs(type(opts.feedback) == "table" and opts.feedback or {}) do
+    if type(finding) == "table" then
+      local where = tostring(finding.path or "")
+      if type(finding.line) == "number" then
+        where = where .. ":" .. tostring(finding.line)
+      end
+      acceptance[#acceptance + 1] = string.format(
+        "review feedback [%s] %s%s",
+        tostring(finding.severity or "finding"),
+        where ~= "" and (where .. " — ") or "",
+        tostring(finding.message or ""))
+    end
+  end
+  local conflict = type(opts.conflict) == "table" and opts.conflict or nil
+  if conflict and next(conflict) ~= nil then
+    local files = type(conflict.files) == "table" and conflict.files or {}
+    acceptance[#acceptance + 1] = "resolve the rebase conflict, keep the intent of both sides, in: "
+      .. (#files > 0 and table.concat(files, ", ") or "the conflicted files")
+    if type(conflict.base_sha) == "string" and conflict.base_sha ~= "" then
+      acceptance[#acceptance + 1] = "the fresh base is " .. conflict.base_sha
+    end
+    if type(conflict.command) == "string" and conflict.command ~= "" then
+      acceptance[#acceptance + 1] = "the conflicting command was `" .. conflict.command .. "`"
+    end
+  end
+  if #acceptance == 0 then
+    acceptance[1] = "the turn commits the work the sheet declares"
+  end
+  local out = {
+    id = tostring(task.id),
+    title = tostring(task.title or task.id),
+    files = is_string_list(task.files) and task.files or {},
+    may_change = is_string_list(task.may_change) and task.may_change or {},
+    unchanged_files = is_string_list(task.unchanged_files) and task.unchanged_files or {},
+    acceptance = acceptance,
+    checks = is_string_list(task.checks) and task.checks or {},
+    base_ref = base,
+    role = "implementer",
+  }
+  return out
+end
+
+local function write_plan(root, task, base, opts)
+  local dir = maki.fs.joinpath(root, "plans")
+  maki.fs.mkdir(dir, { parents = true })
+  local path = maki.fs.joinpath(dir, tostring(task.id) .. ".json")
+  local text, err = maki.json.encode({
+    version = 1,
+    base_ref = base,
+    epics = {},
+    tasks = { plan_task(task, base, opts) },
+  })
+  if type(text) ~= "string" then
+    return nil, "cannot encode the run plan: " .. tostring(err)
+  end
+  local written, werr = maki.fs.write(path, text)
+  if not written then
+    return nil, "cannot write the run plan at " .. path .. ": " .. tostring(werr)
+  end
+  return path
+end
+
+local function checkpoint(root, task_id, sha, state)
+  if type(state) ~= "table" or type(state.load) ~= "function"
+    or type(state.set_fields) ~= "function" or not is_non_empty(sha) then
+    return
+  end
+  local loaded = state.load(root)
+  local task = loaded and loaded.tasks and loaded.tasks[task_id]
+  local list = type(task) == "table" and type(task.checkpoints) == "table" and task.checkpoints or {}
+  if list[#list] == sha then
+    return
+  end
+  local copy = {}
+  for i, value in ipairs(list) do
+    copy[i] = value
+  end
+  copy[#copy + 1] = sha
+  pcall(state.set_fields, root, task_id, { checkpoints = copy })
+end
+
+local function parse_outcome(stdout)
+  local commit, worktree
+  for line in tostring(stdout or ""):gmatch("[^\n]+") do
+    local value = line:match(" commit=(%S+)")
+    if value then
+      commit = value
+    end
+    value = line:match(" worktree=(%S+)")
+    if value then
+      worktree = value
+    end
+  end
+  return commit, worktree
+end
+
+-- `M.run` keeps the shape the runtime already speaks: `{ ok, ctx, sha, ... }`.
+-- A failure is a table, never an exception, so a dead binary is reported by
+-- name instead of crashing the pipeline.
+local function run_impl(opts)
+  opts = type(opts) == "table" and opts or {}
+  local task = opts.task
+  local root = opts.root or opts.state_dir
+  if type(task) ~= "table" or not is_non_empty(task.id) then
+    return { ok = false, error = "run needs a task with an id" }
+  end
+  if not is_non_empty(opts.repo) then
+    return { ok = false, error = "run needs a repo" }
+  end
+  if not is_non_empty(root) then
+    return { ok = false, error = "run needs a state root" }
+  end
+  local task_id = tostring(task.id)
+  local base = opts.base_ref
+  if not is_non_empty(base) then
+    base = task.base_ref
+  end
+  if not is_non_empty(base) then
+    base = opts.default_base or "main"
+  end
+  local worktree = M.worktree_path(root, task_id, opts)
+  local existed = maki.fs.metadata(worktree) ~= nil
+  local branch = existed and is_non_empty(task.branch) and task.branch or ("metronome/" .. task_id)
+
+  -- Record the starting point before the model writes anything: a red check
+  -- rolls back to it. Resolving the fresh base is a read; the engine keeps the
+  -- tree.
+  local checkpoint_sha
+  if type(opts.git) == "table" and type(opts.git.rev_parse) == "function" then
+    checkpoint_sha = opts.git.rev_parse(opts.repo, "origin/" .. base)
+  end
+  if not is_non_empty(checkpoint_sha) and existed
+    and type(opts.git) == "table" and type(opts.git.head_sha) == "function" then
+    checkpoint_sha = opts.git.head_sha(worktree)
+  end
+
+  local state = opts.state
+  if type(state) == "table" and type(state.load) == "function"
+    and type(state.transition) == "function" then
+    local loaded = state.load(root)
+    local current = loaded and loaded.tasks and loaded.tasks[task_id]
+    if type(current) ~= "table" then
+      return { ok = false, error = "unknown task: " .. task_id }
+    end
+    if type(state.can_transition) == "function"
+      and not state.can_transition(current.status, "running") then
+      return { ok = false, error = string.format(
+        "cannot start %s: %s cannot move to running", task_id, tostring(current.status)) }
+    end
+    local moved, terr = state.transition(root, task_id, "running", { phase = "implement" })
+    if not moved then
+      return { ok = false, error = terr }
+    end
+    if type(state.set_fields) == "function" then
+      pcall(state.set_fields, root, task_id, {
+        branch = branch,
+        worktree = worktree,
+        base_ref = base,
+      })
+    end
+    checkpoint(root, task_id, checkpoint_sha, state)
+  end
+
+  local plan, plan_err = write_plan(root, task, base, opts)
+  if not plan then
+    return { ok = false, error = plan_err }
+  end
+
+  local argv = {
+    M.binary(opts), "run",
+    "--task", task_id,
+    "--plan", plan,
+    "--state-dir", root,
+    "--repo", opts.repo,
+    "--base-ref", base,
+  }
+  if is_non_empty(opts.config) then
+    argv[#argv + 1] = "--config"
+    argv[#argv + 1] = opts.config
+  end
+  if is_non_empty(opts.command) then
+    argv[#argv + 1] = "--command"
+    argv[#argv + 1] = opts.command
+  end
+  local session_opts = type(opts.session_opts) == "table" and opts.session_opts or {}
+  if is_non_empty(session_opts.model_spec) then
+    argv[#argv + 1] = "--model"
+    argv[#argv + 1] = session_opts.model_spec
+  end
+  if tonumber(opts.deadline_secs) then
+    argv[#argv + 1] = "--timeout-secs"
+    argv[#argv + 1] = tostring(math.floor(tonumber(opts.deadline_secs)))
+  end
+
+  local timeout_ms = tonumber(opts.timeout_ms)
+    or ((tonumber(opts.deadline_secs) or 600) * 1000)
+  local result, err = run(argv, { cwd = opts.repo, timeout_ms = timeout_ms })
+  if not result then
+    return { ok = false, error = err }
+  end
+  if not result.ok then
+    return { ok = false, error = refusal("run", result) }
+  end
+
+  local commit, reported_worktree = parse_outcome(result.stdout)
+  local actual_worktree = is_non_empty(reported_worktree) and reported_worktree ~= "-"
+    and reported_worktree or worktree
+  local sha = is_non_empty(commit) and commit ~= "-" and commit or nil
+  local no_changes = not is_non_empty(commit) or commit == "-"
+  if not sha and type(opts.git) == "table" and type(opts.git.head_sha) == "function" then
+    sha = opts.git.head_sha(actual_worktree)
+  end
+
+  local annex = M.annex(task_id, { state_dir = root })
+  if type(annex) == "table" and annex.phase == "blocked" and is_non_empty(annex.failure) then
+    return {
+      ok = false,
+      error = is_non_empty(annex.progress) and annex.progress or "the turn failed",
+      annex = annex,
+      ctx = { task_id = task_id, worktree = actual_worktree, branch = branch, base_ref = base },
+    }
+  end
+
+  return {
+    ok = true,
+    ctx = { task_id = task_id, worktree = actual_worktree, branch = branch, base_ref = base },
+    sha = sha,
+    no_changes = no_changes,
+    annex = annex,
+    stdout = result.stdout,
+  }
+end
+
+-- A turn is a long chain of calls; the contract is a result table, so an
+-- unexpected raise becomes a named failure instead of a crash.
+function M.run(opts)
+  local called, result = pcall(run_impl, opts)
+  if not called then
+    return { ok = false, error = tostring(result) }
+  end
+  return result
+end
+
 -- Where every setting comes from, as the engine prints it: one `key = value
 -- (source)` per line, decoded so the plugin can show the file it read.
 function M.config(opts)

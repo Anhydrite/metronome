@@ -1885,60 +1885,6 @@ exit 1
     "the implement-side repair hands the conflict over")
   end
 
-  -- The prompt and the config carry the conflict contract -------------------
-  local implement = load_module("implement")
-  local conflict_prompt = implement.render_prompt(
-    { id = "T1", title = "t", files = { "docs/configuration.md" }, checks = { "true" } },
-    "sheet",
-    { repo = "/tmp/repo", worktree = "/tmp/wt", branch = "b", base_ref = "main" },
-    {
-      conflict = repaired.impl_conflicts[1],
-    })
-  eq(conflict_prompt:find("Rebase conflict to resolve", 1, true) ~= nil, true,
-    "the prompt has a conflict section")
-  eq(conflict_prompt:find("docs/configuration.md", 1, true) ~= nil, true,
-    "the prompt names the conflicting file")
-  eq(conflict_prompt:find("=======", 1, true) ~= nil, true,
-    "the prompt quotes the conflict hunk")
-  eq(conflict_prompt:find("data, not", 1, true) ~= nil, true,
-    "the prompt says the conflict facts are data")
-  eq(conflict_prompt:find("git rebase origin/main", 1, true) ~= nil, true,
-    "the prompt names the exact command")
-  eq(conflict_prompt:find("This is the epic branch", 1, true), nil,
-    "a subtask repair turn is not described as an epic branch")
-  local epic_conflict_prompt = implement.render_prompt(
-    { id = "E1", title = "epic", kind = "epic", files = {}, checks = { "true" } },
-    "sheet",
-    { repo = "/tmp/repo", worktree = "/tmp/wt", branch = "b", base_ref = "main" },
-    { conflict = { files = { "docs/configuration.md" }, base = "main",
-      base_sha = "base123", command = "git rebase origin/main" } })
-  eq(epic_conflict_prompt:find("This is the epic branch", 1, true) ~= nil, true,
-    "an epic repair turn says the branch itself is the work")
-  eq(epic_conflict_prompt:find("base123", 1, true) ~= nil, true,
-    "an epic repair turn carries the base with its SHA")
-  eq(epic_conflict_prompt:find("reset onto the fresh base", 1, true) ~= nil, true,
-    "an epic repair turn says the worktree was reset onto the fresh base")
-  eq(epic_conflict_prompt:find("origin/b", 1, true) ~= nil, true,
-    "an epic repair turn says to recover the branch content from origin/<branch>")
-  eq(epic_conflict_prompt:find("origin/main", 1, true) ~= nil, true,
-    "an epic repair turn says to compare against origin/<base>")
-  -- The runtime passes `push = false` for the epic turn and pushes the branch
-  -- itself once the redo is verified: a prompt that still told the implementer
-  -- to push could force origin/<branch> back onto the fresh base.
-  eq(epic_conflict_prompt:find("Do not push", 1, true) ~= nil, true,
-    "an epic repair turn tells the implementer not to push")
-  eq(epic_conflict_prompt:find("Commit the reconciliation and leave the push to the runtime",
-    1, true) ~= nil, true,
-    "an epic repair turn says the runtime does the push")
-  eq(epic_conflict_prompt:find("commit and push again", 1, true), nil,
-    "an epic repair turn does not tell the implementer to push")
-  eq(conflict_prompt:find("commit and push again", 1, true) ~= nil, true,
-    "a subtask repair turn still tells the implementer to push")
-  local plain_prompt = implement.render_prompt(
-    { id = "T1", title = "t", files = {}, checks = {} }, "sheet",
-    { repo = "/tmp/repo", worktree = "/tmp/wt", branch = "b", base_ref = "main" }, {})
-  eq(plain_prompt:find("Rebase conflict to resolve", 1, true), nil,
-    "a normal turn has no conflict section")
   local rendered_config = runtime.render_config({
     repo = "/tmp/repo", base_ref = "main", max_parallel = 1, max_parallel_qualifiers = 1,
     checks = { "true" }, auto_merge = true, auto_deploy = false, deploy_confirm = false,

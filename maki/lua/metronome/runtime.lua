@@ -682,7 +682,7 @@ function M.new(deps)
         local loaded = deps.state.load(paths.root)
         local task = loaded and loaded.tasks and loaded.tasks[request.task_id]
         local spec = task and by_title[task.title] or nil
-        local worktree = deps.implement.worktree_path(paths.root, request.task_id, {})
+        local worktree = fs.joinpath(paths.worktrees, request.task_id)
         for file, content in pairs((spec and spec.write) or {}) do
           local target = fs.joinpath(worktree, file)
           local dir = target:match("^(.*)/[^/]+$")
@@ -1369,6 +1369,7 @@ function M.new(deps)
               repo = paths.repo,
               state = state,
               root = paths.root,
+              config = paths.config,
               git = deps.git,
               worktree_root = paths.worktrees,
               tasks_dir = paths.tasks,
@@ -1956,6 +1957,7 @@ function M.new(deps)
         repo = paths.repo,
         state = state,
         root = paths.root,
+        config = paths.config,
         git = deps.git,
         worktree_root = paths.worktrees,
         tasks_dir = paths.tasks,

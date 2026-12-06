@@ -116,9 +116,10 @@ Started: `maki/lua/metronome/engine.lua` is now the only place the plugin runs t
 binary — `board --json`, `plan check`, `config show`, decoded, with the engine's own
 refusal sentence kept. `tests/lua/engine_test.lua` drives a fake `metronome` script,
 so the argv and the parsing are proven without a Rust build. What is left is the
-deletion: `pipeline.lua`, `implement.lua`, `checks.lua`, `converge.lua` and
-`recover.lua` still decide, and T-20261205-lu4a in `.metronome/plan.json` is that
-cut, with its acceptance spelled out.
+deletion: `pipeline.lua` still decides, and the implementation, checks,
+convergence and recovery are already the engine's (`metronome run`, `checks
+run`, `converge check`, the typed annex). T-20261205-lu4a in `.metronome/plan.json`
+is the last cut, with its acceptance spelled out.
 
 ### 5. Language
 
