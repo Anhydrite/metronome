@@ -101,6 +101,13 @@ local function append_flags(argv, opts)
   return argv
 end
 
+-- A sibling module (`actions.lua`) calls the same subcommands with the same
+-- quoting and refusal rules: exporting the three pieces is cheaper than a second
+-- copy of them.
+M.run = run
+M.append_flags = append_flags
+M.refusal = refusal
+
 -- The board: every task of the plan, with the phase its annex reports. Read, not
 -- decided -- `metronome board --json` is the whole contract.
 function M.board(opts)

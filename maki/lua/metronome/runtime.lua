@@ -16,6 +16,7 @@
 
 local M = {}
 
+
 local fs = maki.fs
 local json = maki.json
 
@@ -682,6 +683,10 @@ local function render_rows(board)
     if type(row.waiting_on) == "table" and #row.waiting_on > 0 then
       line = line .. " [waiting on " .. table.concat(row.waiting_on, ", ") .. "]"
     end
+    -- A question outranks the progress line: waiting on a human is a state.
+    if type(row.question) == "string" and row.question ~= "" then
+      line = line .. " [? " .. row.question .. "]"
+    end
     if type(row.progress) == "string" and row.progress ~= "" then
       line = line .. " — " .. row.progress
     end
@@ -739,6 +744,8 @@ function M.new(deps)
   if type(engine) ~= "table" then
     error("runtime needs the engine bridge")
   end
+  -- Injected like every other module, so a test can hand it a scripted one.
+  local actions = type(deps.actions) == "table" and deps.actions or {}
   local runtime = {}
 
   local function p(opts)
@@ -910,30 +917,22 @@ function M.new(deps)
     if not plan then
       return { ok = false, error = perr }
     end
-    local stamp = os.date("!%Y-%m-%d")
-    local keys = {}
-    for question, text in pairs(answers) do
-      keys[#keys + 1] = string.format("%s: %s", tostring(question), tostring(text))
-      for _, task in ipairs(plan.tasks or {}) do
-        task.acceptance = type(task.acceptance) == "table" and task.acceptance or {}
-        task.acceptance[#task.acceptance + 1] = string.format(
-          "answer %s (%s): %s", tostring(question), stamp, tostring(text))
-      end
-    end
+    local keys = actions.stamp(plan, answers, os.date("!%Y-%m-%d"))
     local written, werr = write_plan(paths, plan)
     if not written then
       return { ok = false, error = werr }
     end
-    local message = "answers: " .. table.concat(keys, "; ")
-    local woke = {}
-    for _, task in ipairs(plan.tasks or {}) do
-      local sent = engine.send(task.id, message, { state_dir = paths.root })
-      if sent then
-        woke[#woke + 1] = task.id
-      end
+    local opts = { state_dir = paths.root }
+    local board = engine.board({ cwd = paths.repo, plan = paths.plan, state_dir = paths.root })
+    local answered = actions.deliver_engine_questions(engine, board, answers, opts)
+    local woke = actions.wake(engine, plan, "answers: " .. table.concat(keys, "; "), opts)
+    local summary = string.format("wrote %d answer(s) into the plan%s", #keys,
+      #woke > 0 and (", woke " .. table.concat(woke, ", ")) or "")
+    if #answered > 0 then
+      summary = summary .. string.format(", answered the engine's question on %s",
+        table.concat(answered, ", "))
     end
-    return { ok = true, llm_output = string.format("wrote %d answer(s) into the plan%s",
-      #keys, #woke > 0 and (", woke " .. table.concat(woke, ", ")) or "") }
+    return { ok = true, llm_output = summary }
   end
 
   -- Retry -------------------------------------------------------------------
