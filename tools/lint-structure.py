@@ -41,9 +41,9 @@ from pathlib import Path
 # --- Ratchets ----------------------------------------------------------------
 # Frozen so the tree can only improve. Refresh on purpose, with --report.
 
-# +20: the four commands a human drives by hand (ask, answer, review, deploy)
-# and the question they carry into the board.
-COMMENT_LINES_MAX = 3187
+# +23: the four commands a human drives by hand (ask, answer, review, deploy),
+# the question they carry into the board, and the repository framing a role.
+COMMENT_LINES_MAX = 3190
 
 FILE_LINES_MAX = {
     "maki/lua/metronome/analyze.lua": 1776,

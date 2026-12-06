@@ -773,10 +773,10 @@ function M.new(deps)
       checks = { default = {} }, roles = {} }
   end
 
-  local function session_opts(cfg, role)
+  local function session_opts(cfg, role, paths)
     local roles = deps.roles
     if type(roles) == "table" and type(roles.session_opts) == "function" then
-      return roles.session_opts(cfg, role, nil, nil)
+      return roles.session_opts(cfg, role, paths and paths.prompts, nil, paths and paths.repo)
     end
     local spec = type(cfg.roles) == "table" and cfg.roles[role] or {}
     return { system = "", model_spec = spec.model, thinking = spec.thinking, tools = {} }
@@ -832,7 +832,7 @@ function M.new(deps)
       intention = input.intention,
       answers = input.answers,
       runner = runner,
-      session_opts = session_opts(cfg, "qualifier"),
+      session_opts = session_opts(cfg, "qualifier", paths),
       repo = paths.repo,
       ref = "origin/" .. tostring(base),
       git = deps.git,

@@ -65,6 +65,27 @@ return function()
   eq(composed:find("Role — critique (reviewer)", 1, true) ~= nil, true, "composed prompt includes the role")
   eq(composed:find("shared rules") < composed:find("Role — critique (reviewer)", 1, true), true, "global comes first")
 
+  -- The repository frames a role: prompts.json wraps the markdown ------------
+
+  local repo_dir = maki.fs.joinpath("/tmp", "metronome-roles-" .. tostring(os.time()))
+  maki.fs.mkdir(maki.fs.joinpath(repo_dir, ".metronome"), { parents = true })
+  maki.fs.write(maki.fs.joinpath(repo_dir, ".metronome", "prompts.json"),
+    '{"prefix": "You are working in the shop.", "roles": {"reviewer": {"suffix": "A review needs nothing more."}}}')
+
+  local framed, ferr2 = roles.compose_prompt(prompts_dir, "reviewer", repo_dir)
+  eq(ferr2, nil, "framed compose has no error")
+  eq(framed:find("You are working in the shop.", 1, true), 1, "the repository prefix comes first")
+  eq(framed:find("Role — critique (reviewer)", 1, true) ~= nil, true, "the markdown is kept")
+  eq(framed:find("A review needs nothing more.", 1, true) ~= nil, true, "the role suffix applies")
+  eq(framed:find("You are working in the shop.", 1, true) < framed:find("shared rules", 1, true), true, "the prefix precedes the rules")
+
+  local qualifier_framed = roles.compose_prompt(prompts_dir, "qualifier", repo_dir)
+  eq(qualifier_framed:find("You are working in the shop.", 1, true), 1, "the global prefix frames the qualifier too")
+  eq(qualifier_framed:find("A review needs nothing more.", 1, true), nil, "another role's suffix stays out")
+
+  local plain2 = roles.compose_prompt(prompts_dir, "reviewer")
+  eq(plain2:find("You are working in the shop.", 1, true), nil, "no repository frames nothing")
+
   -- Resolution --------------------------------------------------------------
 
   local impl, ierr = roles.resolve(config, "implementer")
