@@ -171,9 +171,19 @@ cat > "$WORK/.metronome/config.toml" <<'TOML'
 command = "cat marker"
 TOML
 cp "$ASKPLAN" "$WORK/.metronome/plan.json"
+# The turn that implemented the task keeps what it spent, and the sheet keeps its
+# role: a review is one more turn of the same task, not a new one.
+"$BIN" annex report --task T-skill-ask --phase done --role implementer --tokens 12345 \
+  --state-dir "$TMP/state-review" >/dev/null || fail "annex report refused the implementer's turn"
 "$BIN" review --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" \
   --plan "$WORK/.metronome/plan.json" --command "echo 'REVIEW: pass the diff stays inside the plan'" >/dev/null \
   || fail "review refused a first cycle"
+python3 - "$TMP/state-review/agents/T-skill-ask.json" <<'PY' || fail "the review erased the implementer's role or its tokens"
+import json, sys
+annex = json.load(open(sys.argv[1]))
+assert annex["role"] == "implementer", annex
+assert annex["tokens"]["input"] >= 12345, annex
+PY
 "$BIN" review --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" \
   --plan "$WORK/.metronome/plan.json" --command "echo 'REVIEW: pass'" >/dev/null 2>&1 \
   && fail "a second review cycle was accepted"

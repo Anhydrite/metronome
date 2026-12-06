@@ -246,7 +246,7 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     let mut commit = None;
     if let Some(path) = &worktree {
         if status.success() {
-            commit = crate::worktree::commit_if_dirty(path, &task.id, message)?;
+            commit = crate::worktree::commit_declared(path, &task.id, message, &task.files)?;
         }
     }
     if status.success() && waiting {

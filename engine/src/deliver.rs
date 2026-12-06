@@ -166,7 +166,7 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let worktree = crate::worktree::ensure(&work, &state, "T-1", "main").unwrap();
         std::fs::write(worktree.join("f.txt"), "work\n").unwrap();
-        crate::worktree::commit_if_dirty(&worktree, "T-1", "the work").unwrap();
+        crate::worktree::commit_declared(&worktree, "T-1", "the work", &["f.txt".to_string()]).unwrap();
         green_report(&state, "T-1");
         annex::write(&state, &annex::Annex::new("T-1", "done")).unwrap();
         let (script, log) = fake_gh(&dir);
@@ -192,7 +192,7 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let worktree = crate::worktree::ensure(&work, &state, "T-2", "main").unwrap();
         std::fs::write(worktree.join("f.txt"), "work\n").unwrap();
-        crate::worktree::commit_if_dirty(&worktree, "T-2", "the work").unwrap();
+        crate::worktree::commit_declared(&worktree, "T-2", "the work", &["f.txt".to_string()]).unwrap();
         checks::run(&state, "T-2", state.to_str().unwrap(), &["false".to_string()], 10).unwrap();
         let (script, log) = fake_gh(&dir);
 
@@ -230,7 +230,7 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let worktree = crate::worktree::ensure(&work, &state, "T-4", "main").unwrap();
         std::fs::write(worktree.join("f.txt"), "work\n").unwrap();
-        crate::worktree::commit_if_dirty(&worktree, "T-4", "the work").unwrap();
+        crate::worktree::commit_declared(&worktree, "T-4", "the work", &["f.txt".to_string()]).unwrap();
         let (script, _log) = fake_gh(&dir);
         let err = deliver(
             &state, "T-4", &worktree, "main",

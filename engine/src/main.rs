@@ -779,6 +779,10 @@ fn cmd_review(args: &[String]) -> i32 {
         return 1;
     };
     let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "verifying"));
+    // The review is one more turn of the same task, not a new task: what the
+    // implementer spent and which role owns the sheet must survive it.
+    let spent_before = record.tokens;
+    let task_role = task.role.clone().unwrap_or_else(|| "implementer".to_string());
     if record.reviews >= 1 {
         eprintln!(
             "FAIL {task_id} already had its review cycle ({})",
@@ -843,6 +847,11 @@ fn cmd_review(args: &[String]) -> i32 {
         })
         .unwrap_or_else(|| "fail no verdict line: the review named nothing".to_string());
     record = annex::read(&state, task_id).unwrap_or(outcome.annex);
+    record.tokens = crate::annex::Tokens {
+        input: spent_before.input.saturating_add(record.tokens.input),
+        output: spent_before.output.saturating_add(record.tokens.output),
+    };
+    record.role = task_role;
     record.reviews = record.reviews.saturating_add(1);
     let passed = verdict.to_lowercase().starts_with("pass");
     record.review = Some(if passed { "pass".to_string() } else { verdict.clone() });

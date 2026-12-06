@@ -219,12 +219,34 @@ pub fn ensure(repo: &Path, state_dir: &Path, task: &str, base_ref: &str) -> Resu
 
 /// Commit the turn's work when there is some. `None` means "nothing to commit",
 /// which is not an error: a turn can legitimately change no file.
-pub fn commit_if_dirty(worktree: &Path, task: &str, message: &str) -> Result<Option<String>, String> {
-    let status = git(worktree, &["status", "--porcelain"])?;
-    if status.trim().is_empty() {
+/// Commit a turn: everything git already tracks, plus the files the plan
+/// declared for this task -- nothing else.
+///
+/// `git add -A` looked honest and was not: a check that imported a module left
+/// `__pycache__/*.pyc` behind, the engine committed them, and the convergence
+/// then (rightly) blocked the task for changing files the plan never named. The
+/// turn owns its declared files, so those are what get added; a generated
+/// artefact nobody declared is left where the tool that made it put it.
+pub fn commit_declared(
+    worktree: &Path,
+    task: &str,
+    message: &str,
+    files: &[String],
+) -> Result<Option<String>, String> {
+    git(worktree, &["add", "-u"])?;
+    for file in files {
+        let path = worktree.join(file);
+        if path.exists() {
+            git(worktree, &["add", "--", file])?;
+        } else {
+            // A declared file the turn deleted is part of the turn too.
+            let _ = git(worktree, &["rm", "--cached", "--ignore-unmatch", "--", file]);
+        }
+    }
+    let staged = git(worktree, &["diff", "--cached", "--name-only"])?;
+    if staged.trim().is_empty() {
         return Ok(None);
     }
-    git(worktree, &["add", "-A"])?;
     let subject = if message.trim().is_empty() {
         format!("feat({task}): the turn's work")
     } else {
@@ -399,7 +421,27 @@ mod tests {
         let repo = repo("empty");
         let state = repo.join("state");
         let worktree = ensure(&repo, &state, "T-3", "main").unwrap();
-        assert_eq!(commit_if_dirty(&worktree, "T-3", "").unwrap(), None);
+        assert_eq!(commit_declared(&worktree, "T-3", "", &[]).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_generated_artefact_nobody_declared_is_not_committed() {
+        // The real failure: a check imported the module, Python wrote __pycache__,
+        // `git add -A` committed it, and the convergence blocked a task whose own
+        // files were perfectly inside the plan.
+        let repo = repo("junk");
+        let state = repo.join("state");
+        let worktree = ensure(&repo, &state, "T-5", "main").unwrap();
+        std::fs::create_dir_all(worktree.join("calc/__pycache__")).unwrap();
+        std::fs::write(worktree.join("calc/__pycache__/x.pyc"), "junk").unwrap();
+        assert_eq!(commit_declared(&worktree, "T-5", "", &[]).unwrap(), None);
+        std::fs::write(worktree.join("calc/divide.py"), "def divide(a, b): return a / b\n").unwrap();
+        let sha = commit_declared(&worktree, "T-5", "", &["calc/divide.py".to_string()]).unwrap().expect("a commit");
+        assert_eq!(sha.len(), 40);
+        let files = git(&worktree, &["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
+        assert!(files.contains("calc/divide.py"), "{files}");
+        assert!(!files.contains("__pycache__"), "the artefact must stay out: {files}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -409,7 +451,7 @@ mod tests {
         let state = repo.join("state");
         let worktree = ensure(&repo, &state, "T-4", "main").unwrap();
         std::fs::write(worktree.join("file.txt"), "work\n").unwrap();
-        let sha = commit_if_dirty(&worktree, "T-4", "tests/docs.sh is mine now").unwrap().expect("a commit");
+        let sha = commit_declared(&worktree, "T-4", "tests/docs.sh is mine now", &["file.txt".to_string()]).unwrap().expect("a commit");
         assert_eq!(sha.len(), 40);
         let subject = git(&worktree, &["log", "-1", "--pretty=%s"]).unwrap();
         assert_eq!(subject.trim(), "feat(T-4): tests/docs.sh is mine now");
