@@ -1040,12 +1040,19 @@ fn dispatch_prompt(intention: &str, repo: &str) -> String {
          Reply with ONE JSON object and nothing else:\n\
          {{\"title\": \"...\", \"files\": [\"path/that/must/change\"], \"acceptance\": [\"what a human\n\
          would accept, one line each\"], \"checks\": [\"the command that proves it\"]}}\n\n\
-         Rules: files must be real paths in this repository that this change must\n\
-         modify; a task with no file to change is not a task. checks must be a\n\
-         command that fails before the change and passes after. If the intention is\n\
-         an operation on a running system rather than a change to the code, reply\n\
-         {{\"title\": \"...\", \"kind\": \"ops\", \"acceptance\": [...], \"command\": \"...\"}}\n\
-         instead. If you cannot decide, reply {{\"question\": \"...\"}} and nothing else.\n"
+         Rules:\n\
+         First decide the lane, and say it in `kind`:\n\
+         - \"code\": a change to this repository (a feature, a fix, a refactor). It needs\n\
+           files, checks, a branch, one review, a merge and a deployment.\n\
+         - \"ops\": an operation on the running system -- maintenance, a stuck service,\n\
+           a repair, a one-shot command, a technical investigation. It needs a command\n\
+           and nothing else: no diff, no branch, no merge.\n\
+         For \"code\": files must be real paths in this repository that the change must\n\
+         modify, and checks must be a command that fails before the change and passes\n\
+         after; a task with no file to change is not a task. For \"ops\": command must be\n\
+         the command that performs and proves the operation.\n\
+         If the intention is already delivered, or you cannot decide, reply\n\
+         {{\"question\": \"...\"}} and nothing else.\n"
     )
 }
 
@@ -1261,7 +1268,11 @@ fn cmd_dispatch(args: &[String]) -> i32 {
         eprintln!("FAIL the sheet for {id} was refused and rolled back");
         return 1;
     }
-    println!("dispatch {id} queued in {}", path.display());
+    let lane = plan
+        .task(&id)
+        .map(|task| if task.is_ops() { "ops" } else { "code" })
+        .unwrap_or("code");
+    println!("dispatch {id} queued ({lane} lane) in {}", path.display());
     let mut tick_args: Vec<String> = vec![
         "--plan".to_string(),
         path.display().to_string(),
@@ -1379,6 +1390,43 @@ fn cmd_init(args: &[String]) -> i32 {
             return 1;
         }
         wrote.push(path.display().to_string());
+    }
+    // A skill is loaded by a sentence that triggers it; a project's instructions
+    // are read by every session, always. The rule that a bound repository is
+    // dispatched, never hand-edited, belongs there -- the skill alone has been
+    // read and ignored.
+    let agents = root.join("AGENTS.md");
+    let block = "<!-- metronome:begin -->\n\
+## This repository is driven by Metronome\n\
+\n\
+Never edit the code of this repository yourself, not even for a one-line change.\n\
+You are the conductor:\n\
+\n\
+```bash\n\
+metronome dispatch \"<the sentence, in the human's words>\"\n\
+metronome board            # once, then report and stop\n\
+```\n\
+\n\
+`dispatch` asks the qualifier for one sheet, refuses it if `plan check` would,\n\
+and starts the agent in its own tmux session and worktree. An operation on the\n\
+running system (maintenance, a stuck service, a repair) becomes an `ops` sheet\n\
+with a command instead of a diff: same command, no branch, no merge.\n\
+\n\
+Do not wait for it. Report the board as it stands and end the turn.\n\
+<!-- metronome:end -->\n";
+    let existing = std::fs::read_to_string(&agents).unwrap_or_default();
+    if !existing.contains("<!-- metronome:begin -->") {
+        let joined = if existing.trim().is_empty() {
+            block.to_string()
+        } else {
+            format!("{}\n{}\n", existing.trim_end(), block)
+        };
+        match std::fs::write(&agents, joined) {
+            Ok(_) => println!("wrote {}", agents.display()),
+            Err(err) => eprintln!("FAIL cannot write {}: {err}", agents.display()),
+        }
+    } else {
+        println!("kept {} (the Metronome block is already there)", agents.display());
     }
     for path in &wrote {
         println!("wrote {path}");

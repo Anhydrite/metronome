@@ -41,6 +41,7 @@ for item in \
   "scripts/e2e.sh" \
   "scripts/e2e-shop.sh" \
   "scripts/e2e-shop-engine.sh" \
+  "scripts/e2e-primary-session.sh" \
   "scripts/e2e-stress.sh" \
   "scripts/e2e-tmux.sh" \
   "scripts/test-engine.sh" \
@@ -61,10 +62,11 @@ for item in \
 done
 ok stress
 
-# scripts/ holds exactly the nine live scripts: the plugin's own (install,
-# validate, the Lua e2e harnesses) plus the portable engine's (test, e2e).
+# scripts/ holds exactly the ten live scripts: the plugin's own (install,
+# validate, the Lua e2e harnesses) plus the portable engine's (test, e2e) and the
+# one that proves a primary session dispatches instead of editing.
 count="$(find "$ROOT/scripts" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-[[ "$count" == "9" ]] || fail "scripts/ has $count files, expected 9"
+[[ "$count" == "10" ]] || fail "scripts/ has $count files, expected 10"
 ok scripts
 
 # The active docs no longer point at the retired layer.
