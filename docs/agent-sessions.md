@@ -458,7 +458,7 @@ config = .metronome/config.toml
 project.base_ref = main (.metronome/config.toml)
 project.max_parallel = 2 (.metronome/config.toml)
 engine.backend = maki -p --output-format stream-json (.metronome/config.toml)
-roles.implementer.model = opencode-go/kimi-k3 (.metronome/config.toml)
+roles.implementer.model = opencode-go/deepseek-v4.1-flash (.metronome/config.toml)
 ```
 
 A value marked `(default)` is not in the file. A flag wins over the file for the

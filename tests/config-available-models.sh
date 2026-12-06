@@ -16,10 +16,9 @@ if [[ ! -x "$VALIDATE" ]]; then
 fi
 
 cat >"$TMP/available.txt" <<'MODELS'
-ocgo/deepseek-v4.1-flash
-ocgo/deepseek-v4-pro
-opencode-go/kimi-k3
-opencode-go/kimi-k3.1-pro
+opencode-go/deepseek-v4.1-flash
+opencode-go/deepseek-v4.1-pro
+opencode-go/mimo-v2.5-high
 MODELS
 
 cat >"$TMP/good.toml" <<'CFG'
@@ -28,31 +27,31 @@ repo = "/tmp/repo"
 base_ref = "master"
 
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "max"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 CFG
 
 # A near-miss typo: the suggestion must land on the intended model.
-sed 's|model = "opencode-go/kimi-k3"|model = "opencode-go/kimi-k4"|' "$TMP/good.toml" >"$TMP/typo.toml"
+sed 's|model = "opencode-go/deepseek-v4.1-flash"|model = "opencode-go/deepseek-v4.9-flash"|' "$TMP/good.toml" >"$TMP/typo.toml"
 
 # A spec that exists nowhere and has no same-provider sibling.
-sed 's|model = "ocgo/deepseek-v4-pro"|model = "ghost/nowhere"|' "$TMP/good.toml" >"$TMP/ghost.toml"
+sed 's|model = "opencode-go/deepseek-v4.1-flash"|model = "ghost/nowhere"|' "$TMP/good.toml" >"$TMP/ghost.toml"
 
 # (a) every model installed: accepted.
 if ! "$VALIDATE" "$TMP/good.toml" --available "$TMP/available.txt" >/dev/null 2>&1; then
@@ -65,8 +64,8 @@ echo "ok[all-installed]: accepted"
 # (b) a typo must be refused, naming the role, the spec and a suggestion.
 out="$("$VALIDATE" "$TMP/typo.toml" --available "$TMP/available.txt" 2>&1 || true)"
 grep -q "roles.implementer.model" <<<"$out" || { echo "FAIL: role not named: $out" >&2; exit 1; }
-grep -q "kimi-k4" <<<"$out" || { echo "FAIL: offending spec not named: $out" >&2; exit 1; }
-grep -q "kimi-k3" <<<"$out" || { echo "FAIL: no usable suggestion: $out" >&2; exit 1; }
+grep -q "deepseek-v4.9-flash" <<<"$out" || { echo "FAIL: offending spec not named: $out" >&2; exit 1; }
+grep -q "deepseek-v4.1-flash" <<<"$out" || { echo "FAIL: no usable suggestion: $out" >&2; exit 1; }
 echo "ok[typo]: refused with role, spec and suggestion"
 
 # (c) an unknown provider must still produce a suggestion from the list.

@@ -22,24 +22,24 @@ repo = "/tmp/repo"
 base_ref = "master"
 
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
-thinking = "max"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 CFG
 }
 
@@ -75,15 +75,15 @@ base >"$TMP/minimal.toml"
 accept minimal "$TMP/minimal.toml"
 
 # A role missing entirely: the pipeline would fail mid-run, so refuse at load.
-base | grep -v '^\[roles.deployer\]' | sed '/^model = "ocgo\/deepseek-v4.1-flash"$/d; /^thinking = "medium"$/d' >"$TMP/no-deployer.toml"
+base | grep -v '^\[roles.deployer\]' | sed '/^model = "opencode-go\/deepseek-v4.1-flash"$/d; /^thinking = "low"$/d' >"$TMP/no-deployer.toml"
 reject missing-role "$TMP/no-deployer.toml" "deployer"
 
 # An unknown model spec: must name the role, not just the field.
-base | sed 's|model = "ocgo/deepseek-v4-pro"|model = "not a spec"|' >"$TMP/bad-model.toml"
+base | sed 's|model = "opencode-go/deepseek-v4.1-flash"|model = "not a spec"|' >"$TMP/bad-model.toml"
 reject bad-model "$TMP/bad-model.toml" "roles.reviewer.model"
 
 # An unknown thinking level.
-base | sed 's|thinking = "max"|thinking = "ultra"|' >"$TMP/bad-thinking.toml"
+base | sed 's|thinking = "low"|thinking = "ultra"|' >"$TMP/bad-thinking.toml"
 reject bad-thinking "$TMP/bad-thinking.toml" "roles.implementer.thinking"
 
 # A typo'd key must not be silently ignored.

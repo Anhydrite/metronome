@@ -34,8 +34,8 @@ return function()
   eq(defaults.auto_merge, false, "merge stays off by default")
   eq(defaults.auto_deploy, false, "deploy stays off by default")
   eq(defaults.deploy_confirm, true, "deploy keeps its confirmation")
-  eq(defaults.roles.implementer.model, "opencode-go/kimi-k3", "the implementer keeps its model")
-  eq(defaults.roles.reviewer.thinking, "high", "the reviewer keeps its thinking")
+  eq(defaults.roles.implementer.model, "opencode-go/deepseek-v4.1-flash", "the implementer keeps its model")
+  eq(defaults.roles.reviewer.thinking, "low", "the reviewer keeps its thinking")
 
   -- Updating an existing config keeps what was not overridden ---------------
 

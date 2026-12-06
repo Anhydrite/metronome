@@ -58,23 +58,23 @@ The internal keys stay stable in `config.toml` and in the journal; only the disp
 
 ```toml
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "max"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 ```
 
@@ -193,23 +193,23 @@ commit_style = "conventional"
 pr_draft = false
 
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "max"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "high"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
 thinking = "medium"
 
 [checks]

@@ -7,11 +7,11 @@ return function()
 
   local config = {
     roles = {
-      qualifier = { model = "ocgo/deepseek-v4.1-flash", thinking = "high" },
-      analyst = { model = "ocgo/deepseek-v4.1-flash", thinking = "medium" },
-      implementer = { model = "opencode-go/kimi-k3", thinking = "max", tools = { "read", "write" } },
-      reviewer = { model = "ocgo/deepseek-v4-pro", thinking = "high" },
-      deployer = { model = "ocgo/deepseek-v4.1-flash", thinking = "medium" },
+      qualifier = { model = "opencode-go/deepseek-v4.1-flash", thinking = "high" },
+      analyst = { model = "opencode-go/deepseek-v4.1-flash", thinking = "medium" },
+      implementer = { model = "opencode-go/deepseek-v4.1-flash", thinking = "max", tools = { "read", "write" } },
+      reviewer = { model = "opencode-go/deepseek-v4.1-flash", thinking = "high" },
+      deployer = { model = "opencode-go/deepseek-v4.1-flash", thinking = "medium" },
     },
   }
 
@@ -90,7 +90,7 @@ return function()
 
   local impl, ierr = roles.resolve(config, "implementer")
   eq(ierr, nil, "known role resolves")
-  eq(impl and impl.model_spec, "opencode-go/kimi-k3", "model resolved")
+  eq(impl and impl.model_spec, "opencode-go/deepseek-v4.1-flash", "model resolved")
   eq(impl and impl.thinking, "max", "thinking resolved")
   eq(impl and impl.tools[1], "read", "tools resolved")
   eq(impl and impl.display_name, "instrumentiste", "resolution carries the orchestra name")
@@ -135,10 +135,10 @@ return function()
 
   local broken = {
     roles = {
-      qualifier = { model = "ocgo/deepseek-v4.1-flash", thinking = "high" },
-      analyst = { model = "ocgo/deepseek-v4.1-flash", thinking = "medium" },
-      implementer = { model = "opencode-go/kimi-k3", thinking = "max" },
-      reviewer = { model = "ocgo/deepseek-v4-pro", thinking = "high" },
+      qualifier = { model = "opencode-go/deepseek-v4.1-flash", thinking = "high" },
+      analyst = { model = "opencode-go/deepseek-v4.1-flash", thinking = "medium" },
+      implementer = { model = "opencode-go/deepseek-v4.1-flash", thinking = "max" },
+      reviewer = { model = "opencode-go/deepseek-v4.1-flash", thinking = "high" },
       -- deployer missing
     },
   }
@@ -150,7 +150,7 @@ return function()
 
   local opts, oerr = roles.session_opts(config, "implementer", prompts_dir, "high")
   eq(oerr, nil, "session_opts has no error")
-  eq(opts and opts.model_spec, "opencode-go/kimi-k3", "session model set")
+  eq(opts and opts.model_spec, "opencode-go/deepseek-v4.1-flash", "session model set")
   eq(opts and opts.thinking, "high", "session thinking clamped to the parent")
   eq(opts and opts.name, "metronome-implementer", "session name set")
   eq(opts and opts.system:find("Role — instrumentiste (implementer)", 1, true) ~= nil, true, "session prompt composed")

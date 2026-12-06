@@ -14,24 +14,24 @@ max_parallel = 2
 max_parallel_qualifiers = 1
 
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
-thinking = "max"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [checks]
 default = ["bash scripts/validate.sh"]

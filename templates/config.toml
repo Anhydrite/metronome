@@ -19,28 +19,28 @@ pr_draft = false
 # role here.
 # chef de pupitre — turns an intention into task sheets.
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 # harmoniste — checks the sheets against each other before any code.
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 # instrumentiste — makes the change on the task branch.
 [roles.implementer]
-model = "opencode-go/kimi-k3"
-thinking = "max"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 # critique — reviews one exact commit.
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 # timbalier — runs the deployment plan.
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [checks]
 # Commands that prove a task is done. A task's own checks override this.

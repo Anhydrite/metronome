@@ -49,6 +49,8 @@ fn usage(code: i32) -> ! {
                  [--command TEMPLATE] [--dry-run] [--deliver] [--deliver-merge]
                  [--repo DIR] [--base-ref BRANCH] [--gh CMD]
   metronome daemon [--interval SECS] (same options as tick)
+  metronome wait --task ID [--interval SECS] [--timeout SECS] [--state-dir DIR]
+                     (for a human: returns when the task stops moving)
   metronome dispatch \"ONE SENTENCE\" [--repo DIR] [--plan PATH] [--state-dir DIR]
                      [--command TEMPLATE] [--max-parallel N] [--dry-run]
                      (one sentence -> one sheet -> one tick: never edit by hand)
@@ -154,6 +156,7 @@ fn main() {
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
         Some("prompt") => cmd_prompt(&args[1..]),
+        Some("wait") => cmd_wait(&args[1..]),
         Some("dispatch") => cmd_dispatch(&args[1..]),
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
@@ -715,7 +718,7 @@ fn cmd_converge(args: &[String]) -> i32 {
 /// The configuration a fresh project gets: the schema's required keys, the roles
 /// the pipeline knows, and nothing invented. `repo` is absolute because a
 /// generated file knows exactly where it was generated.
-const CONFIG_TEMPLATE: &str = "[project]\nrepo = \"{repo}\"\nbase_ref = \"{base}\"\nmax_parallel = 2\nmax_parallel_qualifiers = 1\n\n[roles.qualifier]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"high\"\n\n[roles.analyst]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[roles.implementer]\nmodel = \"opencode-go/kimi-k3\"\nthinking = \"max\"\n\n[roles.reviewer]\nmodel = \"ocgo/deepseek-v4-pro\"\nthinking = \"high\"\n\n[roles.deployer]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[checks]\ndefault = [\"bash scripts/validate.sh\"]\nre_run_after_merge = true\ntimeout_secs = 900\n\n[engine]\nbackend = \"{backend}\"\n";
+const CONFIG_TEMPLATE: &str = "[project]\nrepo = \"{repo}\"\nbase_ref = \"{base}\"\nmax_parallel = 2\nmax_parallel_qualifiers = 1\n\n[roles.qualifier]\nmodel = \"opencode-go/deepseek-v4.1-flash\"\nthinking = \"low\"\n\n[roles.analyst]\nmodel = \"opencode-go/deepseek-v4.1-flash\"\nthinking = \"low\"\n\n[roles.implementer]\nmodel = \"opencode-go/deepseek-v4.1-flash\"\nthinking = \"low\"\n\n[roles.reviewer]\nmodel = \"opencode-go/deepseek-v4.1-flash\"\nthinking = \"low\"\n\n[roles.deployer]\nmodel = \"opencode-go/deepseek-v4.1-flash\"\nthinking = \"low\"\n\n[checks]\ndefault = [\"bash scripts/validate.sh\"]\nre_run_after_merge = true\ntimeout_secs = 900\n\n[engine]\nbackend = \"{backend}\"\n";
 
 fn current_branch(root: &Path) -> Option<String> {
     let output = Command::new("git")
@@ -1288,6 +1291,67 @@ fn cmd_dispatch(args: &[String]) -> i32 {
         tick_args.push("--dry-run".to_string());
     }
     cmd_tick(&tick_args)
+}
+
+/// `metronome wait --task T-…`: block until that task stops moving, for a human.
+///
+/// The engine has no callback into a session, and it should not: a turn that
+/// waits on a machine is a session held hostage. What a human needs is the
+/// opposite -- a command *they* run in *their* terminal, which returns when the
+/// answer exists. That is this one. It sleeps inside the process, never in a
+/// turn, which is why an agent is not allowed to use it to fake progress.
+fn cmd_wait(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else {
+        eprintln!("FAIL wait needs --task ID");
+        return 2;
+    };
+    let state = state_dir(&flags);
+    let interval = flags.get("interval").and_then(|v| v.parse::<u64>().ok()).unwrap_or(5);
+    let timeout = flags.get("timeout").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    // A typo must not hang forever: a task the plan does not declare and that has
+    // no annex is not "queued", it does not exist.
+    let declared = plan::Plan::load(&plan_path(&flags))
+        .map(|plan| plan.task(task_id).is_some())
+        .unwrap_or(false);
+    if !declared && annex::read(&state, task_id).is_err() {
+        eprintln!("FAIL {task_id} is not a task in the plan and has no report: nothing to wait for");
+        return 1;
+    }
+    let started = annex::now();
+    let mut last = String::new();
+    loop {
+        let record = annex::read(&state, task_id).ok();
+        let phase = record
+            .as_ref()
+            .map(|annex| annex.phase.clone())
+            .unwrap_or_else(|| "queued".to_string());
+        if phase != last {
+            println!("{task_id} {phase}");
+            last = phase.clone();
+        }
+        let question = record.as_ref().and_then(|annex| annex.questions.last().cloned());
+        match phase.as_str() {
+            "done" => return 0,
+            "blocked" | "dead" => {
+                match question {
+                    Some(question) => println!("  waiting on an answer: {question}"),
+                    None => {
+                        if let Some(progress) = record.as_ref().and_then(|annex| annex.progress.clone()) {
+                            println!("  {progress}");
+                        }
+                    }
+                }
+                return 1;
+            }
+            _ => {}
+        }
+        if timeout > 0 && annex::now().saturating_sub(started) >= timeout {
+            println!("{task_id} still {phase} after {timeout}s");
+            return 2;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
 }
 
 fn cmd_prompt(args: &[String]) -> i32 {

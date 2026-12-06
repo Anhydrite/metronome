@@ -18,24 +18,24 @@ max_parallel = 3
 branch_prefix = "metronome/"
 
 [roles.qualifier]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.analyst]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.implementer]
-model = "opencode-go/kimi-k3"
-thinking = "max"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.reviewer]
-model = "ocgo/deepseek-v4-pro"
-thinking = "high"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [roles.deployer]
-model = "ocgo/deepseek-v4.1-flash"
-thinking = "medium"
+model = "opencode-go/deepseek-v4.1-flash"
+thinking = "low"
 
 [checks]
 default = ["npm test", "npm run lint"]
@@ -62,8 +62,8 @@ max_questions_per_round = 15
   eq(parsed.project.base_ref, "master", "trailing comment stripped")
   eq(parsed.project.max_parallel, 3, "integer parsed")
   eq(parsed.git.branch_prefix, "metronome/", "nested table parsed")
-  eq(parsed.roles.implementer.model, "opencode-go/kimi-k3", "deeply nested table parsed")
-  eq(parsed.roles.implementer.thinking, "max", "role thinking parsed")
+  eq(parsed.roles.implementer.model, "opencode-go/deepseek-v4.1-flash", "deeply nested table parsed")
+  eq(parsed.roles.implementer.thinking, "low", "role thinking parsed")
   eq(parsed.checks.default[1], "npm test", "array first element")
   eq(parsed.checks.default[2], "npm run lint", "array second element")
   eq(parsed.checks.re_run_after_merge, true, "boolean parsed")
@@ -103,7 +103,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -111,11 +111,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -143,7 +143,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 ]])
   local none, problems = config.validate(missing)
   eq(none, nil, "config missing roles is refused")
@@ -161,7 +161,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "not a spec"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -169,11 +169,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -199,11 +199,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -234,7 +234,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -242,11 +242,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -281,7 +281,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -289,11 +289,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -328,7 +328,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -336,11 +336,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -405,7 +405,7 @@ base_ref = "main"
 
 [roles.qualifier]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.analyst]
 model = "a/b"
@@ -413,11 +413,11 @@ thinking = "low"
 
 [roles.implementer]
 model = "a/b"
-thinking = "max"
+thinking = "low"
 
 [roles.reviewer]
 model = "a/b"
-thinking = "high"
+thinking = "low"
 
 [roles.deployer]
 model = "a/b"
@@ -443,7 +443,7 @@ thinking = "low"
   -- Loading the shipped template through the real loader.
   local loaded, lerr = config.load(maki.fs.joinpath(cwd, "templates", "config.toml"))
   eq(lerr, nil, "shipped template loads")
-  eq(loaded ~= nil and loaded.roles.implementer.thinking, "max", "template implementer thinking")
+  eq(loaded ~= nil and loaded.roles.implementer.thinking, "low", "template implementer thinking")
   eq(loaded ~= nil and loaded.limits.max_questions_per_round, 15, "template question limit")
   eq(loaded ~= nil and loaded.merge.max_conflict_retries, 2, "template conflict retry bound")
   eq(loaded ~= nil and loaded.review.gating_severities[2], "major", "template gating default applies")
