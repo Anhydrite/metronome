@@ -126,7 +126,11 @@ fn a_green_task_is_pushed_and_opened_as_a_pull_request() {
     assert!(ok, "deliver --merge: {out}");
     assert!(out.contains("merged=true"), "{out}");
     let calls = std::fs::read_to_string(&gh_log).unwrap();
-    assert!(calls.contains("pr merge https://github.com/o/r/pull/9 --squash --delete-branch"), "{calls}");
+    // The merge must not ask gh to delete the branch locally: that makes gh check
+    // the base out, and the base is already checked out in the repository's own
+    // worktree, so gh would fail after merging and report a false failure.
+    assert!(calls.contains("pr merge https://github.com/o/r/pull/9 --squash"), "{calls}");
+    assert!(!calls.contains("--delete-branch"), "{calls}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

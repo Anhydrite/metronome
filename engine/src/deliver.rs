@@ -103,7 +103,13 @@ pub fn deliver(
 
     let mut merged = false;
     if merge {
-        gh(gh_command, cwd_of(worktree), &["pr", "merge", &pr, "--squash", "--delete-branch"])?;
+        // `--delete-branch` makes gh check the base branch out locally after the
+        // merge -- and the base is already checked out in the repository's own
+        // worktree, so gh fails *after* merging and the engine reports a failure
+        // for work that landed. The branch is deleted on the remote instead,
+        // which is where it lives.
+        gh(gh_command, cwd_of(worktree), &["pr", "merge", &pr, "--squash"])?;
+        let _ = git(worktree, &["push", "-q", "origin", "--delete", &branch]);
         merged = true;
     }
 
