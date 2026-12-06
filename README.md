@@ -28,6 +28,32 @@ A model saying "done" is not done. Metronome makes the pipeline the source of tr
 - **Merge is proven.** `checks.suite` — the project-wide checks — runs on the base before the PR is merged, then the merged base is proven again. A red base is refused with cause `base_red`, naming the failing command, and the task resumes once the base is green: a task's own checks prove its branch, never the union.
 - **Deploy is guarded.** Deploy starts only from `merged`, with a really merged PR, green checks and an existing `deploy.md`.
 
+## Turning a session into a Metronome session
+
+The skill is the whole interface: install it once, then any session in the project
+can drive the pipeline.
+
+```bash
+./scripts/install.sh                 # binary, skill (maki and vibe), plugin
+```
+
+In Vibe, `/` lists the skill as a command — it is user-invocable, exactly like a
+slash command:
+
+```
+/metronome-engine do the whole job on this project
+/metronome-engine where does the pipeline stand?
+```
+
+Typing the name alone is enough to switch the session: `/metronome-engine`. The
+same over one sentence works too ("use the metronome-engine skill") — the skill's
+description is what makes an agent reach for it — but the slash command is the
+explicit way to say *this session is a Metronome session now*. After a reinstall,
+`/reload` makes the session re-read the skill from disk.
+
+maki reads the same file from `$MAKI_CONFIG_DIR/skills/metronome-engine/`; its
+`/metronome` plugin adds the panel on top of the same binary.
+
 ## Quick start
 
 ```bash
@@ -57,7 +83,7 @@ metronome plan check                    # a blocking finding is answered by edit
 metronome tick --max-parallel 4         # one tmux session per agent, starts what is ready
 metronome status --watch                # the board, refreshed, read-only
 metronome tick --deliver-merge          # push, open the PR and merge what is green
-metronome deploy --task T-shop-0001     # the repository's [deploy] command, on the merged base
+metronome deploy                        # the repository's [deploy] command, on the merged base
 ```
 
 A turn that cannot decide asks instead of guessing: `metronome ask --task T-… --question "…"`
