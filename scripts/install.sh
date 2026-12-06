@@ -343,4 +343,8 @@ install_engine() {
 install_engine
 
 echo ""
-echo "Done. Run /reload in maki, then: metronome doctor"
+echo "Done. The skill is installed for maki AND for vibe, and metronome is on PATH:"
+echo "  maki : /reload (skills and plugin are read from disk at reload)"
+echo "  vibe : open a session in your project; the skill is read on start, /reload also works"
+echo "  then : metronome doctor   (in the project: does this checkout have everything?)"
+echo "  if the binary is 'Text file busy', close the agent sessions, then re-run."
