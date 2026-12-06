@@ -341,7 +341,21 @@ ASK_OUT="$("$BIN" dispatch "label a.txt" --repo "$DISP" --plan "$DISP/.metronome
   --state-dir "$TMP/state-dispatch" --command "sh $DISP/ask.sh" --dry-run 2>&1 || true)"
 printf '%s' "$ASK_OUT" | grep -q 'dispatch blocked: which label' \
   || fail "a qualifier's question was not reported as one: $ASK_OUT"
-ok dispatch-one-sentence
+# A stream-json backend puts the model's answer inside a JSON string, escaped.
+# The sheet must be found there too, or every maki project would look like a
+# qualifier that answered nothing.
+cat > "$DISP/stream.sh" <<'SH'
+#!/bin/sh
+printf '%s\n' '{"type":"message","content":[{"type":"text","text":"voici la fiche : {\"title\":\"label a.txt\",\"files\":[\"a.txt\"],\"acceptance\":[\"ok\"],\"checks\":[\"true\"]}"}]}'
+SH
+chmod +x "$DISP/stream.sh"
+printf '{"version":1,"base_ref":"main","tasks":[]}\n' > "$DISP/.metronome/plan2.json"
+STREAM_OUT="$("$BIN" dispatch "label a.txt" --repo "$DISP" --plan "$DISP/.metronome/plan2.json" \
+  --state-dir "$TMP/state-stream" --command "sh $DISP/stream.sh" --dry-run 2>&1)" \
+  || fail "dispatch could not read a sheet from a stream-json transcript: $STREAM_OUT"
+printf '%s' "$STREAM_OUT" | grep -q 'dispatch T-' \
+  || fail "a stream-json sheet was not turned into a task: $STREAM_OUT"
+ok dispatch-stream-json
 
 # A per-project state directory reaches the CLI by environment too: the engine
 # exports it for the agents it starts, and an agent that calls `metronome ask`

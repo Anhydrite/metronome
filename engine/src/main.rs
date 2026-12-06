@@ -1052,7 +1052,56 @@ fn dispatch_prompt(intention: &str, repo: &str) -> String {
 /// The last JSON object in a transcript that looks like a sheet. A model wraps
 /// its answer in prose often enough that reading only the whole text would fail
 /// on a correct answer.
-fn extract_sheet(text: &str) -> Result<serde_json::Value, String> {
+/// Every string a JSONL transcript carries, concatenated: a backend that speaks
+/// `stream-json` puts the model's answer inside a JSON string, so the sheet is
+/// quoted, escaped, and invisible to a reader of the raw bytes. This is the text
+/// the model actually wrote.
+fn spoken_text(raw: &str) -> String {
+    fn walk(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(value) => walk(&value, &mut out),
+            Err(_) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn extract_sheet(raw: &str) -> Result<serde_json::Value, String> {
+    // The transcript first, then the raw bytes: a plain-text backend has nothing
+    // to unwrap, and asking the decoder for one costs nothing.
+    for text in [spoken_text(raw), raw.to_string()] {
+        if let Ok(found) = find_sheet(&text) {
+            return Ok(found);
+        }
+    }
+    let tail: String = raw.chars().rev().take(400).collect::<Vec<char>>().into_iter().rev().collect();
+    Err(format!(
+        "the backend answered with no sheet: nothing with a title and files (or an ops command). It said: {tail}"
+    ))
+}
+
+fn find_sheet(text: &str) -> Result<serde_json::Value, String> {
     let bytes: Vec<char> = text.chars().collect();
     let mut candidates: Vec<String> = Vec::new();
     for start in 0..bytes.len() {
