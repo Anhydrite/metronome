@@ -13,7 +13,9 @@ An autonomous delivery pipeline that runs as a [maki](https://github.com/Anhydri
 > `acp_registry_overrides` entry (`maki: maki acp`); to stay in maki only,
 > switch `[review] engine` to `"model"`.
 
-You bring an intention. Metronome qualifies it into tasks, asks the questions that block work, and drives each task through implementation, checks, review, merge and deploy. You stay the conductor: you set the tempo, answer what only you can answer, and read the delivery report.
+You bring an intention. Metronome turns it into tasks, asks the questions that block work, and drives each task through implementation, checks, review, merge and deploy. You stay the conductor: you set the tempo, answer what only you can answer, and read the delivery report.
+
+**One engine, two ways to drive it.** The pipeline is a binary (`metronome`) plus a JSON plan (`.metronome/plan.json`), with one tmux session per agent. A Vibe or maki session drives it through the shell (the `metronome-engine` skill says which command answers which question); the maki plugin adds the panel and the natural-language surface on top. No server, no protocol, nothing to keep alive between turns: the plan is a file, the sessions are tmux, and the board is the truth.
 
 Metronome never writes code itself. It orchestrates five roles — qualifier, analyst, implementer, reviewer, deployer — each in its own session and git worktree, and it reports what the pipeline recorded, never what a model claimed.
 
@@ -25,6 +27,58 @@ A model saying "done" is not done. Metronome makes the pipeline the source of tr
 - **Review is exact.** The reviewer gates one commit SHA; if the branch moves during the review, the answer is refused.
 - **Merge is proven.** `checks.suite` — the project-wide checks — runs on the base before the PR is merged, then the merged base is proven again. A red base is refused with cause `base_red`, naming the failing command, and the task resumes once the base is green: a task's own checks prove its branch, never the union.
 - **Deploy is guarded.** Deploy starts only from `merged`, with a really merged PR, green checks and an existing `deploy.md`.
+
+## Quick start
+
+```bash
+./scripts/install.sh                    # binary, skill, plugin (see Installation)
+metronome init                          # writes .metronome/plan.json and .metronome/config.toml
+metronome doctor                        # is this checkout usable from a session? every gap is named
+```
+
+Write the tasks you want. One file per idea keeps two merges from colliding:
+
+```json
+{
+  "version": 1,
+  "base_ref": "main",
+  "epics": [{"id": "E-shop-0001", "title": "the shop"}],
+  "tasks": [
+    {"id": "T-shop-0001", "title": "add a CSV export",
+     "files": ["app/export.py", "tests/test_export.py"],
+     "acceptance": ["the orders page can export CSV"],
+     "checks": ["python3 -m pytest tests/test_export.py"]}
+  ]
+}
+```
+
+```bash
+metronome plan check                    # a blocking finding is answered by editing the sheet
+metronome tick --max-parallel 4         # one tmux session per agent, starts what is ready
+metronome status --watch                # the board, refreshed, read-only
+metronome tick --deliver-merge          # push, open the PR and merge what is green
+metronome deploy --task T-shop-0001     # the repository's [deploy] command, on the merged base
+```
+
+A turn that cannot decide asks instead of guessing: `metronome ask --task T-… --question "…"`
+parks it `blocked` with the question on the board, and `metronome answer --task T-… --text "…"`
+records the decision and wakes the parked session with it. A reviewer gets exactly one
+cycle (`metronome review --task T-… --repo .`), and a second call is refused by name.
+
+The backend is the command one turn runs, with the task prompt on its stdin:
+
+```toml
+[engine]
+backend = "vibe -p --approval-policy auto-approve --output text --max-turns 20"
+# or: backend = "maki -p --output-format stream-json"
+```
+
+A repository frames its turns without rewriting them: `.metronome/prompts.json` takes a
+global `prefix`/`suffix` and one per role (`roles.reviewer.suffix`), and
+`metronome prompt --task T-… [--role reviewer]` prints the exact string an agent receives.
+
+Leave whenever you like. The agents run in their own tmux sessions and keep going; come
+back with `metronome status` — a new session, another terminal, the next day.
 
 ## Installation
 
@@ -59,7 +113,25 @@ A failed verification refuses the binding with a message that names the check, t
 
 ## Commands
 
-All commands are subcommands of one `/metronome` dispatcher.
+The engine is the surface that always exists, from any shell:
+
+| Command | What it does |
+| --- | --- |
+| `metronome init` | Write `.metronome/plan.json` and `.metronome/config.toml` for this checkout. |
+| `metronome doctor` | Name every gap that would stop a session; the exit code is the verdict. |
+| `metronome plan check` | Refuse a plan whose sheets are unusable, by name. |
+| `metronome board` / `status [--watch]` | Every task with its phase, question, review verdict and deployment. |
+| `metronome tick [--max-parallel N] [--deliver-merge]` | One launcher pass: start, reap, deliver; never sleeps. |
+| `metronome ask` / `answer` | Park a task on a question; record the human's answer and wake it. |
+| `metronome review` | One review cycle per task, refused on the second call. |
+| `metronome deploy` | The repository's `[deploy]` command, on the fetched and fast-forwarded base. |
+| `metronome prompt` | The exact prompt an agent would receive, framed by `prompts.json`. |
+| `metronome checks run` / `converge check` | The task's own checks; the diff against the declared files. |
+| `metronome run` / `serve` / `send` | One turn in a worktree; a parked session; the message that wakes it. |
+| `metronome deliver` / `daemon` / `config show` | Push and open the PR; the loop; where every setting comes from. |
+
+In maki, the same pipeline is reachable as subcommands of one `/metronome` dispatcher, with a
+panel and natural-language routing on top.
 
 | Command | What it does |
 | --- | --- |
