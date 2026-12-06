@@ -426,8 +426,16 @@ install_engine() {
     log "would install $source -> $bindir/metronome"
   else
     mkdir -p "$bindir"
-    cp "$source" "$bindir/metronome"
-    chmod +x "$bindir/metronome"
+    # Written beside the target and renamed into place: a running `metronome
+    # serve` holds the old inode, and `cp` onto a busy executable fails with
+    # "Text file busy". A rename never does, and the running session keeps its
+    # own copy until it ends.
+    staged="$bindir/.metronome.new.$$"
+    cp "$source" "$staged" && chmod +x "$staged" && mv -f "$staged" "$bindir/metronome" || {
+      rm -f "$staged"
+      echo "error: cannot install $bindir/metronome" >&2
+      exit 1
+    }
     log "installed binary -> $bindir/metronome"
   fi
 
@@ -459,4 +467,4 @@ echo "Done. The skill is installed for maki AND for vibe, and metronome is on PA
 echo "  maki : /reload (skills and plugin are read from disk at reload)"
 echo "  vibe : open a session in your project; the skill is read on start, /reload also works"
 echo "  then : metronome doctor   (in the project: does this checkout have everything?)"
-echo "  if the binary is 'Text file busy', close the agent sessions, then re-run."
+echo "  a running agent keeps its own copy; the new binary is live on the next call."
