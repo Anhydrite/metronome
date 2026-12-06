@@ -18,6 +18,7 @@ metronome doctor                     # is a fresh session enough? every gap is n
 metronome plan check                 # is .metronome/plan.json sound?
 metronome board                      # where is every task? (text)
 metronome board --json               # the same, for a script
+metronome status --watch --interval 2   # the board again and again, read-only
 metronome tick --max-parallel 2      # one drain pass: start, dead, wait
 metronome tick --deliver             # the same pass, plus push what is green
 metronome daemon --interval 15       # the loop, if you are not the loop
@@ -62,7 +63,10 @@ exit code is the verdict. It writes nothing.
 3. **To answer "where are we"**, run `metronome board` (or `--json` when you need
    to parse). Report the rows as they are: `queued` is not "in progress", `dead`
    is not "running", and a token count of `0` means the backend reported none, not
-   that the turn was free.
+   that the turn was free. To keep looking without touching anything, run
+   `metronome status --watch` (optionally `--interval SECS`, floor one second):
+   it refreshes the same board, decides nothing and writes nothing, and exits 0
+   on `Ctrl-C` or `SIGTERM`.
 4. **To prove a task**, run `metronome checks run --task T-…`. It runs the
    task's declared `checks` and writes `<state>/checks/<task>.json`; a red report
    exits non-zero and names the failing command with its last printed line. A

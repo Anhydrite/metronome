@@ -120,7 +120,16 @@ error: the file is the record and tmux is the fast reader in front of it.
 ```bash
 metronome board                   # aligned table, plan order
 metronome board --json            # the same rows, for a panel or a script
+metronome status                  # the same board under its status name
+metronome status --watch          # refresh it in place, read-only
+metronome status --watch --interval 2   # the same, with an explicit interval
 ```
+
+`status --watch` is the way to look without touching. It re-reads the plan and
+every annex on each frame, so a task that moved shows up on the next refresh; it
+decides nothing, dispatches nothing, and writes nothing -- the state directory is
+byte-identical before and after a watch. `--interval` is in seconds, with a floor
+of one second; `Ctrl-C` (or `SIGTERM`) closes the watch and exits 0.
 
 ```text
 plan: base main · 2 task(s) · epic(s) E-20261202-aaaa (a portable engine) · 1 in flight

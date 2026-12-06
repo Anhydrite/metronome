@@ -8,6 +8,8 @@ use crate::annex::{self, elapsed_text, Annex};
 use crate::plan::Plan;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
@@ -40,6 +42,49 @@ pub struct Board {
 
 /// A task with no annex yet: the plan knows it, no agent has touched it.
 pub const QUEUED: &str = "queued";
+
+/// The watch never refreshes faster than this: a terminal redraw loop is not a
+/// scheduler, and a floor keeps `--interval 0` from spinning a core.
+pub const MIN_WATCH_INTERVAL_SECS: u64 = 1;
+pub const DEFAULT_WATCH_INTERVAL_SECS: u64 = 2;
+
+/// The interval actually slept between two frames, with the floor applied.
+pub fn watch_interval(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.max(MIN_WATCH_INTERVAL_SECS))
+}
+
+/// Render the board, sleep, render it again, until `stop` is set. The plan and
+/// the annexes are re-read every frame, so a plan edited or an agent that
+/// reported while the watch ran shows up on the next refresh. This only reads:
+/// it never writes an annex, a check report or a plan.
+pub fn watch<F>(
+    plan_path: &Path,
+    state_dir: &Path,
+    interval: Duration,
+    stop: &AtomicBool,
+    mut draw: F,
+) where
+    F: FnMut(&Board),
+{
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let plan = Plan::load(plan_path).ok();
+        let mut board = Board::collect(plan.as_ref(), state_dir);
+        board.header = format!("{} · {} in flight", board.header, board.in_flight());
+        draw(&board);
+
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+}
 
 impl Board {
     pub fn collect(plan: Option<&Plan>, state_dir: &Path) -> Board {
@@ -289,5 +334,60 @@ mod tests {
         let json = board.to_json();
         assert!(json.contains("\"phase\": \"blocked\""), "{json}");
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                    out.push((relative, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    #[test]
+    fn the_watch_interval_has_a_floor() {
+        assert_eq!(watch_interval(0), Duration::from_secs(MIN_WATCH_INTERVAL_SECS));
+        assert_eq!(watch_interval(MIN_WATCH_INTERVAL_SECS), Duration::from_secs(MIN_WATCH_INTERVAL_SECS));
+        assert_eq!(watch_interval(9), Duration::from_secs(9));
+    }
+
+    #[test]
+    fn watching_renders_the_board_and_writes_nothing() {
+        let root = temp_state("watch");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        write(&state, &Annex::new("T-watch", "running")).unwrap();
+        let plan_path = root.join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"version":1,"base_ref":"main","epics":[],"tasks":[{"id":"T-watch","title":"watch it","files":["x"],"acceptance":["it works"],"checks":["true"],"role":"implementer"}]}"#,
+        )
+        .unwrap();
+
+        let before = snapshot(&state);
+        let stop = AtomicBool::new(false);
+        let mut frames = 0;
+        watch(&plan_path, &state, Duration::from_millis(1), &stop, |board| {
+            assert!(board.render().contains("T-watch"), "{}", board.render());
+            frames += 1;
+            if frames == 3 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        });
+
+        assert_eq!(frames, 3);
+        assert_eq!(snapshot(&state), before, "a watch must leave the state directory byte-identical");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

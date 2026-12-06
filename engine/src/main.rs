@@ -26,14 +26,17 @@ mod worktree;
 mod tmux;
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn usage(code: i32) -> ! {
     eprintln!(
         "usage:
   metronome plan check [PATH]                      (default .metronome/plan.json)
   metronome board [--json] [--plan PATH] [--state-dir DIR]
+  metronome status [--watch] [--interval SECS] [--json] [--plan PATH] [--state-dir DIR]
   metronome annex report --task ID --phase PHASE [--role R] [--state-dir DIR]
                        [--session NAME] [--model M] [--progress TEXT]
                        [--tokens N] [--started-at EPOCH]
@@ -120,6 +123,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("plan") => cmd_plan(&args[1..]),
         Some("board") => cmd_board(&args[1..]),
+        Some("status") => cmd_status(&args[1..]),
         Some("annex") => cmd_annex(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("tick") => cmd_tick(&args[1..]),
@@ -175,9 +179,35 @@ fn cmd_plan(args: &[String]) -> i32 {
 }
 
 fn cmd_board(args: &[String]) -> i32 {
+    cmd_status(args)
+}
+
+/// `status` is the board, with one extra permission: `--watch` refreshes it in
+/// place. It never decides and never writes; a signal closes the watch with 0.
+fn cmd_status(args: &[String]) -> i32 {
     let flags = flags(args);
-    let plan = plan::Plan::load(&plan_path(&flags));
-    let mut board = board::Board::collect(plan.as_ref().ok(), &state_dir(&flags));
+    let plan_file = plan_path(&flags);
+    let state = state_dir(&flags);
+    if flags.contains_key("watch") {
+        let seconds = flags
+            .get("interval")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(board::DEFAULT_WATCH_INTERVAL_SECS);
+        let interval = board::watch_interval(seconds);
+        WATCH_STOP.store(false, Ordering::SeqCst);
+        install_watch_signals();
+        let interactive = std::io::stdout().is_terminal();
+        board::watch(&plan_file, &state, interval, &WATCH_STOP, |board| {
+            if interactive {
+                print!("\x1b[2J\x1b[H");
+            }
+            println!("{}", board.render());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        });
+        return 0;
+    }
+    let plan = plan::Plan::load(&plan_file);
+    let mut board = board::Board::collect(plan.as_ref().ok(), &state);
     board.header = format!("{} · {} in flight", board.header, board.in_flight());
     if flags.contains_key("json") {
         println!("{}", board.to_json());
@@ -185,6 +215,29 @@ fn cmd_board(args: &[String]) -> i32 {
         println!("{}", board.render());
     }
     0
+}
+
+/// Set by SIGINT/SIGTERM so a closed watch leaves through the normal return path
+/// and exits 0 instead of being killed by the default signal action.
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+extern "C" fn watch_signal(_number: i32) {
+    WATCH_STOP.store(true, Ordering::SeqCst);
+}
+
+extern "C" {
+    fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+fn install_watch_signals() {
+    // Safety: the handler only stores into an atomic, which is async-signal safe.
+    unsafe {
+        signal(SIGINT, watch_signal);
+        signal(SIGTERM, watch_signal);
+    }
 }
 
 fn cmd_annex(args: &[String]) -> i32 {
