@@ -59,6 +59,15 @@ return function()
   -- The binary a caller named wins, and nothing else is consulted.
   eq(engine.binary({ binary = "/opt/metronome" }), "/opt/metronome", "an explicit binary wins")
 
+  -- A checkout that has been built answers with its own binary, before PATH is
+  -- consulted: that is what a contributor has before installing anything.
+  local checkout = maki.fs.joinpath(base, "checkout")
+  maki.fs.mkdir(maki.fs.joinpath(checkout, "engine", "target", "debug"), { parents = true })
+  local built = maki.fs.joinpath(checkout, "engine", "target", "debug", "metronome")
+  maki.fs.write(built, "#!/bin/sh\nexit 0\n")
+  eq(engine.binary({ cwd = checkout }), built, "a built checkout answers first")
+  eq(engine.binary({ cwd = base }), "metronome", "otherwise the installed command is used")
+
   -- The board is the engine's answer, decoded -- not a second rendering of it.
   local board, board_err = engine.board({ binary = fake, plan = "p.json", state_dir = "s" })
   eq(board_err, nil, "the board reads: " .. tostring(board_err))

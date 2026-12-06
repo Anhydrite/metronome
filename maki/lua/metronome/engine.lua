@@ -11,17 +11,15 @@ local M = {}
 
 M.NAME = "metronome"
 
--- Where the binary comes from: what the caller named, then METRONOME_ENGINE,
--- then the engine's own debug build in the checkout -- which is what a
--- contributor has before installing anything -- and finally `metronome` on PATH.
+-- Where the binary comes from: what the caller named, then the engine's own debug
+-- build in the checkout -- which is what a contributor has before installing
+-- anything -- and finally `metronome` on PATH, which is where the installer puts
+-- it. No environment variable: reading one costs the `env` permission, and a
+-- module that can run without a permission should not ask for it.
 function M.binary(opts)
   opts = opts or {}
   if opts.binary and opts.binary ~= "" then
     return opts.binary
-  end
-  local from_env = maki.uv.os_getenv("METRONOME_ENGINE")
-  if from_env and from_env ~= "" then
-    return from_env
   end
   if opts.cwd then
     local local_build = maki.fs.joinpath(opts.cwd, "engine", "target", "debug", "metronome")
