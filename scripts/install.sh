@@ -2,7 +2,7 @@
 # install.sh — Install the Metronome maki plugin.
 #
 # Usage:
-#   ./scripts/install.sh [--dry-run] [--force] [--install-deps] [--help]
+#   ./scripts/install.sh [--dry-run] [--force] [--help]
 #
 # Target:
 #   $MAKI_CONFIG_DIR, else $XDG_CONFIG_HOME/maki, else ~/.config/maki.
@@ -23,11 +23,11 @@
 # --force replaces init.lua and plugin.toml instead of merging them. The lua
 # modules are always updated, because they are the plugin itself.
 #
-# --install-deps installs what the engine needs before building it: git, curl,
-# python3 (+jsonschema), jq, tmux and a C toolchain from the system package
-# manager, then Rust from rustup when cargo is missing. It never runs unless
-# asked: an installer that silently changes the machine is a surprise, not a
-# convenience.
+# Whatever the engine needs and the machine lacks -- git, curl, python3
+# (+jsonschema), jq, tmux, a C toolchain, and Rust when cargo is missing -- is
+# installed by default with the machine's own package manager, then rustup. Set
+# INSTALL_DEPS=false to only be told what is missing (CI does), and --dry-run
+# always stops at the advice.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,7 +39,6 @@ END_MARK="-- <<< metronome <<<"
 DRY_RUN=false
 FORCE=false
 NO_ENGINE=false
-INSTALL_DEPS=false
 BINARY=""
 
 usage() {
@@ -49,7 +48,6 @@ Usage: $0 [--dry-run] [--force] [--help]
   --dry-run   Print what would change; write nothing.
   --force     Replace init.lua and plugin.toml instead of merging them.
   --no-engine Skip the metronome binary and the skill (plugin only).
-  --install-deps Install the system and Rust dependencies the engine needs.
   --binary PATH  Copy PATH as <prefix>/bin/metronome instead of building.
   --help      Show this help.
 
@@ -58,6 +56,7 @@ Environment:
   VIBE_DIR          Vibe home (default: ~/.vibe); the skill goes to its skills/
   PREFIX            Where the binary goes (default: ~/.local, so ~/.local/bin)
   SKIP_BUILD        true: install the existing engine/target/release/metronome
+  INSTALL_DEPS      false: only name the missing dependencies, install nothing
 EOF
 }
 
@@ -66,7 +65,6 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=true ;;
     --force|-f) FORCE=true ;;
     --no-engine) NO_ENGINE=true ;;
-    --install-deps) INSTALL_DEPS=true ;;
     --binary)
       shift
       BINARY="${1:-}"
@@ -305,7 +303,7 @@ package_manager() {
 }
 
 # Install a dependency set with the machine's own package manager. Only ever
-# called when --install-deps is passed.
+# called when something is missing and the caller did not opt out.
 install_system_deps() {
   local pm
   pm="$(package_manager)"
@@ -361,21 +359,26 @@ ensure_deps() {
   missing="$(missing_deps $need tmux jq | tr '\n' ' ')"
   missing="${missing% }"
 
-  if [[ "$INSTALL_DEPS" == true ]]; then
+  if [[ -z "$missing" ]]; then
+    return 0
+  fi
+
+  # Installing what is missing is the default; --dry-run and INSTALL_DEPS=false
+  # stop at the advice, so a rehearsal never touches the machine and CI can test
+  # the message.
+  if [[ "$DRY_RUN" != true && "${INSTALL_DEPS:-true}" != false ]]; then
     install_system_deps || return 1
     if [[ "$need" == *cargo* ]] && ! install_rust; then
-      echo "error: Rust could not be installed; pass --binary PATH or install cargo" >&2
+      echo "error: Rust could not be installed; pass --binary PATH or install cargo by hand" >&2
       return 1
     fi
     return 0
   fi
-
-  [[ -z "$missing" ]] && return 0
   log "missing: $missing"
   if [[ "$need" == *cargo* ]] && ! command -v cargo >/dev/null 2>&1; then
     log "cargo is required to build the engine (or pass --binary PATH)"
   fi
-  log "fix: ./scripts/install.sh --install-deps   (system packages + rustup)"
+  log "run without --dry-run to install them (INSTALL_DEPS=false opts out)"
   # tmux and jq are for the pipeline at run time, not to build it: say so and go
   # on rather than refusing the plugin install because a runtime tool is absent.
   for name in $missing; do

@@ -133,11 +133,12 @@ ok help
 
 # 7. Dependencies -------------------------------------------------------------
 #
-# The installer never changes the machine by itself: without --install-deps it
-# names what is missing and how to fix it, and it refuses only when the engine
-# cannot be built (cargo absent). A caller who brings a binary needs no Rust.
+# Installing what is missing is the default. INSTALL_DEPS=false is the escape
+# hatch CI uses: the installer then names the gaps and refuses only when the
+# engine cannot be built (cargo absent). A caller who brings a binary needs no
+# Rust, and --dry-run never touches the machine.
 
-"$INSTALL" --help | grep -q -- '--install-deps' || fail "--help does not document --install-deps"
+"$INSTALL" --help | grep -q -- '--install-deps' && fail "--install-deps is gone: installing is the default"
 
 # A PATH without cargo and without the engine's build tools: the advice appears,
 # and the run refuses rather than installing the plugin and pretending.
@@ -146,15 +147,29 @@ mkdir -p "$BARE"
 for tool in bash sh env dirname pwd cat cp chmod mkdir rm grep sed tr mv date; do
   [[ -x "$(command -v "$tool" 2>/dev/null || true)" ]] && ln -sf "$(command -v "$tool")" "$BARE/$tool"
 done
-if PATH="$BARE" "$INSTALL" --dry-run >"$TMP/nodeps.out" 2>&1; then
+if PATH="$BARE" INSTALL_DEPS=false "$INSTALL" --dry-run >"$TMP/nodeps.out" 2>&1; then
   fail "the installer accepted a checkout it cannot build"
 fi
 grep -q 'missing:.*cargo' "$TMP/nodeps.out" || fail "the missing dependency was not named"
-grep -q -- '--install-deps' "$TMP/nodeps.out" || fail "the fix was not offered"
+grep -q 'INSTALL_DEPS=false' "$TMP/nodeps.out" || fail "the way out was not named"
 # --binary is the way out for a machine without Rust: no cargo needed, no refusal.
-PATH="$BARE" "$INSTALL" --dry-run --binary "$STUB" >"$TMP/binary.out" 2>&1 \
+PATH="$BARE" INSTALL_DEPS=false "$INSTALL" --dry-run --binary "$STUB" >"$TMP/binary.out" 2>&1 \
   || fail "--binary was refused on a machine without cargo"
 grep -q 'would install' "$TMP/binary.out" || fail "--binary did not plan the install"
+# A fake apt-get proves the default path calls the machine's package manager
+# rather than only advising. The fake records the call and installs nothing.
+FAKEBIN="$TMP/fakebin"
+mkdir -p "$FAKEBIN"
+printf '#!/bin/sh\necho "$@" >> "%s/apt.log"\nexit 0\n' "$TMP" > "$FAKEBIN/apt-get"
+chmod +x "$FAKEBIN/apt-get"
+for tool in bash sh env dirname pwd cat cp chmod mkdir rm grep sed tr mv date; do
+  [[ -x "$(command -v "$tool" 2>/dev/null || true)" ]] && ln -sf "$(command -v "$tool")" "$FAKEBIN/$tool"
+done
+PATH="$FAKEBIN" "$INSTALL" --dry-run --binary "$STUB" >/dev/null 2>&1 || true
+# --dry-run stops at the advice, so nothing is installed; without it the fake is called.
+PATH="$FAKEBIN" "$INSTALL" --binary "$STUB" >"$TMP/auto.out" 2>&1 || true
+[[ -f "$TMP/apt.log" ]] || fail "the installer did not install a missing dependency by default"
+grep -q 'install' "$TMP/apt.log" || fail "the package manager was called without an install"
 ok dependencies
 
 echo "PASS"
