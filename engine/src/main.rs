@@ -15,6 +15,7 @@ mod annex;
 mod board;
 mod checks;
 mod deliver;
+mod mcp;
 mod config;
 mod converge;
 mod plan;
@@ -63,7 +64,9 @@ fn usage(code: i32) -> ! {
   metronome ask --task ID --question TEXT [--state-dir DIR]
   metronome answer --task ID --text TEXT [--state-dir DIR]
   metronome review --task ID --repo DIR [--command TEMPLATE] (one cycle, never two)
-  metronome deploy --task ID --repo DIR [--config PATH] [--base-ref BRANCH]"
+  metronome deploy --task ID --repo DIR [--config PATH] [--base-ref BRANCH]
+  metronome mcp [--plan PATH] [--state-dir DIR] [--repo DIR] [--base-ref BRANCH]
+                (Model Context Protocol over stdin/stdout: the same pipeline, as tools)"
     );
     std::process::exit(code)
 }
@@ -147,6 +150,7 @@ fn main() {
         Some("answer") => cmd_answer(&args[1..]),
         Some("review") => cmd_review(&args[1..]),
         Some("deploy") => cmd_deploy(&args[1..]),
+        Some("mcp") => mcp::serve(&args[1..]),
         _ => usage(2),
     };
     std::process::exit(code);

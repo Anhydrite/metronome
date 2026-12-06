@@ -4,6 +4,34 @@ Metronome keeps its work in JSON and its agents in tmux. Two homes, one rule: th
 plan is a decision and lives in the repository, the runtime is a fact and lives
 outside it.
 
+## Two surfaces, one engine
+
+The engine is a binary and a JSON plan. Everything below is reachable from any
+session that can run a command:
+
+```bash
+metronome status                  # the board
+metronome tick --max-parallel 4   # one launcher pass, one tmux session per agent
+metronome mcp                     # the same pipeline as an MCP server
+```
+
+`metronome mcp` speaks Model Context Protocol over stdin/stdout: `initialize`,
+`tools/list`, `tools/call`, with `metronome_status`, `metronome_tick`,
+`metronome_answer`, `metronome_ask`, `metronome_review`, `metronome_deploy`,
+`metronome_prompt` and `metronome_logs`. Each tool runs the subcommand it is
+named after, so the tool surface cannot drift from the CLI. It is registered in
+Vibe with:
+
+```bash
+vibe mcp add metronome --transport stdio --command metronome --arg mcp
+```
+
+The server resolves the plan, the repository and the state directory from the
+directory it is started in, absolutely: a tool call made from another directory
+still reads the session's pipeline. A client that does not mount MCP tools (or a
+session started before the server was added) drives the same commands through the
+shell, guided by the `metronome-engine` skill.
+
 ## The plan: `.metronome/plan.json`
 
 A commit, reviewed in a diff. It says what work exists, how it depends on other

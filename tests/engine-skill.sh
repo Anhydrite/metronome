@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "init" "doctor" "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver" "ask" "answer" "review" "deploy" "prompt"; do
+for sub in "init" "doctor" "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver" "ask" "answer" "review" "deploy" "prompt" "mcp"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -185,6 +185,28 @@ printf 'dirty\n' >> "$WORK/marker"
 "$BIN" deploy --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" --plan "$WORK/.metronome/plan.json" >/dev/null 2>&1 \
   && fail "deploy shipped a dirty tracked tree"
 ok review-and-deploy
+
+# `metronome mcp` is the same pipeline over stdio: a client lists the tools and
+# a call reaches the board. One JSON-RPC message per line, in and out.
+MCPOUT="$TMP/mcp.out"
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"metronome_status","arguments":{}}}' \
+  | "$BIN" mcp --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state-mcp" > "$MCPOUT" \
+  || fail "metronome mcp refused the handshake"
+python3 - "$MCPOUT" <<'PY'
+import json, sys
+messages = [json.loads(line) for line in open(sys.argv[1])]
+assert len(messages) == 3, f"a notification must not be answered: {messages}"
+tools = [tool["name"] for tool in messages[1]["result"]["tools"]]
+for name in ("metronome_status", "metronome_tick", "metronome_answer", "metronome_logs"):
+    assert name in tools, f"{name} is not offered: {tools}"
+board = messages[2]["result"]["content"][0]["text"]
+assert "T-" in board, board
+PY
+ok mcp-server
 
 # The phases the skill talks about are the phases the engine accepts.
 for phase in running verifying done blocked dead; do
