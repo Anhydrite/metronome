@@ -454,10 +454,9 @@
       ],
       "acceptance": [
         "what starts, waits, retries or is dead is decided by `metronome tick` and nowhere else",
-        "runtime.lua is reduced to what the panel needs: the board, the log tail, and the commands a human sends",
-        "the tools the conductor exposes answer from `metronome board --json` and `metronome send`, never from state.json",
-        "bash tests/run-lua.sh and scripts/e2e.sh stay green",
-        "a cut declares as must-change only what it certainly rewrites: every other file that merely mentions the module is may-change, so a necessary one-line swap is not a divergence"
+        "the tools keep their names -- metronome_submit, metronome_status, metronome_answer, metronome_retry, metronome_proceed, metronome_logs, metronome_wait -- and each one is implemented over the CLI (tick, board --json, send, annex report), never over state.json",
+        "pipeline.lua is deleted; runtime.lua is reduced to what the panel needs: the board, the log tail, and the commands a human sends",
+        "bash tests/run-lua.sh, tests/engine-skill.sh and scripts/e2e.sh stay green"
       ],
       "checks": [
         "bash tests/run-lua.sh",
