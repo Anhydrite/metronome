@@ -126,7 +126,14 @@ impl Board {
                     .filter(|dep| !done.contains(dep))
                     .cloned()
                     .collect();
-                rows.push(row(&task.id, &task.title, annex, now, waiting_on, false));
+                // An operation is not a change: the board says so, because a
+                // reader who expects a diff and a merge would misread the row.
+                let title = if task.is_ops() {
+                    format!("[ops] {}", task.title)
+                } else {
+                    task.title.clone()
+                };
+                rows.push(row(&task.id, &title, annex, now, waiting_on, false));
             }
         } else {
             notes.push("no plan: only the agents that reported are shown".to_string());
@@ -279,6 +286,8 @@ mod tests {
             checks: vec!["cargo test".to_string()],
             base_ref: None,
             role: None,
+            kind: None,
+            command: None,
         }
     }
 

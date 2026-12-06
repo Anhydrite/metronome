@@ -15,6 +15,8 @@ An autonomous delivery pipeline that runs as a [maki](https://github.com/Anhydri
 
 You bring an intention. Metronome turns it into tasks, asks the questions that block work, and drives each task through implementation, checks, review, merge and deploy. You stay the conductor: you set the tempo, answer what only you can answer, and read the delivery report.
 
+**Two kinds of task.** Most sheets change code: files, checks, a branch, a review, a merge. Some intentions are operations -- rename a customer's machine, rotate a secret, drain a node. Those get `"kind": "ops"` and a `command` instead of files: no worktree, no branch, no review, and the command's own output is the evidence. One lane for code, one lane for the machine.
+
 **One engine, two ways to drive it.** The pipeline is a binary (`metronome`) plus a JSON plan (`.metronome/plan.json`), with one tmux session per agent. A Vibe or maki session drives it through the shell (the `metronome-engine` skill says which command answers which question); the maki plugin adds the panel and the natural-language surface on top. No server, no protocol, nothing to keep alive between turns: the plan is a file, the sessions are tmux, and the board is the truth.
 
 Metronome never writes code itself. It orchestrates five roles — qualifier, analyst, implementer, reviewer, deployer — each in its own session and git worktree, and it reports what the pipeline recorded, never what a model claimed.

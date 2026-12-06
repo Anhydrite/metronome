@@ -44,6 +44,33 @@ pub fn render_prompt_with(
     }
     out.push_str(&format!("You are the {role} for task {}.\n\n", task.id));
     out.push_str(&format!("Title: {}\n\n", task.title));
+    if task.is_ops() {
+        // An operation has no diff and no branch. Saying so in the prompt is what
+        // keeps an agent from inventing a commit to look productive.
+        out.push_str("This is an operation on the running system, not a change to the code.\n");
+        if let Some(command) = &task.command {
+            out.push_str(&format!("The command that performs and proves it:\n`{command}`\n"));
+        }
+        out.push_str("\nDone means:\n");
+        for line in &task.acceptance {
+            out.push_str(&format!("- {line}\n"));
+        }
+        out.push_str(
+            "\nWork in the repository you were given, in place. Do not create a branch,\n\
+             do not commit, do not open a pull request. Report what the command printed:\n\
+             its exit code and its output are the evidence a human will read. If the\n\
+             operation needs a decision that is not yours, ask with `metronome ask`.\n",
+        );
+        if !message.trim().is_empty() {
+            out.push_str(&format!("\nA human woke this session with:\n{}\n", message.trim()));
+        }
+        if let Some(suffix) = &suffix {
+            out.push_str("\n");
+            out.push_str(suffix);
+            out.push_str("\n");
+        }
+        return out;
+    }
     out.push_str("Change these files:\n");
     for path in &task.files {
         out.push_str(&format!("- {path}\n"));
@@ -164,6 +191,9 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     // A task with a repository gets its own worktree and branch; a task without
     // one runs where the caller pointed, which is what the tests use.
     let (cwd_path, worktree) = match repo {
+        // An operation is not a change: there is no branch to cut, so it works in
+        // the repository the human named, not in a copy of it.
+        Some(repo) if task.is_ops() => (repo.display().to_string(), None),
         Some(repo) => {
             let path = crate::worktree::ensure(repo, state_dir, &task.id, base_ref)?;
             (path.display().to_string(), Some(path))
@@ -280,7 +310,10 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
             },
             None => None,
         };
-        let report = checks::run(state_dir, &task.id, cwd, &task.checks, timeout_secs)?;
+        // The proof is the operation's own command for an ops task: it both does
+        // the work and prints what happened, so a green report *is* the evidence.
+        let proofs = task.proofs();
+        let report = checks::run(state_dir, &task.id, cwd, &proofs, timeout_secs)?;
         record.updated_at = annex::now();
         match (divergence, report.ok) {
             (Some(reason), _) => {
@@ -289,7 +322,12 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
             }
             (None, true) => {
                 record.phase = "done".to_string();
-                record.progress = Some(format!("{} check(s) green", report.ran));
+                record.progress = Some(if task.is_ops() {
+                    // An operation has no suite: what went green is the command.
+                    format!("operation green ({})", task.command.clone().unwrap_or_default())
+                } else {
+                    format!("{} check(s) green", report.ran)
+                });
             }
             (None, false) => {
                 record.phase = "blocked".to_string();
@@ -342,6 +380,7 @@ mod tests {
             checks: vec!["true".to_string()],
             base_ref: None,
             role: None,
+            ..Default::default()
         }
     }
 

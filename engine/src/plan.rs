@@ -37,6 +37,7 @@ pub struct Epic {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[derive(Default)]
 pub struct Task {
     pub id: String,
     pub title: String,
@@ -64,6 +65,32 @@ pub struct Task {
     #[serde(default)]
     #[allow(dead_code)]
     pub role: Option<String>,
+    /// `code` (the default) changes a tracked tree and ends in a branch to review
+    /// and merge. `ops` acts on a running system: nothing to diff, nothing to
+    /// merge -- the operation itself is the work, and its output is the proof.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// For an `ops` task: the command that performs the operation and prints what
+    /// happened. It replaces both `files` and `checks`, because there is no tree
+    /// to change and no suite to run.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+impl Task {
+    /// An operation, not a change: no worktree, no branch, no review of a diff.
+    pub fn is_ops(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("ops"))
+    }
+
+    /// What proves the task: the operation's command for an `ops` task, the
+    /// declared checks for a code task.
+    pub fn proofs(&self) -> Vec<String> {
+        match &self.command {
+            Some(command) if self.is_ops() => vec![command.clone()],
+            _ => self.checks.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,12 +188,34 @@ impl Plan {
             }
             // An empty sheet is the defect this contract exists to make visible:
             // nothing to change and nothing to satisfy is not a task.
-            if task.files.is_empty() {
-                findings.push(Finding {
+            // The kind is the contract: a typo would silently become a code task
+            // with an empty sheet, so an unknown kind is refused by name.
+            match task.kind.as_deref() {
+                None | Some("code") | Some("ops") => {}
+                Some(other) => findings.push(Finding {
                     task: Some(task.id.clone()),
                     severity: Severity::Blocking,
-                    message: "no file to change (`files` is empty)".to_string(),
-                });
+                    message: format!("unknown kind {other:?}: it is `code` or `ops`"),
+                }),
+            }
+            if task.is_ops() {
+                // An operation has a command and an acceptance, and nothing else:
+                // demanding a file or a check would force a fake diff.
+                if task.command.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    findings.push(Finding {
+                        task: Some(task.id.clone()),
+                        severity: Severity::Blocking,
+                        message: "an ops task needs the `command` it runs and proves".to_string(),
+                    });
+                }
+            } else {
+                if task.files.is_empty() {
+                    findings.push(Finding {
+                        task: Some(task.id.clone()),
+                        severity: Severity::Blocking,
+                        message: "no file to change (`files` is empty)".to_string(),
+                    });
+                }
             }
             if task.acceptance.is_empty() {
                 findings.push(Finding {
@@ -175,7 +224,7 @@ impl Plan {
                     message: "no acceptance criterion (`acceptance` is empty)".to_string(),
                 });
             }
-            if task.checks.is_empty() {
+            if task.checks.is_empty() && !task.is_ops() {
                 findings.push(Finding {
                     task: Some(task.id.clone()),
                     severity: Severity::Blocking,
@@ -303,6 +352,7 @@ mod tests {
             checks: vec!["bash scripts/validate.sh".to_string()],
             base_ref: None,
             role: None,
+            ..Default::default()
         }
     }
 
@@ -329,6 +379,34 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("no file to change")), "{messages:?}");
         assert!(messages.iter().any(|m| m.contains("no acceptance criterion")), "{messages:?}");
         assert!(messages.iter().any(|m| m.contains("no check to run")), "{messages:?}");
+    }
+
+    /// An operation is a task with a command and no tree: demanding a file or a
+    /// check would force a fake diff, which is exactly what a human asked us to
+    /// stop doing.
+    #[test]
+    fn an_ops_task_needs_a_command_and_no_file() {
+        let mut ops = task("T-ops", "rename the machine");
+        ops.kind = Some("ops".to_string());
+        ops.files.clear();
+        ops.checks.clear();
+        ops.command = Some("anhywhere rename asd olivier".to_string());
+        assert_eq!(blocking(&plan(vec![ops.clone()])), Vec::<String>::new());
+
+        ops.command = None;
+        let messages = blocking(&plan(vec![ops]));
+        assert!(
+            messages.iter().any(|m| m.contains("an ops task needs the `command`")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused_by_name() {
+        let mut odd = task("T-kind", "a typo");
+        odd.kind = Some("opps".to_string());
+        let messages = blocking(&plan(vec![odd]));
+        assert!(messages.iter().any(|m| m.contains("unknown kind")), "{messages:?}");
     }
 
     #[test]

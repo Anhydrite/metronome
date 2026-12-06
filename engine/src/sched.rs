@@ -130,6 +130,8 @@ mod tests {
             checks: vec!["cargo test".to_string()],
             base_ref: None,
             role: None,
+            kind: None,
+            command: None,
         }
     }
 

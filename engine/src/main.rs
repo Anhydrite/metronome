@@ -507,9 +507,16 @@ fn cmd_tick(args: &[String]) -> i32 {
         // caller happens to stand in: `tick` started from a checkout must isolate
         // the turn by itself, or the convergence has no branch to compare and a
         // model writes straight into the live working tree.
-        let repo = flags.get("repo").cloned().or_else(|| {
-            crate::worktree::is_repository(Path::new(&cwd)).then(|| cwd.clone())
-        });
+        // An ops task runs in the tree as it stands: no worktree, no branch, so
+        // `tick` hands it the repository itself rather than a copy of it.
+        let ops = plan.task(task).map(|entry| entry.is_ops()).unwrap_or(false);
+        let repo = if ops {
+            flags.get("repo").cloned().or_else(|| Some(cwd.clone()))
+        } else {
+            flags.get("repo").cloned().or_else(|| {
+                crate::worktree::is_repository(Path::new(&cwd)).then(|| cwd.clone())
+            })
+        };
         // The sheet may name the branch it is cut from -- a task that edits the
         // engine cannot be forked from a base that does not carry it yet. The
         // per-task word wins over the plan's, which is the fallback.
@@ -644,6 +651,12 @@ fn cmd_converge(args: &[String]) -> i32 {
         eprintln!("FAIL {task_id} is not a task in {}", path.display());
         return 1;
     };
+    // Convergence compares a diff against the plan's file list. An operation has
+    // neither, so this check has nothing to compare and says so.
+    if task.is_ops() {
+        eprintln!("FAIL {task_id} is an ops task: no diff, so no convergence to check");
+        return 1;
+    }
     let base_ref = flags
         .get("base-ref")
         .cloned()
@@ -785,6 +798,12 @@ fn cmd_review(args: &[String]) -> i32 {
         eprintln!("FAIL {task_id} is not a task in {}", path.display());
         return 1;
     };
+    // A review reads a diff. An operation has none, so a review of it would be a
+    // verdict on nothing; its proof is the command's own output.
+    if task.is_ops() {
+        eprintln!("FAIL {task_id} is an ops task: there is no diff to review, its proof is `command`");
+        return 1;
+    }
     let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "verifying"));
     // The review is one more turn of the same task, not a new task: what the
     // implementer spent and which role owns the sheet must survive it.
@@ -1212,6 +1231,12 @@ fn cmd_deliver(args: &[String]) -> i32 {
         eprintln!("FAIL {task_id} is not a task in {}", path.display());
         return 1;
     };
+    // Delivery pushes a branch and opens a pull request. An operation produced
+    // neither: its evidence is the command's report, not a commit.
+    if task.is_ops() {
+        eprintln!("FAIL {task_id} is an ops task: there is no branch to push or merge");
+        return 1;
+    }
     let config = config::load(&config::path_for(flags.get("config"), "."))
         .ok()
         .flatten()

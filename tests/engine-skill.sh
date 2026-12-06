@@ -229,6 +229,55 @@ grep -q '"review": "pass"' "$TMP/state-cfgreview/agents/T-skill-ask.json" \
 ok review-verdict-anywhere
 ok review-and-deploy
 
+# An ops task: an operation, not a change. No worktree, no branch, no review --
+# the command itself does the work and prints the evidence, and `run` must treat
+# the report of that command as the proof, exactly like a code task's checks.
+OPS="$TMP/ops"
+mkdir -p "$OPS/.metronome"
+git -C "$OPS" init -q -b main
+printf 'x\n' > "$OPS/marker"
+git -C "$OPS" -c user.name=t -c user.email=t@t add -A
+git -C "$OPS" -c user.name=t -c user.email=t@t commit -q -m base
+cat > "$OPS/.metronome/plan.json" <<'JSON'
+{
+  "version": 1,
+  "base_ref": "main",
+  "tasks": [
+    {"id": "T-ops-0001", "title": "rename the machine", "kind": "ops",
+     "acceptance": ["the machine answers under its new name"],
+     "command": "printf 'renamed to olivier\\n'"}
+  ]
+}
+JSON
+"$BIN" plan check "$OPS/.metronome/plan.json" | grep -q 'PASS' \
+  || fail "plan check refused an ops task that has a command and an acceptance"
+"$BIN" run --task T-ops-0001 --plan "$OPS/.metronome/plan.json" \
+  --state-dir "$TMP/state-ops" --repo "$OPS" --cwd "$OPS" --command "true" >/dev/null \
+  || fail "run refused an ops task"
+test -d "$TMP/state-ops/worktrees/T-ops-0001" \
+  && fail "an ops task was given a worktree: an operation has no branch"
+grep -q '"ok": true' "$TMP/state-ops/checks/T-ops-0001.json" \
+  || fail "the ops command's output was not recorded as the proof"
+grep -q '"renamed to olivier' "$TMP/state-ops/checks/T-ops-0001.json" \
+  || fail "the ops command's own output is missing from the evidence"
+grep -q '"phase": "done"' "$TMP/state-ops/agents/T-ops-0001.json" \
+  || fail "a green operation was not recorded as done"
+# The three commands that read a diff refuse an operation by name, and the
+# refusal is the answer: capturing it keeps `pipefail` from turning the exit code
+# itself into the test.
+OPS_REFUSALS="$(
+  "$BIN" review --task T-ops-0001 --repo "$OPS" --plan "$OPS/.metronome/plan.json" 2>&1 || true
+  "$BIN" deliver --task T-ops-0001 --repo "$OPS" --plan "$OPS/.metronome/plan.json" 2>&1 || true
+  "$BIN" converge check --task T-ops-0001 --repo "$OPS" --plan "$OPS/.metronome/plan.json" 2>&1 || true
+)"
+for refusal in 'no diff to review' 'no branch to push' 'no convergence to check'; do
+  printf '%s' "$OPS_REFUSALS" | grep -q "$refusal" \
+    || fail "an ops task was not refused by name at '$refusal'"
+done
+"$BIN" board --plan "$OPS/.metronome/plan.json" --state-dir "$TMP/state-ops" | grep -q '\[ops\] rename the machine' \
+  || fail "the board does not mark an ops row"
+ok ops-one-shot
+
 # A per-project state directory reaches the CLI by environment too: the engine
 # exports it for the agents it starts, and an agent that calls `metronome ask`
 # without flags must write where its own pipeline reads.
