@@ -36,6 +36,26 @@ server sit in between -- the plan is a file, the work is tmux sessions, and ever
 answer is a command. The contract is `docs/agent-sessions.md`; the build is
 `scripts/test-engine.sh`.
 
+## Choosing the backend
+
+`[engine].backend` is the command one agent turn runs, with the task prompt on
+its standard input. Two that work, and their traps:
+
+```toml
+# Vibe: the flag is --output (not --output-format), and a headless session
+# refuses bash unless the policy says otherwise.
+backend = "vibe -p --approval-policy auto-approve --output text --max-turns 20"
+
+# maki: stream-json, so the turn's token usage lands in the annex.
+backend = "maki -p --output-format stream-json"
+```
+
+Vibe's text output carries no usage, so `tokens` stays 0 on the board; maki's
+`stream-json` lets the engine read it. Neither prints a review verdict for you:
+a reviewer command must end with the `REVIEW: pass|fail …` line itself, because
+the engine reads the **last** line of the log. Grep the verdict out and echo it,
+so extra chatter or a `Stopped: turn_limit` line cannot bury it.
+
 ## Opening a session
 
 `metronome init` writes the plan and the config (refusing a non-git directory, and

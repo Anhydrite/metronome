@@ -239,6 +239,22 @@ contract is never replaced: a repository frames a turn, it does not rewrite what
 the engine guarantees. `metronome prompt --task T-… [--role reviewer]` prints the
 exact string, so a prompt is inspectable before an agent ever reads it.
 
+## The backend: one command, one turn
+
+`[engine].backend` is a shell line; the task prompt arrives on its standard input,
+so a command with flags needs no escaping. Two proven choices:
+
+| Backend | Command | What to know |
+|---|---|---|
+| Vibe | `vibe -p --approval-policy auto-approve --output text --max-turns 20` | the flag is `--output`; a headless session denies `bash` without the auto-approve policy |
+| maki | `maki -p --output-format stream-json` | `stream-json` carries usage, so the annex counts tokens |
+
+A review is a turn of its own: the engine reads the **last** line of its log, so a
+reviewer command must print `REVIEW: pass|fail <reason>` as its final line. A
+wrapper that greps the model's verdict and echoes it is the reliable shape --
+otherwise a trailing `Stopped: turn_limit` buries the verdict and the task is
+blocked for a reason nobody can see.
+
 ## The worktree: one task, one branch, one tree
 
 A turn never writes in the repository the human is working in. With `--repo`, the
