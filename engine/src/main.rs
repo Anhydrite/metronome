@@ -715,7 +715,7 @@ fn cmd_converge(args: &[String]) -> i32 {
 /// The configuration a fresh project gets: the schema's required keys, the roles
 /// the pipeline knows, and nothing invented. `repo` is absolute because a
 /// generated file knows exactly where it was generated.
-const CONFIG_TEMPLATE: &str = "[project]\nrepo = \"{repo}\"\nbase_ref = \"{base}\"\nmax_parallel = 2\nmax_parallel_qualifiers = 1\n\n[roles.qualifier]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"high\"\n\n[roles.analyst]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[roles.implementer]\nmodel = \"opencode-go/kimi-k3\"\nthinking = \"max\"\n\n[roles.reviewer]\nmodel = \"ocgo/deepseek-v4-pro\"\nthinking = \"high\"\n\n[roles.deployer]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[checks]\ndefault = [\"bash scripts/validate.sh\"]\nre_run_after_merge = true\ntimeout_secs = 900\n\n[engine]\nbackend = \"maki -p --output-format stream-json\"\n";
+const CONFIG_TEMPLATE: &str = "[project]\nrepo = \"{repo}\"\nbase_ref = \"{base}\"\nmax_parallel = 2\nmax_parallel_qualifiers = 1\n\n[roles.qualifier]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"high\"\n\n[roles.analyst]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[roles.implementer]\nmodel = \"opencode-go/kimi-k3\"\nthinking = \"max\"\n\n[roles.reviewer]\nmodel = \"ocgo/deepseek-v4-pro\"\nthinking = \"high\"\n\n[roles.deployer]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[checks]\ndefault = [\"bash scripts/validate.sh\"]\nre_run_after_merge = true\ntimeout_secs = 900\n\n[engine]\nbackend = \"{backend}\"\n";
 
 fn current_branch(root: &Path) -> Option<String> {
     let output = Command::new("git")
@@ -1338,6 +1338,37 @@ fn cmd_prompt(args: &[String]) -> i32 {
     0
 }
 
+/// The backend this machine can actually run. `init` used to write `maki` on every
+/// host, so a checkout on a machine with only Vibe produced sessions that never
+/// started -- the configuration named a program that was not there.
+fn default_backend() -> String {
+    let has = |program: &str| {
+        std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|dir| {
+                    let candidate = dir.join(program);
+                    candidate.is_file()
+                        && std::fs::metadata(&candidate)
+                            .map(|meta| {
+                                use std::os::unix::fs::PermissionsExt;
+                                meta.permissions().mode() & 0o111 != 0
+                            })
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    };
+    if has("maki") {
+        "maki -p --output-format stream-json".to_string()
+    } else if has("vibe") {
+        // Vibe's flag is --output (not --output-format), and a headless session
+        // refuses bash without the policy.
+        "vibe -p --approval-policy auto-approve --output text --max-turns 20".to_string()
+    } else {
+        "maki -p --output-format stream-json".to_string()
+    }
+}
+
 fn cmd_init(args: &[String]) -> i32 {
     let flags = flags(args);
     let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
@@ -1378,7 +1409,8 @@ fn cmd_init(args: &[String]) -> i32 {
             &config_path,
             CONFIG_TEMPLATE
                 .replace("{repo}", &root.display().to_string())
-                .replace("{base}", &base_ref),
+                .replace("{base}", &base_ref)
+                .replace("{backend}", &default_backend()),
         ),
     ] {
         if path.exists() && !force {

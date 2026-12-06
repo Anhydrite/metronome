@@ -90,6 +90,23 @@ mkdir -p "$TMP/setup/maki/lua/metronome" "$TMP/setup/maki/skills/metronome-engin
   || fail "doctor refused a checkout that is ready"
 ok setup-commands
 
+# The backend `init` writes must be one this machine can actually run: a checkout
+# on a host with only Vibe must not be handed a configuration that names maki.
+if command -v vibe >/dev/null; then
+  VPATH="$TMP/vibebin"
+  mkdir -p "$VPATH"
+  ln -sf "$(command -v vibe)" "$VPATH/vibe"
+  VREPO="$TMP/vibeonly"
+  mkdir -p "$VREPO"
+  git -C "$VREPO" init -q -b main
+  git -C "$VREPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+  PATH="$VPATH:/usr/bin:/bin" "$BIN" init --cwd "$VREPO" --base-ref main >/dev/null \
+    || fail "init refused a checkout on a Vibe-only host"
+  grep -q 'backend = "vibe -p' "$VREPO/.metronome/config.toml" \
+    || fail "init wrote a backend this host cannot run"
+  ok backend-choice
+fi
+
 # The convergence the skill tells an agent to run: the diff against the plan, in
 # a throwaway repository, in both directions -- inside the plan and outside it.
 CVERSE="$TMP/converge"
