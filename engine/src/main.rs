@@ -106,6 +106,13 @@ fn state_dir(flags: &BTreeMap<String, String>) -> PathBuf {
     if let Some(dir) = flags.get("state-dir") {
         return PathBuf::from(dir);
     }
+    // The engine hands this to the agents it starts, so an agent that calls
+    // `metronome ask` without flags writes where its own pipeline reads. Ignoring
+    // it here sent those writes to the global directory instead, and the question
+    // landed in a state nobody was watching.
+    if let Some(dir) = std::env::var_os("METRONOME_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(dir).join("metronome");
     }

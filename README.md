@@ -65,6 +65,17 @@ parks it `blocked` with the question on the board, and `metronome answer --task 
 records the decision and wakes the parked session with it. A reviewer gets exactly one
 cycle (`metronome review --task T-… --repo .`), and a second call is refused by name.
 
+Each project keeps its own state, so two boards never mix:
+
+```bash
+metronome tick --state-dir .metronome/state     # per project, next to the plan
+export METRONOME_STATE_DIR="$PWD/.metronome/state"   # or once, for the session
+```
+
+The agents the engine starts inherit that variable, so an `ask` they make without
+flags lands where their own pipeline reads. The default is global
+(`~/.local/state/metronome`) and is fine for a single project.
+
 The backend is the command one turn runs, with the task prompt on its stdin:
 
 ```toml

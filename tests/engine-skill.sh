@@ -196,6 +196,16 @@ printf 'dirty\n' >> "$WORK/marker"
   && fail "deploy shipped a dirty tracked tree"
 ok review-and-deploy
 
+# A per-project state directory reaches the CLI by environment too: the engine
+# exports it for the agents it starts, and an agent that calls `metronome ask`
+# without flags must write where its own pipeline reads.
+METRONOME_STATE_DIR="$TMP/state-ask" "$BIN" board --plan "$ASKPLAN" | grep -q 'T-skill-ask' \
+  || fail "METRONOME_STATE_DIR is ignored: the board read the global state instead"
+METRONOME_STATE_DIR="$TMP/state-ask" "$BIN" annex report --task T-skill-ask --phase done \
+  --state-dir "$TMP/state-env" >/dev/null || fail "annex report refused the env state dir"
+[[ -f "$TMP/state-env/agents/T-skill-ask.json" ]] || fail "--state-dir lost to the environment"
+ok state-directory
+
 # The phases the skill talks about are the phases the engine accepts.
 for phase in running verifying done blocked dead; do
   grep -q "\`$phase\`" "$ROOT/docs/agent-sessions.md" || fail "docs/agent-sessions.md does not document the phase $phase"
