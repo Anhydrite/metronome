@@ -108,6 +108,20 @@ pub fn sync_base(repo: &Path, base_ref: &str) -> Result<String, String> {
     run(&["rev-parse", "HEAD"])
 }
 
+/// The path `git worktree list` reports for a branch, if any.
+fn branch_holder(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let listing = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let mut path: Option<PathBuf> = None;
+    for line in listing.lines() {
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(rest.trim()));
+        } else if line.trim() == format!("branch refs/heads/{branch}") {
+            return path;
+        }
+    }
+    None
+}
+
 pub fn path_for(state_dir: &Path, task: &str) -> PathBuf {
     state_dir.join("worktrees").join(task)
 }
@@ -171,12 +185,36 @@ pub fn ensure(repo: &Path, state_dir: &Path, task: &str, base_ref: &str) -> Resu
     let branch = branch_for(task);
     let target_arg = target.display().to_string();
     let exists = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
-    if exists {
-        git(repo, &["worktree", "add", &target_arg, &branch])?;
-    } else {
-        git(repo, &["worktree", "add", "-b", &branch, &target_arg, base_ref])?;
+    let add = |exists: bool| -> Result<String, String> {
+        if exists {
+            git(repo, &["worktree", "add", &target_arg, &branch])
+        } else {
+            git(repo, &["worktree", "add", "-b", &branch, &target_arg, base_ref])
+        }
+    };
+    match add(exists) {
+        Ok(_) => Ok(target),
+        // A branch still registered to a worktree that no longer exists is a dead
+        // registration: it happens to anyone who moves or deletes the state
+        // directory, and git refuses the branch until the record is pruned. The
+        // tree on disk is the authority, so prune once and retry -- but never
+        // steal a branch another *live* tree is holding.
+        Err(err) if err.contains("already used by worktree") => {
+            let holder = branch_holder(repo, &branch);
+            if let Some(path) = &holder {
+                if path.exists() {
+                    return Err(format!(
+                        "{branch} is checked out at {}: use that state directory, or remove the tree first",
+                        path.display()
+                    ));
+                }
+            }
+            git(repo, &["worktree", "prune"])?;
+            add(exists)?;
+            Ok(target)
+        }
+        Err(err) => Err(err),
     }
-    Ok(target)
 }
 
 /// Commit the turn's work when there is some. `None` means "nothing to commit",
@@ -227,6 +265,35 @@ mod tests {
         assert_eq!(first, second);
         let listed = registered(&repo);
         assert_eq!(listed.iter().filter(|path| canonical(path) == canonical(&first)).count(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_deleted_state_directory_does_not_hold_the_branch_hostage() {
+        // Moving or deleting the state directory leaves git holding a branch for
+        // a tree that is gone: the next session must recover, not die in a tmux
+        // window nobody reads.
+        let repo = repo("stale");
+        let first = repo.join("state-a");
+        let created = ensure(&repo, &first, "T-stale", "main").expect("create");
+        assert!(created.join(".git").exists());
+        std::fs::remove_dir_all(&first).unwrap();
+        let second = repo.join("state-b");
+        let recovered = ensure(&repo, &second, "T-stale", "main").expect("recover from the dead registration");
+        assert_eq!(canonical(&recovered), canonical(&second.join("worktrees").join("T-stale")));
+        assert!(recovered.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_live_tree_holding_the_branch_is_named_not_stolen() {
+        let repo = repo("live");
+        let first = repo.join("state-a");
+        ensure(&repo, &first, "T-live", "main").expect("create");
+        let second = repo.join("state-b");
+        let refused = ensure(&repo, &second, "T-live", "main").expect_err("a live tree keeps its branch");
+        assert!(refused.contains("is checked out at"), "{refused}");
+        assert!(refused.contains("state-a"), "{refused}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
