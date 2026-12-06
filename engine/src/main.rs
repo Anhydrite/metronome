@@ -63,7 +63,7 @@ fn usage(code: i32) -> ! {
   metronome ask --task ID --question TEXT [--state-dir DIR]
   metronome answer --task ID --text TEXT [--state-dir DIR]
   metronome review --task ID --repo DIR [--command TEMPLATE] (one cycle, never two)
-  metronome deploy --task ID --repo DIR [--config PATH] [--base-ref BRANCH]"
+  metronome deploy [--task ID] [--repo DIR] [--config PATH] [--base-ref BRANCH]\n                   (defaults: --repo ., --task deploy)"
     );
     std::process::exit(code)
 }
@@ -884,8 +884,13 @@ fn cmd_review(args: &[String]) -> i32 {
 /// base, and record it. No command configured is a refusal, not a silent success.
 fn cmd_deploy(args: &[String]) -> i32 {
     let flags = flags(args);
-    let Some(task_id) = flags.get("task") else { usage(2) };
-    let Some(repo) = flags.get("repo") else { usage(2) };
+    // Deploying is a whole-project act, not a task: standing in the checkout is
+    // enough, and the record lands under a reserved name so no caller has to
+    // invent a task id to ship.
+    let task_id = flags.get("task").cloned().unwrap_or_else(|| "deploy".to_string());
+    let repo = flags.get("repo").cloned().unwrap_or_else(|| ".".to_string());
+    let task_id = task_id.as_str();
+    let repo = repo.as_str();
     let state = state_dir(&flags);
     let config = match config::load(&config::path_for(flags.get("config"), repo)) {
         Ok(Some(config)) => config,

@@ -82,7 +82,7 @@ you report what the board says:
 5. **Answer what blocks**: a row with `[? …]` waits on the human. Ask it in your
    reply, then `metronome answer --task T-… --text "…"` with their words.
 6. **Close the loop**: `metronome review --task T-… --repo .` once per task,
-   `metronome tick --deliver-merge`, `metronome deploy --task T-…`, then report the
+   `metronome tick --deliver-merge`, `metronome deploy` (from the checkout), then report the
    board's `[review: pass]` and `[deploy: ok]`.
 
 You never ask the human to edit a file: the plan, the config and the deploy command
@@ -101,7 +101,7 @@ what keeps the merges conflict-free.
    never by dispatching anyway.
 3. `metronome tick --max-parallel 4 --deliver-merge --gh <cmd>` -- starts, waits
    for checks and review, pushes, opens and merges. Repeat it; it never sleeps.
-4. `metronome deploy --task T-...` per task -- the repository's `[deploy]` command
+4. `metronome deploy` -- once, from the checkout: the repository's `[deploy]` command
    on the merged base, then `metronome board` to show `[review: pass]` and
    `[deploy: ok]` for every row.
 
@@ -197,12 +197,15 @@ question is open: an unanswered question is the task's state.
 
 ```bash
 metronome review --task T-… --repo .    # one cycle per task; a second is refused
-metronome deploy --task T-… --repo .    # runs [deploy] command on the merged base
+metronome deploy                        # runs [deploy] on the merged base, from here
 ```
 
-The reviewer's last `REVIEW: pass|fail …` line is the verdict. `deploy` fetches and
-fast-forwards the base first, so the command proves the merged state; a dirty
-tracked tree is refused.
+The reviewer's last `REVIEW: pass|fail …` line is the verdict, wherever in the
+transcript it sits. `deploy` fetches and fast-forwards the base first, so the
+command proves the merged state; a dirty tracked tree is refused. Run
+`metronome deploy` **standing in the checkout**: it defaults to `--repo .` and
+records under the reserved name `deploy`, so shipping a whole site needs no task
+id. Pass `--task T-…` only to attach the shipment to one task.
 
 ## What you must never do
 

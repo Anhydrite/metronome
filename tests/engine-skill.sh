@@ -194,6 +194,16 @@ PY
 printf 'dirty\n' >> "$WORK/marker"
 "$BIN" deploy --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" --plan "$WORK/.metronome/plan.json" >/dev/null 2>&1 \
   && fail "deploy shipped a dirty tracked tree"
+# Deploying is a whole-project act: standing in the checkout is enough, and the
+# record lands under a reserved name, so nobody has to invent a task id to ship.
+git -C "$WORK" -c user.name=t -c user.email=t@t commit -q -am deployed
+(cd "$WORK" && "$BIN" deploy --state-dir "$TMP/state-review" >/dev/null) \
+  || fail "deploy refused to run from inside the checkout with no flags"
+python3 - "$TMP/state-review/agents/deploy.json" <<'PY' || fail "a bare deploy did not record itself"
+import json, sys
+assert json.load(open(sys.argv[1]))["deployed"] == "ok"
+PY
+ok deploy-no-flags
 # A verdict wrapped in a transcript line still counts, and `[review] command` in
 # the configuration names the reviewer without a flag on every call.
 cat > "$WORK/reviewer.sh" <<'SH'
