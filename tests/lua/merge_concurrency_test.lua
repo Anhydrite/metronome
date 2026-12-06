@@ -28,8 +28,6 @@ return function()
   local merge = load_module("merge")
   local git = load_module("git")
   local state = load_module("state")
-  local checks = load_module("checks")
-  local recover = load_module("recover")
 
   -- test_dir() empties and recreates the per-test workspace.
   local base_dir = test_dir("merge-concurrency")
@@ -57,6 +55,47 @@ return function()
     return res and res.exit_code or -1,
       res and ((res.stdout or "") .. (res.stderr or "")) or "no result"
   end
+
+  -- The engine owns running checks now; run the same commands through maki's
+  -- job API so the merge contract is still exercised for real.
+  local checks = {
+    run = function(commands, opts)
+      opts = opts or {}
+      local worktree = opts.worktree or opts.cwd or "."
+      local results, failed = {}, {}
+      for _, command in ipairs(commands or {}) do
+        local job = maki.fn.jobstart({ "sh", "-c", command }, { cwd = worktree, scope = "plugin" })
+        local res = maki.fn.jobwait(job, opts.timeout_ms or 60000)
+        local entry = {
+          command = command,
+          code = res and res.exit_code or nil,
+          ok = res and res.exit_code == 0 or false,
+          stdout = res and (res.stdout or "") or "",
+          stderr = res and (res.stderr or "") or "",
+          timed_out = res and res.exit_code == 124 or false,
+        }
+        results[#results + 1] = entry
+        if not entry.ok then
+          failed[#failed + 1] = entry
+        end
+      end
+      return { ok = #failed == 0, ran = #results, results = results, failed = failed }
+    end,
+    write_report = function(root_arg, task_id, result)
+      local dir = maki.fs.joinpath(root_arg, "checks")
+      maki.fs.mkdir(dir, { parents = true })
+      local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+      local payload = result or {}
+      payload.task_id = payload.task_id or task_id
+      payload.path = payload.path or path
+      payload.at = payload.at or os.date("!%Y-%m-%dT%H:%M:%SZ")
+      if payload.ok == false and not payload.cause then
+        payload.cause = "checks failed"
+      end
+      maki.fs.write(path, maki.json.encode(payload))
+      return path
+    end,
+  }
 
   -- Single-quote escaping for the paths baked into the fake `gh`.
   local function quote(s)
@@ -405,7 +444,16 @@ return function()
       phase = "merge",
       at = 0,
     }
-    return recover.decide(failure, { now = 0, max_attempts = 3 })
+    -- The engine's policy in miniature: a transient cause retries while the
+    -- budget holds; anything else waits for a human. The plugin no longer owns
+    -- this decision, so the test models the engine's answer directly.
+    if failure.transient ~= true then
+      return { action = "human", reason = tostring(failure.cause) .. ": permanent" }
+    end
+    if (attempts or 1) >= 3 then
+      return { action = "human", reason = tostring(failure.cause) .. ": budget spent" }
+    end
+    return { action = "auto_retry", reason = tostring(failure.cause) }
   end
 
   -- Four branches, the same file, a base that moves between each merge -------

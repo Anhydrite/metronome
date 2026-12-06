@@ -13,7 +13,7 @@ The contract is `schemas/config.schema.json`. Unknown keys are refused, every ro
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `repo` | string, absolute path | required | The git repository Metronome drives. |
+| `repo` | string, absolute path | required unless carried | The git repository Metronome drives. A file checked in at `.metronome/config.toml` may omit it: the loader reports the repository root — the directory that contains `.metronome/` — as the value. A relative path is always refused. |
 | `base_ref` | string | required | The branch every task is cut from. |
 | `max_parallel` | integer, 1–16 | `2` | How many tasks may run at once. Parallelism is bounded only by `max_parallel` and `depends_on`; two tasks sharing a declared file may run concurrently, each in its own worktree, with the conflict resolved at merge. Retries and resumes count against the same cap: with no free slot a retried or resumed task is parked with the persisted `slot_wait = true` and waits for the scheduler instead of starting. |
 | `max_parallel_qualifiers` | integer, 1–16 | `4` | How many qualifier sessions may run at once when several intentions are submitted together. |
@@ -176,7 +176,7 @@ An intention that qualifies into several tasks goes through an epic branch, and 
 | `timeout_minutes` | integer | `30` | Wall-clock timeout per task. |
 | `max_questions_per_round` | integer, 1–50 | `15` | Cap on the question round Metronome poses. |
 
-The bounded-retry policy is not configured here: it lives in `recover.DEFAULTS` (`max_attempts = 3`, `backoff_base_secs = 30`, `backoff_max_secs = 900`, `factor = 2`). See [architecture.md](architecture.md#recovery) for the recovery loop and what each constant bounds.
+The bounded-retry policy is not configured here: the engine owns it (`engine/src/recover.rs`, `max_attempts = 3`, `backoff_base_secs = 30`, `backoff_max_secs = 900`, `factor = 2`) and records the planned deadline as `next_attempt_at` in the task's annex. See [architecture.md](architecture.md#recovery) for the recovery loop and what each constant bounds.
 
 ## Full example
 

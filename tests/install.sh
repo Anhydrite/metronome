@@ -36,6 +36,37 @@ grep -q '^fs_read = true' "$TARGET/plugin.toml" || fail "plugin.toml is missing 
 grep -q '^run = true' "$TARGET/plugin.toml" || fail "plugin.toml is missing run"
 ok fresh
 
+# The binary and the skill: what makes a fresh session enough. The binary is a
+# stub here, so the test proves the placement and the executable bit without a
+# cargo build; the real build is scripts/test-engine.sh's job.
+PREFIX_DIR="$TMP/prefix"
+VIBE="$TMP/vibe"
+STUB="$TMP/metronome-stub"
+printf '#!/bin/sh\necho stub\n' > "$STUB"
+chmod +x "$STUB"
+PREFIX="$PREFIX_DIR" VIBE_DIR="$VIBE" MAKI_CONFIG_DIR="$TARGET" "$INSTALL" --binary "$STUB" >/dev/null
+[[ -x "$PREFIX_DIR/bin/metronome" ]] || fail "the engine binary was not installed"
+[[ -f "$TARGET/skills/metronome-engine/SKILL.md" ]] || fail "the skill was not installed for maki"
+[[ -f "$VIBE/skills/metronome-engine/SKILL.md" ]] || fail "the skill was not installed for vibe"
+grep -q '^name: metronome-engine$' "$VIBE/skills/metronome-engine/SKILL.md" \
+  || fail "the installed skill does not name itself"
+ok engine-and-skill
+
+# A retired module left by an older install is removed: a stale copy is a second
+# implementation of a rule the engine now owns.
+mkdir -p "$TARGET/lua/metronome"
+printf 'return {} -- the old diff\n' > "$TARGET/lua/metronome/converge.lua"
+PREFIX="$PREFIX_DIR" VIBE_DIR="$VIBE" MAKI_CONFIG_DIR="$TARGET" "$INSTALL" --binary "$STUB" >/dev/null
+[[ ! -f "$TARGET/lua/metronome/converge.lua" ]] || fail "a retired module survived the install"
+ok retired-module
+
+# --no-engine leaves the maki plugin alone and installs neither binary nor skill.
+PREFIX_DIR2="$TMP/prefix2"
+PREFIX="$PREFIX_DIR2" VIBE_DIR="$TMP/vibe2" MAKI_CONFIG_DIR="$TARGET" "$INSTALL" --no-engine >/dev/null
+[[ ! -e "$PREFIX_DIR2/bin/metronome" ]] || fail "--no-engine installed a binary"
+[[ ! -e "$TMP/vibe2/skills" ]] || fail "--no-engine installed a skill"
+ok no-engine
+
 # 2. Existing init.lua is merged, not overwritten ----------------------------
 
 TARGET="$TMP/merge-init"

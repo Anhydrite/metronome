@@ -292,6 +292,76 @@ else
   echo "note: no tests/validate-task.sh under $ROOT; task contract skipped for this partial fixture"
 fi
 
+# Task plan ------------------------------------------------------------------
+
+# The plan is the contract an agent reads before it touches anything, so the
+# example the docs point at is judged against the schema -- a contract and its
+# example cannot drift apart. The Rust checker itself is the engine's job
+# (scripts/test-engine.sh).
+if [[ -f "$SELF_ROOT/tools/validate-plan.py" ]]; then
+  if plan_out="$(python3 "$SELF_ROOT/tools/validate-plan.py" 2>&1)"; then
+    ok "plan"
+  else
+    fail "$plan_out"
+  fi
+else
+  fail "missing tools/validate-plan.py"
+fi
+
+# The repository's own configuration is shared by both halves: the plugin reads
+# it in full, the engine reads the keys it acts on. Its example is judged against
+# the same schema, so the shared file cannot drift from either reader.
+CONFIG_SCHEMA="$SELF_ROOT/schemas/config.schema.json"
+CONFIG_EXAMPLE="$SELF_ROOT/engine/examples/config.toml"
+if [[ -f "$CONFIG_SCHEMA" && -f "$CONFIG_EXAMPLE" ]]; then
+  if python3 -c 'import json,sys,tomllib,jsonschema; jsonschema.Draft202012Validator(json.load(open(sys.argv[1]))).validate(tomllib.load(open(sys.argv[2],"rb")))' \
+      "$CONFIG_SCHEMA" "$CONFIG_EXAMPLE" 2>/dev/null; then
+    ok "config-example"
+  else
+    fail "engine/examples/config.toml does not satisfy schemas/config.schema.json"
+  fi
+else
+  fail "missing schemas/config.schema.json or engine/examples/config.toml"
+fi
+
+# The repository's own plan and configuration ---------------------------------
+
+# This checkout carries the work it has left in .metronome/: the plan an agent
+# reads before touching anything, and the settings both halves of Metronome read.
+# They are judged here so a plan that drifts from its schema, or a config that
+# loses the base branch, stops the build instead of a run.
+if [[ -f "$SELF_ROOT/.metronome/plan.json" ]]; then
+  if repo_plan_out="$(python3 "$SELF_ROOT/tools/validate-plan.py" .metronome/plan.json 2>&1)"; then
+    ok "plan-repo"
+  else
+    fail "$repo_plan_out"
+  fi
+else
+  fail "missing .metronome/plan.json: this repository cannot say what work it has left"
+fi
+
+if [[ -f "$SELF_ROOT/.metronome/config.toml" ]]; then
+  if repo_config_out="$(python3 - "$SELF_ROOT/.metronome/config.toml" <<'PY' 2>&1
+import sys, tomllib
+config = tomllib.load(open(sys.argv[1], "rb"))
+project = config.get("project") or {}
+base = project.get("base_ref")
+if not isinstance(base, str) or not base:
+    raise SystemExit("project.base_ref is missing: an engine cannot guess a base branch")
+backend = (config.get("engine") or {}).get("backend")
+if not isinstance(backend, str) or not backend:
+    raise SystemExit("engine.backend is missing: a session would try to start nothing")
+print(f"base_ref={base} backend={backend}")
+PY
+)"; then
+    ok "config-repo ($repo_config_out)"
+  else
+    fail "$repo_config_out"
+  fi
+else
+  fail "missing .metronome/config.toml"
+fi
+
 # Structure ------------------------------------------------------------------
 
 # Static checks a Lua tree cannot get from a compiler: no duplicated document,

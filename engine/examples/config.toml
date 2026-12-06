@@ -1,0 +1,42 @@
+# A repository's own settings, carried by the checkout instead of the state dir.
+#
+# The plugin validates the whole file against schemas/config.schema.json, which
+# requires every role; the portable engine reads only the keys it acts on
+# (project.base_ref, project.max_parallel, roles.<name>.model, engine.backend)
+# and ignores the rest. Because this file lives in .metronome/, it omits
+# project.repo: the loader reports the repository root as the value.
+
+[project]
+base_ref = "main"
+max_parallel = 2
+max_parallel_qualifiers = 4
+
+[roles.qualifier]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "high"
+
+[roles.analyst]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "medium"
+
+[roles.implementer]
+model = "opencode-go/kimi-k3"
+thinking = "max"
+
+[roles.reviewer]
+model = "ocgo/deepseek-v4-pro"
+thinking = "high"
+
+[roles.deployer]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "medium"
+
+[checks]
+default = ["bash scripts/validate.sh"]
+re_run_after_merge = true
+timeout_secs = 600
+
+# What a sub-agent session runs. The task prompt arrives on standard input, so a
+# command with flags or quotes here needs no escaping and no placeholder.
+[engine]
+backend = "maki -p --output-format stream-json"

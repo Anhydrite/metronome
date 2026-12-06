@@ -4,13 +4,20 @@
 # Usage:
 #   ./scripts/e2e.sh [--keep] [--help]
 #
+# The plugin is no longer the engine. It is a view and a set of human controls
+# over the CLI: `metronome tick` decides what starts, waits, retries or is dead;
+# `board --json` says where every task stands; `send` wakes a parked session;
+# the newest turn log is what a reader tails. This scenario runs the real Lua
+# adapter modules against a throwaway repository and a scripted `metronome`
+# binary, then judges the commands each tool issued and the plan it wrote.
+#
 # What it does:
-#   1. creates a throwaway git repo, a bare remote and a fake `gh`;
-#   2. runs tests/e2e/driver.lua inside maki's Lua host, which composes the
-#      real modules: init, submit, questions, analyze, schedule, implement,
-#      checks, converge, review, PR, merge, deploy, resume and the protected
-#      path guard;
-#   3. judges the driver's result, the remote's main branch and the journal.
+#   1. creates a throwaway git repository with `.metronome/config.toml`, a bare
+#      remote and a scripted `metronome` that implements the CLI surface;
+#   2. runs tests/e2e/driver.lua inside maki's Lua host: submit writes a plan and
+#      calls `plan check` then `tick`; status reads `board --json`; logs tails a
+#      turn log; proceed ticks; retry sends then ticks; answer writes the plan;
+#   3. judges the driver's result, the engine call log and the plan on disk.
 #
 # `--keep` leaves the temporary directory in place for inspection.
 set -euo pipefail
@@ -53,108 +60,158 @@ E2E_DIR="$TMP/e2e"
 E2E_REPO="$E2E_DIR/repo"
 E2E_REMOTE="$E2E_DIR/remote.git"
 E2E_STATE="$E2E_DIR/state"
-E2E_NEG_STATE="$E2E_DIR/negative"
-E2E_TASKS="$E2E_DIR/tasks"
-E2E_WORKTREES="$E2E_DIR/worktrees"
-E2E_RUNS="$E2E_DIR/runs"
-E2E_CONFIG="$E2E_DIR/config.toml"
 E2E_RESULT="$E2E_DIR/result.txt"
-E2E_GH_MERGED="$E2E_DIR/gh-merged"
+E2E_ENGINE_LOG="$E2E_DIR/engine.log"
+E2E_CONFIG="$E2E_REPO/.metronome/config.toml"
 E2E_ERRFILE="${XDG_STATE_HOME:-$HOME/.local/state}/maki/metronome-e2e-error.txt"
 
-# A free port for the deploy plan's real server. The driver's cleanup is only
-# proven if the plan actually binds a socket, so the scenario picks a port the
-# kernel reports as free and asserts it is released afterwards.
-E2E_PORT="$(python3 -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()')"
-if ! [[ "$E2E_PORT" =~ ^[0-9]+$ ]]; then
-  echo "FAIL: cannot allocate a free port for the deploy scenario" >&2
-  exit 1
-fi
+mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_REPO/.metronome"
 
-mkdir -p "$E2E_DIR/bin" "$E2E_STATE" "$E2E_NEG_STATE" "$E2E_TASKS" "$E2E_WORKTREES" "$E2E_RUNS"
+# A scripted `metronome`: it logs every call, validates the plan, starts the
+# work by writing the annexes a real tick writes, reports the board as JSON,
+# and queues a `send` message. It never decides anything the plugin could
+# second-guess: the adapter only forwards and reads.
+cat >"$E2E_DIR/bin/metronome" <<'ENGINE'
+#!/usr/bin/env python3
+import json, os, sys
 
-# A fake `gh`: create prints a URL, view reports the state, merge really pushes
-# the branch to main so the post-merge checks see the change.
-cat >"$E2E_DIR/bin/gh" <<'GH'
-#!/usr/bin/env bash
-set -euo pipefail
-cmd="${1:-} ${2:-}"
-case "$cmd" in
-  "pr create")
-    echo "https://github.com/example/e2e/pull/7"
-    ;;
-  "pr view")
-    if [[ -f "${E2E_GH_MERGED:?}" ]]; then
-      echo '{"number":7,"url":"https://github.com/example/e2e/pull/7","state":"MERGED"}'
-    else
-      echo '{"number":7,"url":"https://github.com/example/e2e/pull/7","state":"OPEN"}'
-    fi
-    ;;
-  "pr merge")
-    git push origin HEAD:main >/dev/null
-    touch "${E2E_GH_MERGED:?}"
-    ;;
-  *)
-    exit 0
-    ;;
-esac
-GH
-chmod +x "$E2E_DIR/bin/gh"
+log = os.environ.get("E2E_ENGINE_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(" ".join(sys.argv[1:]) + "\n")
 
-# Throwaway repository and bare remote.
+args = sys.argv[1:]
+command = args[0] if args else ""
+
+def flag(name, default=None):
+    for index, value in enumerate(args):
+        if value == "--" + name:
+            return args[index + 1] if index + 1 < len(args) else "true"
+        if value.startswith("--" + name + "="):
+            return value.split("=", 1)[1]
+    return default
+
+def load_plan(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+def agents(state, task):
+    return os.path.join(state, "agents", task + ".json")
+
+def now():
+    return 1700000000
+
+plan_path = flag("plan", ".metronome/plan.json")
+state = flag("state-dir", ".metronome-state")
+
+if command == "plan" and args[1:2] == ["check"]:
+    path = args[2] if len(args) > 2 else plan_path
+    plan = load_plan(path)
+    assert plan.get("tasks"), "a plan needs at least one task"
+    print("PASS %d task(s)" % len(plan["tasks"]))
+    sys.exit(0)
+
+if command == "tick":
+    plan = load_plan(plan_path)
+    dry_run = "--dry-run" in args
+    for task in plan.get("tasks", []):
+        tid = task["id"]
+        if dry_run:
+            print("would start %s" % tid)
+            continue
+        os.makedirs(os.path.join(state, "agents"), exist_ok=True)
+        record = {
+            "task": tid,
+            "role": "implementer",
+            "phase": "done",
+            "session": "metronome/" + tid,
+            "progress": "the turn finished",
+            "tokens": {"input": 3, "output": 4},
+            "started_at": now(),
+            "updated_at": now(),
+        }
+        with open(agents(state, tid), "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+        runs = os.path.join(state, "runs", tid)
+        os.makedirs(runs, exist_ok=True)
+        with open(os.path.join(runs, "turn-1700000000000.log"), "w", encoding="utf-8") as handle:
+            handle.write("e2e turn: %s\nchecks: green\n" % tid)
+        print("start %s" % tid)
+    sys.exit(0)
+
+if command == "board":
+    plan = load_plan(plan_path)
+    rows = []
+    for task in plan.get("tasks", []):
+        tid = task["id"]
+        phase = "queued"
+        tokens = 0
+        progress = None
+        path = agents(state, tid)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                record = json.load(handle)
+            phase = record.get("phase", "queued")
+            tokens = sum(record.get("tokens", {}).values())
+            progress = record.get("progress")
+        rows.append({
+            "task": tid,
+            "title": task.get("title", tid),
+            "phase": phase,
+            "elapsed_s": 0,
+            "tokens": tokens,
+            "session": "metronome/" + tid,
+            "progress": progress,
+        })
+    board = {"header": "plan: base %s · %d task(s)" % (plan.get("base_ref", "main"), len(rows)),
+             "rows": rows, "notes": []}
+    print(json.dumps(board))
+    sys.exit(0)
+
+if command == "send":
+    task = flag("task")
+    message = flag("message", "")
+    inbox = os.path.join(state, "inbox")
+    os.makedirs(inbox, exist_ok=True)
+    with open(os.path.join(inbox, task + ".jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"message": message, "at": now()}) + "\n")
+    print("queued for %s" % task)
+    sys.exit(0)
+
+if command == "config":
+    print("project.base_ref = main (%s)" % flag("cwd", "."))
+    print("project.max_parallel = 1 (default)")
+    sys.exit(0)
+
+print("unexpected: %s" % " ".join(args), file=sys.stderr)
+sys.exit(2)
+ENGINE
+chmod +x "$E2E_DIR/bin/metronome"
+
+# Throwaway repository, bare remote and a repository-carried configuration.
 git init -q -b main "$E2E_REPO"
 git -C "$E2E_REPO" config user.email "e2e@example.com"
 git -C "$E2E_REPO" config user.name "E2E"
 printf '# e2e\n' >"$E2E_REPO/README.md"
 printf '# Review rules\n\n- No secrets in the diff.\n' >"$E2E_REPO/review-rules.md"
-# A real deploy plan: the driver runs this block for real (`script = true`), so
-# the scenario launches a server on a declared port and the deploy cleanup has
-# something concrete to stop and release. The port is baked in because the plan
-# text is what the cleanup reads to learn which port it owns.
-cat >"$E2E_REPO/deploy.md" <<'PLAN'
-# Deploy
-
-Serve the site on port: __PORT__.
-
-```sh
-nohup python3 -m http.server __PORT__ --bind 127.0.0.1 >/dev/null 2>&1 </dev/null &
-python3 -c 'import socket, sys, time
-for _ in range(100):
-    sock = socket.socket()
-    if sock.connect_ex(("127.0.0.1", __PORT__)) == 0:
-        sock.close()
-        print("serving")
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit("server did not start")'
-echo deployed
-```
-PLAN
-sed -i "s/__PORT__/$E2E_PORT/g" "$E2E_REPO/deploy.md"
+sed -e "s|/absolute/path/to/your/repo|$E2E_REPO|" \
+  -e 's|base_ref = "master"|base_ref = "main"|' \
+  "$ROOT/templates/config.toml" >"$E2E_CONFIG"
 git -C "$E2E_REPO" add -A
 git -C "$E2E_REPO" commit -q -m "chore: init"
 git init -q --bare "$E2E_REMOTE"
 git -C "$E2E_REPO" remote add origin "$E2E_REMOTE"
 git -C "$E2E_REPO" push -q -u origin main
 
-# Config: the shipped template, pointed at the throwaway repo and main.
-sed -e "s|/absolute/path/to/your/repo|$E2E_REPO|" \
-  -e 's|base_ref = "master"|base_ref = "main"|' \
-  "$ROOT/templates/config.toml" >"$E2E_CONFIG"
-
-export E2E_DIR E2E_REPO E2E_STATE E2E_TASKS E2E_WORKTREES E2E_RUNS
-export E2E_CONFIG E2E_RESULT E2E_GH_MERGED
-export E2E_NEG_STATE E2E_PORT
+export E2E_DIR E2E_REPO E2E_STATE E2E_CONFIG E2E_RESULT
+export E2E_ENGINE_LOG
+export METRONOME_ENGINE="$E2E_DIR/bin/metronome"
 export METRONOME_E2E_DRIVER="$ROOT/tests/e2e/driver.lua"
 export PATH="$E2E_DIR/bin:$PATH"
 
-rm -f "$E2E_ERRFILE" "$E2E_RESULT"
+rm -f "$E2E_ERRFILE" "$E2E_RESULT" "$E2E_ENGINE_LOG"
 
-echo "Metronome end-to-end"
+echo "Metronome end-to-end (plugin over the engine CLI)"
 echo "  repo:   $E2E_REPO"
 echo "  remote: $E2E_REMOTE"
 echo "  state:  $E2E_STATE"
@@ -187,98 +244,31 @@ if ! grep -q '^PASS$' "$E2E_RESULT"; then
   exit 1
 fi
 
-# The merge must really have landed on the remote, not only in the journal.
-if ! git --git-dir="$E2E_REMOTE" show main:app.txt 2>/dev/null | grep -q "hello from metronome"; then
-  echo "FAIL: the remote main does not contain the implemented change" >&2
+# The plan qualification wrote is a real document the engine can read.
+if [[ ! -s "$E2E_REPO/.metronome/plan.json" ]]; then
+  echo "FAIL: the qualified plan was not written" >&2
   exit 1
 fi
-echo "ok[remote]: main contains app.txt"
+python3 - "$E2E_REPO/.metronome/plan.json" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+assert len(plan["tasks"]) == 2, plan
+assert all(task.get("checks") for task in plan["tasks"]), plan
+PY
+echo "ok[plan]: qualification wrote a two-task engine plan"
 
-if ! grep -q '"status":"deployed"' "$E2E_STATE/state.jsonl"; then
-  echo "FAIL: the journal never records the deployed status" >&2
-  exit 1
-fi
-echo "ok[journal]: the task reached deployed"
+# Every decision is the engine's: the adapter called tick, send and board.
+for shape in "plan check" "tick" "send" "board --json"; do
+  grep -qF -- "$shape" "$E2E_ENGINE_LOG" \
+    || { echo "FAIL: the adapter never called '$shape'" >&2; exit 1; }
+done
+echo "ok[engine]: the tools called tick, board --json, send and plan check"
 
-# The autonomy proof: a transient failure must have been repaired on its own.
-# Match the exact prefix the guard accepts, not a bare substring: a note worded
-# `task <id>: automatic retry …` would pass a loose search and never count.
-if ! grep -q 'automatic retry: cause=' "$E2E_STATE/state.jsonl"; then
-  echo "FAIL: the journal has no automatic retry record" >&2
+# The plugin owns no journal any more: the plan and the annexes are the truth.
+if [[ -e "$E2E_STATE/state.jsonl" ]]; then
+  echo "FAIL: the plugin wrote a state.jsonl of its own" >&2
   exit 1
 fi
-echo "ok[journal]: an automatic retry was attempted"
-
-# Deploy cleanup: no git lock or interrupted rebase may survive the run.
-if [[ -e "$E2E_REPO/.git/index.lock" ]]; then
-  echo "FAIL: the run left a git index.lock behind" >&2
-  exit 1
-fi
-if [[ -e "$E2E_REPO/.git/REBASE_HEAD" ]]; then
-  echo "FAIL: the run left an interrupted rebase behind" >&2
-  exit 1
-fi
-echo "ok[cleanup]: no git lock or interrupted rebase is left behind"
-
-# The plan really launched a server (the driver's deploy would not have
-# succeeded otherwise), and the cleanup named the process group and the port.
-if ! grep -q '## Cleanup' "$E2E_STATE"/deploy/*.log 2>/dev/null; then
-  echo "FAIL: the deploy log records no cleanup summary" >&2
-  exit 1
-fi
-if ! grep -q "ports: .*$E2E_PORT" "$E2E_STATE"/deploy/*.log 2>/dev/null; then
-  echo "FAIL: the deploy cleanup did not report the port it released" >&2
-  exit 1
-fi
-echo "ok[cleanup]: the deploy log records the released port $E2E_PORT"
-
-# ... and the socket is really gone: no listener and no orphan process.
-if [[ -n "$(ss -ltnH "sport = :$E2E_PORT" 2>/dev/null)" ]]; then
-  echo "FAIL: the deploy server's port $E2E_PORT is still held after the run" >&2
-  exit 1
-fi
-if pgrep -f "http.server $E2E_PORT" >/dev/null 2>&1; then
-  echo "FAIL: the deploy server process is still running after the run" >&2
-  pgrep -af "http.server $E2E_PORT" >&2 || true
-  exit 1
-fi
-echo "ok[cleanup]: the deploy server's port and process are gone"
-
-# No worktree may outlive the run: only the main checkout remains registered.
-leftover_worktrees="$(git -C "$E2E_REPO" worktree list --porcelain \
-  | grep '^worktree ' | grep -vxF "worktree $E2E_REPO" || true)"
-if [[ -n "$leftover_worktrees" ]]; then
-  echo "FAIL: the run left a git worktree behind:" >&2
-  echo "$leftover_worktrees" >&2
-  exit 1
-fi
-echo "ok[cleanup]: no leftover worktree is registered"
-
-# The guard: no task may finish failed without an automatic retry attempted.
-if ! "$ROOT/tests/retry-proof.sh" "$E2E_STATE/state.jsonl"; then
-  echo "FAIL: the journal has a task that ended failed with no retry attempted" >&2
-  exit 1
-fi
-echo "ok[retry-proof]: every failed task was retried automatically"
-
-# The failing verdict on data the scenario really produced: the driver journaled
-# a terminal credentials failure that no automatic retry can clear. The guard
-# must turn red and name that task and its cause.
-NEG_OUT="$TMP/neg.err"
-if "$ROOT/tests/retry-proof.sh" "$E2E_NEG_STATE/state.jsonl" >/dev/null 2>"$NEG_OUT"; then
-  echo "FAIL: the guard accepted a journal with an unrecovered failure" >&2
-  exit 1
-fi
-if ! grep -q 'T-20261114-e900' "$NEG_OUT"; then
-  echo "FAIL: the guard did not name the unrecovered task" >&2
-  cat "$NEG_OUT" >&2
-  exit 1
-fi
-if ! grep -qi 'auth' "$NEG_OUT"; then
-  echo "FAIL: the guard did not name the unrecovered task's cause" >&2
-  cat "$NEG_OUT" >&2
-  exit 1
-fi
-echo "ok[retry-proof]: an unrecovered failure turns the guard red"
+echo "ok[journal]: no plugin journal was written"
 
 echo "PASS"

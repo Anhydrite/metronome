@@ -1,0 +1,43 @@
+# This repository's own settings, carried by the checkout.
+#
+# Same file the plugin reads in full and the portable engine reads in part: the
+# plan lives next to it in .metronome/plan.json, so a clone is enough to know what
+# the work is and how it is allowed to run. `metronome config show --cwd .` prints
+# every setting with the file it came from.
+
+[project]
+# No `repo` here on purpose: a checked-in file cannot name the absolute path of
+# the clone it is read from. The engine derives it from the directory that carries
+# .metronome/; teaching both readers to accept that is T-20261205-r3po below.
+base_ref = "master"
+max_parallel = 2
+max_parallel_qualifiers = 1
+
+[roles.qualifier]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "high"
+
+[roles.analyst]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "medium"
+
+[roles.implementer]
+model = "opencode-go/kimi-k3"
+thinking = "max"
+
+[roles.reviewer]
+model = "ocgo/deepseek-v4-pro"
+thinking = "high"
+
+[roles.deployer]
+model = "ocgo/deepseek-v4.1-flash"
+thinking = "medium"
+
+[checks]
+default = ["bash scripts/validate.sh"]
+re_run_after_merge = true
+timeout_secs = 900
+
+# What a sub-agent session runs: the prompt arrives on stdin.
+[engine]
+backend = "maki -p --output-format stream-json"

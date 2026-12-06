@@ -81,10 +81,73 @@ local RUNS = maki.fs.joinpath(STATE_ROOT, "runs")
 
 local state = load_module("state")
 local git = load_module("git")
-local implement = load_module("implement")
+local implement = load_module("engine")
 local merge = load_module("merge")
-local checks = load_module("checks")
+local checks = make_checks()
 local config = load_module("config")
+
+-- The Lua checks module is gone; the stress driver runs the declared commands
+-- itself, because the throwaway repositories carry no engine plan to read.
+local function make_checks()
+  local checks = {}
+  function checks.run(commands, opts)
+    opts = opts or {}
+    local worktree = opts.worktree or opts.cwd or "."
+    local results, failed = {}, {}
+    for _, command in ipairs(commands or {}) do
+      local job = maki.fn.jobstart({ "sh", "-c", command }, { cwd = worktree, scope = "plugin" })
+      local res = maki.fn.jobwait(job, opts.timeout_ms or 60000)
+      local entry = {
+        command = command,
+        code = res and res.exit_code or nil,
+        ok = res and res.exit_code == 0 or false,
+        stdout = res and (res.stdout or "") or "",
+        stderr = res and (res.stderr or "") or "",
+        timed_out = res and res.exit_code == 124 or false,
+      }
+      results[#results + 1] = entry
+      if not entry.ok then
+        failed[#failed + 1] = entry
+      end
+    end
+    return { ok = #failed == 0, ran = #results, results = results, failed = failed }
+  end
+  function checks.write_report(root, task_id, result)
+    local dir = maki.fs.joinpath(root, "checks")
+    maki.fs.mkdir(dir, { parents = true })
+    local path = maki.fs.joinpath(dir, tostring(task_id) .. ".json")
+    local payload = result or {}
+    payload.task_id = payload.task_id or task_id
+    payload.path = payload.path or path
+    payload.at = payload.at or os.date("!%Y-%m-%dT%H:%M:%SZ")
+    if payload.ok == false and not payload.cause then
+      payload.cause = "checks failed"
+    end
+    maki.fs.write(path, maki.json.encode(payload))
+    return path
+  end
+  function checks.verify(opts)
+    local run = checks.run(opts.checks, opts)
+    run.rolled_back = false
+    if run.ok ~= true and opts.rollback ~= false then
+      local loaded = opts.state and opts.state.load and opts.state.load(opts.root)
+      local task = loaded and loaded.tasks and loaded.tasks[opts.task_id]
+      local checkpoints = task and task.checkpoints or {}
+      local sha = checkpoints[#checkpoints]
+      if sha and opts.git and opts.git.reset_hard then
+        local head = opts.git.reset_hard(opts.worktree, sha)
+        if head then
+          run.rolled_back = true
+          run.checkpoint = sha
+          run.sha = head
+        end
+      end
+    end
+    run.report_path = checks.write_report(opts.root, opts.task_id, run)
+    return run
+  end
+  return checks
+end
 
 -- The production repair bound: `merge.max_conflict_retries`, whose default in
 -- config.lua is 2. It is read from the project's config when there is one, so
@@ -783,7 +846,7 @@ local config = require_module("config")
 local qualify = require_module("qualify")
 local pipeline = require_module("pipeline")
 local implement = require_module("implement")
-local checks = require_module("checks")
+local checks = make_checks()
 local review = require_module("review")
 local merge = require_module("merge")
 local deploy = require_module("deploy")

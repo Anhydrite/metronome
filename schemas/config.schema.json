@@ -9,7 +9,7 @@
   "properties": {
     "project": {
       "type": "object",
-      "required": ["repo", "base_ref"],
+      "required": ["base_ref"],
       "additionalProperties": false,
       "properties": {
         "repo": {
@@ -171,6 +171,20 @@
         "max_task_cost_usd": { "type": "number", "minimum": 0, "default": 5.0 },
         "timeout_minutes": { "type": "integer", "minimum": 1, "default": 30 },
         "max_questions_per_round": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "description": "Settings the portable engine reads from the repository. The plugin ignores this section; the binary acts on it, so one file configures both halves without the plugin knowing how a session is started.",
+      "additionalProperties": false,
+      "properties": {
+        "backend": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The command a sub-agent session runs. The task prompt arrives on its standard input, so a command with flags or quotes needs no escaping and no placeholder.",
+          "default": "maki -p --output-format stream-json",
+          "examples": ["maki -p --output-format stream-json", "claude -p"]
+        }
       }
     }
   },

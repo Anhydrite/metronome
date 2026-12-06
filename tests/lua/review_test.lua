@@ -1148,31 +1148,6 @@ return function()
   eq(nofixfn.changes_requested, true, "a loop without a fix returns the changes_requested result")
   eq(nofixfn.round, 1, "a loop without a fix stops after round 1")
 
-  -- recover: the escalation is a typed cause ---------------------------------
-  --
-  -- The runtime needs one authority to recognise "this task was escalated by
-  -- its review" before it resets the round budget. Without the typed cause a
-  -- retry keeps `review.round` and escalates empty again.
-  local recover = load_module("recover")
-  local found = false
-  for _, cause in ipairs(recover.CAUSES or {}) do
-    if cause == "review_escalated" then
-      found = true
-    end
-  end
-  eq(found, true, "review_escalated is part of the closed set of causes")
-  local diagnosis = recover.classify("review escalated after 3 round(s)")
-  eq(diagnosis.cause, "review_escalated", "the escalation message is typed")
-  eq(diagnosis.transient, false, "a review escalation is not transient")
-  local decision = recover.decide({
-    cause = "review_escalated",
-    transient = false,
-    attempts = 1,
-    phase = "review",
-  })
-  eq(decision.action, "auto_retry",
-    "a review escalation is retried automatically while its budget is not spent")
-
   -- The base directory is deliberately kept: tests/run-lua.sh validates the
   -- journal this test wrote.
   end

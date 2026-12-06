@@ -41,7 +41,9 @@ from pathlib import Path
 # --- Ratchets ----------------------------------------------------------------
 # Frozen so the tree can only improve. Refresh on purpose, with --report.
 
-COMMENT_LINES_MAX = 5660
+# +23: the four commands a human drives by hand (ask, answer, review, deploy),
+# the question they carry into the board, and the repository framing a role.
+COMMENT_LINES_MAX = 3190
 
 FILE_LINES_MAX = {
     "maki/lua/metronome/analyze.lua": 1776,
@@ -52,11 +54,18 @@ FILE_LINES_MAX = {
     "maki/lua/metronome/merge.lua": 1550,
     "maki/lua/metronome/pipeline.lua": 1264,
     "maki/lua/metronome/qualify.lua": 2179,
+    # Listed rather than left under the bulk ceiling: the annex read path the
+    # engine needs pushed it past 800, and a file that crossed a limit deserves
+    # its own number, not a quieter neighbourhood.
+    "maki/lua/metronome/state.lua": 864,
     "maki/lua/metronome/recover.lua": 1048,
     "maki/lua/metronome/review.lua": 1586,
-    "maki/lua/metronome/runtime.lua": 6687,
+    # +35: the engine's convergence verdict has to be turned into the failure the
+    # task policy reads. This file is what p1pe shrinks; the ratchet comes down
+    # with it, not before.
+    "maki/lua/metronome/runtime.lua": 1248,
     "maki/lua/metronome/ui/panel.lua": 964,
-    "maki/lua/metronome/ui/render.lua": 1238,
+    "maki/lua/metronome/ui/render.lua": 1239,
 }
 
 # Any file absent from FILE_LINES_MAX must stay below this.
@@ -71,7 +80,10 @@ DECLARED_IDENTICAL = [("AGENTS.md", "system-prompt.md")]
 # A duplicate is worth failing only when both copies carry real prose.
 DUPLICATE_MIN_LINES = 20
 MAX_SCAN_BYTES = 512 * 1024
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".mypy_cache"}
+# Build output is not source: `cargo build --release` writes a second copy of the
+# same files under engine/target, and a linter that judges them judges the
+# compiler, not the tree.
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".mypy_cache", "target"}
 
 
 def fail(msg: str) -> None:
