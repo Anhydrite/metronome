@@ -37,7 +37,7 @@ metronome deliver --task T-… --repo PATH  # push the branch and open the PR
 ## Driving it from Vibe or maki
 
 A session drives the pipeline through this binary; nothing else has to be
-installed. Two ways in, and they call the same code:
+installed:
 
 ```bash
 metronome status                      # the board, in one screen
@@ -45,19 +45,8 @@ metronome tick --max-parallel 4       # one launcher pass: one tmux session per 
 metronome tick --deliver-merge        # ... and deliver what is green
 ```
 
-`metronome mcp` is the same pipeline as a Model Context Protocol server on
-stdin/stdout, for a client that mounts MCP tools rather than a shell:
-
-```bash
-vibe mcp add metronome --transport stdio --command metronome --arg mcp
-```
-
-It answers `initialize`, `tools/list` and `tools/call` with eight tools:
-`metronome_status`, `metronome_tick`, `metronome_answer`, `metronome_ask`,
-`metronome_review`, `metronome_deploy`, `metronome_prompt`, `metronome_logs`.
-Every tool runs the subcommand it names, so a tool can never disagree with the
-CLI. A session that does not mount MCP tools drives the same commands by hand --
-the shell is the fallback, not a second implementation.
+That is the whole surface. There is no plugin to load and no server to run: the
+plan is a file, the work is tmux sessions, and every answer is a command.
 
 ## Opening a session
 
