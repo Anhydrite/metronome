@@ -741,4 +741,48 @@ function M.verifier()
   return verifier
 end
 
+-- The loop -------------------------------------------------------------------
+
+-- One drain pass: the only thing that decides what starts, waits, retries or is
+-- dead. `--deliver` and `--deliver-merge` stay opt-in.
+local function add_flag(argv, name, value)
+  if value ~= nil and value ~= "" and value ~= false then
+    argv[#argv + 1] = "--" .. name
+    argv[#argv + 1] = tostring(value)
+  end
+  return argv
+end
+
+function M.tick(opts)
+  opts = opts or {}
+  local argv = append_flags({ M.binary(opts), "tick" }, opts)
+  local values = {
+    cwd = opts.cwd, repo = opts.repo, config = opts.config,
+    ["base-ref"] = opts.base_ref, ["max-parallel"] = opts.max_parallel,
+    command = opts.command, gh = opts.gh,
+  }
+  for _, name in ipairs({ "cwd", "repo", "config", "base-ref", "max-parallel", "command", "gh" }) do
+    add_flag(argv, name, values[name])
+  end
+  if opts.deliver then argv[#argv + 1] = "--deliver" end
+  if opts.deliver_merge then argv[#argv + 1] = "--deliver-merge" end
+  if opts.dry_run then argv[#argv + 1] = "--dry-run" end
+  local result, err = run(argv, { cwd = opts.cwd, timeout_ms = opts.timeout_ms or 120000 })
+  if not result then return nil, err end
+  if not result.ok then return nil, refusal("tick", result) end
+  return { ok = true, stdout = result.stdout, stderr = result.stderr,
+    command = result.command, dry_run = opts.dry_run == true }
+end
+
+-- Wake a parked session: the message is queued before it is announced.
+function M.send(task, message, opts)
+  opts = opts or {}
+  local argv = append_flags({ M.binary(opts), "send", "--task", tostring(task),
+    "--message", tostring(message) }, opts)
+  local result, err = run(argv, { cwd = opts.cwd, timeout_ms = opts.timeout_ms or 15000 })
+  if not result then return nil, err end
+  if not result.ok then return nil, refusal("send", result) end
+  return { ok = true, stdout = result.stdout, stderr = result.stderr, command = result.command }
+end
+
 return M

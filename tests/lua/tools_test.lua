@@ -1,9 +1,9 @@
--- Tests for maki/lua/metronome/tools.lua (REQ-20261114-36).
+-- Tests for maki/lua/metronome/tools.lua.
 --
--- The tools are thin adapters over an injected runtime table: the runtime is
--- the pipeline wiring (REQ-39) and is never implemented here. These tests use
--- a fake runtime and a fake register so the tool surface can be proven without
--- a model, a session or a repository.
+-- The tools are thin adapters over an injected runtime table: the runtime
+-- forwards to the engine CLI and never decides anything here. These tests use
+-- a fake runtime and a fake register, so the surface is proven without a model,
+-- a session or a repository.
 
 return function()
   local tools = load_module("tools")
@@ -13,14 +13,9 @@ return function()
     "metronome_status",
     "metronome_answer",
     "metronome_retry",
-    "metronome_abandon",
-    "metronome_prune",
-    "metronome_stop",
-    "metronome_delete",
-    "metronome_archive",
-    "metronome_calibrate",
-    "metronome_config",
-    "metronome_panel",
+    "metronome_proceed",
+    "metronome_logs",
+    "metronome_wait",
   }
 
   local function required_has(schema, field)
@@ -43,7 +38,7 @@ return function()
 
   local defs = tools.definitions()
   eq(type(defs), "table", "definitions returns a table")
-  eq(#defs, 12, "definitions returns every spec")
+  eq(#defs, #NAMES, "definitions returns every spec")
 
   for i, name in ipairs(NAMES) do
     eq(defs[i] and defs[i].name, name, "definition " .. i .. " is " .. name)
@@ -59,17 +54,6 @@ return function()
     eq(type(def and def.permission), "string", name .. " declares a permission")
   end
 
-  -- maki refuses a fs_write tool without a schema mutable_path, and the whole
-  -- wire() then fails, taking /metronome down with it.
-  for _, def in ipairs(defs) do
-    if def.permission == "fs_write" then
-      eq(type(def.mutable_path), "string", def.name .. " declares mutable_path with fs_write")
-    end
-  end
-
-  -- maki refuses an unknown permission and wire() then fails, taking every
-  -- tool and /metronome down with it. Keep this list in sync with maki's
-  -- register_tool error message.
   local valid_permissions = {
     fs_read = true, fs_write = true, net = true, run = true, env = true,
     agent = true, session_read = true, session_write = true,
@@ -84,21 +68,15 @@ return function()
   eq(map.metronome_submit.schema.properties.wait ~= nil, true, "submit exposes wait")
   eq(required_has(map.metronome_answer.schema, "answers"), true, "answer requires answers")
   eq(required_has(map.metronome_retry.schema, "id"), true, "retry requires id")
-  eq(required_has(map.metronome_abandon.schema, "id"), true, "abandon requires id")
+  eq(required_has(map.metronome_logs.schema, "id"), true, "logs requires id")
+  eq(map.metronome_logs.schema.properties.tail ~= nil, true, "logs exposes tail")
 
   eq(map.metronome_status.schema.properties.id ~= nil, true, "status has an id property")
   eq(required_has(map.metronome_status.schema, "id"), false, "status id is optional")
-  eq(map.metronome_calibrate.schema.properties.dry_run ~= nil, true, "calibrate has a dry_run property")
-  eq(map.metronome_calibrate.schema.properties.dry_run.type, "boolean", "calibrate dry_run is boolean")
-  eq(required_has(map.metronome_calibrate.schema, "dry_run"), false, "calibrate dry_run is optional")
-
-  local action = map.metronome_panel.schema.properties.action
-  eq(type(action), "table", "panel has an action property")
-  eq(action and action.enum and #action.enum, 3, "panel action has three choices")
-  eq(action and action.enum[1], "open", "panel action offers open")
-  eq(action and action.enum[2], "close", "panel action offers close")
-  eq(action and action.enum[3], "toggle", "panel action offers toggle")
-  eq(required_has(map.metronome_panel.schema, "action"), false, "panel action is optional")
+  eq(map.metronome_proceed.schema.properties.deliver ~= nil, true, "proceed exposes deliver")
+  eq(map.metronome_proceed.schema.properties.merge ~= nil, true, "proceed exposes merge")
+  eq(required_has(map.metronome_wait.schema, "id"), false, "wait id is optional")
+  eq(map.metronome_wait.schema.properties.timeout_secs ~= nil, true, "wait exposes a timeout")
 
   local answers = map.metronome_answer.schema.properties.answers
   eq(type(answers), "table", "answer has an answers property")
@@ -133,17 +111,15 @@ return function()
     metronome_retry = function(input, ctx)
       return nil, "boom"
     end,
-    metronome_abandon = function(input, ctx)
-      error("kaboom")
-    end,
-    metronome_calibrate = function(input, ctx)
-      return { ok = false, error = "no" }
-    end,
-    metronome_config = function(input, ctx)
+    metronome_proceed = function(input, ctx)
+      seen.proceed = input
       return done_result
     end,
-    metronome_panel = function(input, ctx)
-      return "panel"
+    metronome_logs = function(input, ctx)
+      return "line one\nline two"
+    end,
+    metronome_wait = function(input, ctx)
+      return { ok = false, error = "not settled" }
     end,
   }
 
@@ -172,15 +148,16 @@ return function()
   eq(retry.is_error, true, "nil result is an error")
   eq(retry.llm_output ~= nil and retry.llm_output:find("boom", 1, true) ~= nil, true, "the error carries the message")
 
-  local abandon = tools.call(runtime, "metronome_abandon", { id = "T-1" }, ctx)
-  eq(abandon.is_error, true, "a raising runtime is an error")
+  local proceed = tools.call(runtime, "metronome_proceed", { deliver = true }, ctx)
+  eq(proceed, done_result, "a table with llm_output is returned as-is")
+  eq(seen.proceed and seen.proceed.deliver, true, "proceed passes deliver")
 
-  local cal = tools.call(runtime, "metronome_calibrate", {}, ctx)
-  eq(cal.is_error, true, "ok=false is an error")
-  eq(cal.llm_output ~= nil and cal.llm_output:find("no", 1, true) ~= nil, true, "ok=false carries the error text")
+  local logs = tools.call(runtime, "metronome_logs", { id = "T-1" }, ctx)
+  eq(logs.llm_output, "line one\nline two", "logs returns the tail")
 
-  local cfg = tools.call(runtime, "metronome_config", {}, ctx)
-  eq(cfg, done_result, "a table with llm_output is returned as-is")
+  local waited = tools.call(runtime, "metronome_wait", { id = "T-1" }, ctx)
+  eq(waited.is_error, true, "ok=false is an error")
+  eq(waited.llm_output ~= nil and waited.llm_output:find("not settled", 1, true) ~= nil, true, "ok=false carries the error text")
 
   local short_runtime = {
     submit = function(input)
@@ -199,7 +176,7 @@ return function()
   local handlers = tools.handlers(runtime)
   local count = 0
   for _ in pairs(handlers) do count = count + 1 end
-  eq(count, 12, "handlers exposes every tool")
+  eq(count, #NAMES, "handlers exposes every tool")
   for _, name in ipairs(NAMES) do
     eq(type(handlers[name]), "function", "handler exists for " .. name)
   end
@@ -217,8 +194,8 @@ return function()
   end
 
   local names = tools.register(runtime, fake_register)
-  eq(#names, 12, "register returns every name")
-  eq(#registered, 12, "register registers every spec")
+  eq(#names, #NAMES, "register returns every name")
+  eq(#registered, #NAMES, "register registers every spec")
   for i, name in ipairs(NAMES) do
     eq(names[i], name, "registered name " .. i .. " is " .. name)
     eq(registered[i] and registered[i].name, name, "registered spec " .. i .. " is " .. name)

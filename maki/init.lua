@@ -20,7 +20,6 @@ local modules = {
   "metronome.merge",
   "metronome.calibrate",
   "metronome.deploy",
-  "metronome.pipeline",
   "metronome.fence",
   "metronome.preflight",
   "metronome.tools",
@@ -38,9 +37,9 @@ for _, name in ipairs(modules) do
   end
 end
 
--- Register the tool and command surface. The runtime owns the pipeline; the
--- adapters only shape the call, so a broken project fails at the call, not at
--- plugin load.
+-- Register the tool and command surface. The runtime is the view and the human
+-- controls over the engine CLI; the adapters only shape the call, so a broken
+-- project fails at the call, not at plugin load.
 local function wire()
   local deps = {
     config = require("metronome.config"),
@@ -58,7 +57,6 @@ local function wire()
     merge = require("metronome.merge"),
     calibrate = require("metronome.calibrate"),
     deploy = require("metronome.deploy"),
-    pipeline = require("metronome.pipeline"),
     fence = require("metronome.fence"),
     preflight = require("metronome.preflight"),
     mode = require("metronome.mode"),
@@ -79,11 +77,9 @@ local function wire()
   if not routed then
     maki.log.warn("metronome: natural-language mode not wired: " .. tostring(route_err))
   end
-  -- The pipeline is drained by a one-shot spawn task created when work is
-  -- queued (`runtime.schedule_job`), never by a perpetual sleep loop: a loop
-  -- that sleeps forever leaves a coroutine suspended for the life of the
-  -- plugin, and maki/GC can panic on that state ("Luau VM is suspended while
-  -- GC is running"), including on `maki -r`.
+  -- Nothing is drained here: `metronome tick` is the loop, and the plugin only
+  -- forwards a human's command to it. No perpetual sleep loop can suspend a
+  -- coroutine for the life of the plugin.
   maki.log.info("metronome: tools and /metronome commands registered")
 
   -- Resume interrupted work after a reload or a crash. Deferred by a few
