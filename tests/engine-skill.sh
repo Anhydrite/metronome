@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "init" "doctor" "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver"; do
+for sub in "init" "doctor" "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver" "ask" "answer" "review" "deploy" "prompt"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -126,6 +126,65 @@ ok parked-sessions
 "$BIN" deliver --task T-skill-0001 --plan "$GREEN" --state-dir "$TMP/state-deliver" --repo "$TMP" >/dev/null 2>&1 \
   && fail "deliver pushed a task that has no worktree"
 ok delivery-refusals
+
+# A question is a state, not a failure: it parks the task, the board shows it, and
+# an answer clears it and reaches the next turn.
+ASKPLAN="$TMP/ask/plan.json"
+mkdir -p "$TMP/ask"
+python3 -c 'import json,sys; json.dump({"version":1,"base_ref":"main","epics":[],"tasks":[{"id":"T-skill-ask","title":"decide","files":["x"],"acceptance":["it works"],"checks":["true"],"role":"implementer"}]}, open(sys.argv[1],"w"))' "$ASKPLAN"
+"$BIN" ask --task T-skill-ask --question "EUR or USD?" --state-dir "$TMP/state-ask" >/dev/null \
+  || fail "ask refused a question"
+"$BIN" board --plan "$ASKPLAN" --state-dir "$TMP/state-ask" --json \
+  | python3 -c 'import json,sys; rows=json.load(sys.stdin)["rows"]; sys.exit(0 if rows[0]["question"] == "EUR or USD?" else 1)' \
+  || fail "the board did not show the question"
+"$BIN" board --plan "$ASKPLAN" --state-dir "$TMP/state-ask" | grep -q '\[? EUR or USD?\]' \
+  || fail "the board row does not name the question"
+"$BIN" answer --task T-skill-ask --text "EUR" --state-dir "$TMP/state-ask" >/dev/null \
+  || fail "answer refused an answer"
+"$BIN" board --plan "$ASKPLAN" --state-dir "$TMP/state-ask" --json \
+  | python3 -c 'import json,sys; rows=json.load(sys.stdin)["rows"]; sys.exit(0 if not rows[0].get("question") else 1)' \
+  || fail "the board still shows an answered question"
+ok questions
+# The repository frames a turn without replacing the contract.
+FRAMED="$TMP/framed"
+mkdir -p "$FRAMED/.metronome"
+cp "$ASKPLAN" "$FRAMED/.metronome/plan.json"
+cat > "$FRAMED/.metronome/prompts.json" <<'JSON'
+{"prefix": "You are working in the shop.", "roles": {"reviewer": {"suffix": "A review needs nothing more."}}}
+JSON
+"$BIN" prompt --task T-skill-ask --cwd "$FRAMED" | head -1 | grep -qx 'You are working in the shop.' \
+  || fail "the repository prefix did not frame the turn"
+"$BIN" prompt --task T-skill-ask --cwd "$FRAMED" | grep -q 'Change these files:' \
+  || fail "the framing replaced the contract instead of wrapping it"
+"$BIN" prompt --task T-skill-ask --cwd "$FRAMED" --role reviewer | grep -q 'A review needs nothing more.' \
+  || fail "the role suffix did not apply"
+ok prompts-json
+# One review cycle, then a deployment on the merged base.
+WORK="$TMP/reviewed"
+mkdir -p "$WORK/.metronome"
+git -C "$WORK" init -q -b main
+printf 'deployed\n' > "$WORK/marker"
+git -C "$WORK" -c user.name=t -c user.email=t@t add -A
+git -C "$WORK" -c user.name=t -c user.email=t@t commit -q -m base
+cat > "$WORK/.metronome/config.toml" <<'TOML'
+[deploy]
+command = "cat marker"
+TOML
+cp "$ASKPLAN" "$WORK/.metronome/plan.json"
+"$BIN" review --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" \
+  --plan "$WORK/.metronome/plan.json" --command "echo 'REVIEW: pass the diff stays inside the plan'" >/dev/null \
+  || fail "review refused a first cycle"
+"$BIN" review --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" \
+  --plan "$WORK/.metronome/plan.json" --command "echo 'REVIEW: pass'" >/dev/null 2>&1 \
+  && fail "a second review cycle was accepted"
+"$BIN" deploy --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" --plan "$WORK/.metronome/plan.json" >/dev/null \
+  || fail "deploy refused a configured repository"
+"$BIN" board --plan "$WORK/.metronome/plan.json" --state-dir "$TMP/state-review" | grep -q '\[deploy: ok\]' \
+  || fail "the board does not show the deployment"
+printf 'dirty\n' >> "$WORK/marker"
+"$BIN" deploy --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" --plan "$WORK/.metronome/plan.json" >/dev/null 2>&1 \
+  && fail "deploy shipped a dirty tracked tree"
+ok review-and-deploy
 
 # The phases the skill talks about are the phases the engine accepts.
 for phase in running verifying done blocked dead; do

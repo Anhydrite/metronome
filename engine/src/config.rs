@@ -26,6 +26,27 @@ pub struct Config {
     pub roles: BTreeMap<String, Role>,
     #[serde(default)]
     pub engine: Engine,
+    #[serde(default)]
+    pub review: Review,
+    #[serde(default)]
+    pub deploy: Deploy,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Review {
+    /// The role the single review cycle runs as. One cycle: a second reread of
+    /// the same commit is a loop, not a review.
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Deploy {
+    /// What "deployed" means for this repository: a command run in the merged
+    /// base. Absent, nothing is deployed and the engine says so rather than
+    /// pretending.
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

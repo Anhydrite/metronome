@@ -55,6 +55,59 @@ pub fn is_repository(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Bring a repository's base branch up to what the remote holds.
+///
+/// A delivery lands on the remote: the checkout the deployment runs in still sits
+/// on the commit it was cut from, so deploying there ships the *previous* state
+/// and the check that follows reads a base nobody merged into. Fetching and
+/// fast-forwarding is the only way "deploy the merged base" means what it says.
+/// A dirty tree is refused rather than stashed: a deployment is not the place to
+/// discover somebody's uncommitted work.
+pub fn sync_base(repo: &Path, base_ref: &str) -> Result<String, String> {
+    if !is_repository(repo) {
+        return Ok(String::new());
+    }
+    let run = |args: &[&str]| -> Result<String, String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .map_err(|err| format!("cannot run git: {err}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        } else {
+            Err(format!(
+                "git {} failed in {}: {}",
+                args.join(" "),
+                repo.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    };
+    // Only tracked modifications block: an untracked `.metronome/` or a scratch
+    // file is not part of what git ships, and git itself refuses the fast-forward
+    // if one of them stands in the way of a incoming path.
+    if !run(&["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        return Err(format!(
+            "{} has uncommitted changes: deploying it would ship work nobody merged",
+            repo.display()
+        ));
+    }
+    // A repository with no remote has nothing to catch up with: deploying it
+    // deploys what is there, and saying so is better than refusing.
+    if run(&["remote", "get-url", "origin"]).is_err() {
+        return Ok(run(&["rev-parse", "HEAD"])?);
+    }
+    run(&["fetch", "-q", "origin"])?;
+    let remote = format!("origin/{base_ref}");
+    if run(&["rev-parse", "--verify", "--quiet", &remote]).is_err() {
+        return Ok(run(&["rev-parse", "HEAD"])?);
+    }
+    run(&["checkout", "-q", base_ref])?;
+    run(&["merge", "-q", "--ff-only", &remote])?;
+    run(&["rev-parse", "HEAD"])
+}
+
 pub fn path_for(state_dir: &Path, task: &str) -> PathBuf {
     state_dir.join("worktrees").join(task)
 }
@@ -174,6 +227,51 @@ mod tests {
         assert_eq!(first, second);
         let listed = registered(&repo);
         assert_eq!(listed.iter().filter(|path| canonical(path) == canonical(&first)).count(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_deployment_catches_up_with_the_merged_base() {
+        // A delivery lands on the remote: the checkout stays behind unless the
+        // deployment fetches, and then the deploy command proves the wrong tree.
+        let work = std::env::temp_dir().join(format!("metronome-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let remote = work.join("remote.git");
+        let dir = work.join("repo");
+        git(&work, &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = canonical(&dir);
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]).unwrap();
+        git(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        git(&dir, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        // Another checkout merges a feature into main, as a forge would.
+        let other = work.join("other");
+        git(&work, &["clone", "-q", "-b", "main", remote.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
+        std::fs::write(other.join("feature.txt"), "feature\n").unwrap();
+        git(&other, &["add", "-A"]).unwrap();
+        git(&other, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat"]).unwrap();
+        git(&other, &["push", "-q", "origin", "main"]).unwrap();
+        let before = sync_base(&dir, "main").expect("sync");
+        assert!(dir.join("feature.txt").exists(), "the merged feature is on the base now");
+        assert_eq!(before.trim(), git(&dir, &["rev-parse", "HEAD"]).unwrap().trim());
+        // Uncommitted tracked work is refused, not stashed.
+        std::fs::write(dir.join("a.txt"), "edited\n").unwrap();
+        let refused = sync_base(&dir, "main").expect_err("a dirty tree is refused");
+        assert!(refused.contains("uncommitted changes"), "{refused}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_checkout_without_a_remote_deploys_what_it_has() {
+        let repo = repo("noremote");
+        assert_eq!(
+            sync_base(&repo, "main").unwrap().trim(),
+            git(&repo, &["rev-parse", "HEAD"]).unwrap().trim()
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -27,6 +27,10 @@ impl Tokens {
     }
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Annex {
     pub task: String,
@@ -53,6 +57,23 @@ pub struct Annex {
     /// Unix seconds: the earliest moment a retry may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<u64>,
+    /// What the agent asked and has not been answered: a turn that hits a
+    /// question must not guess, and the board has to show it waiting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<String>,
+    /// The answers a human gave, in order. Kept so a wake carries the history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
+    /// How many review cycles this task has had. One is the contract: a second
+    /// reread of the same commit is a loop, not a review.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reviews: u32,
+    /// The last review verdict, `pass` or `fail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// The deployment command's outcome, once the work has been merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployed: Option<String>,
     #[serde(default)]
     pub tokens: Tokens,
     /// Unix seconds, so the elapsed time needs no clock but this one.
@@ -98,6 +119,11 @@ impl Annex {
             attempts: 0,
             failure: None,
             next_attempt_at: None,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            reviews: 0,
+            review: None,
+            deployed: None,
             tokens: Tokens::default(),
             started_at: stamp,
             updated_at: stamp,

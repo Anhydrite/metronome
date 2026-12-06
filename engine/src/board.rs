@@ -27,6 +27,15 @@ pub struct Row {
     /// why a task is not moving without opening anything.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// What the agent asked and nobody answered: a task waiting on a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// The single review cycle's verdict, once it has run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// The deployment's outcome, once it has run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployed: Option<String>,
     /// True when the annex exists but the plan does not declare the task.
     pub not_in_plan: bool,
 }
@@ -142,11 +151,20 @@ impl Board {
                 Some(progress) => format!("{} ({progress})", row.title),
                 None => row.title.clone(),
             };
-            let title = if row.waiting_on.is_empty() {
-                title
-            } else {
-                format!("{title} [waiting on {}]", row.waiting_on.join(", "))
-            };
+            let mut title = title;
+            if !row.waiting_on.is_empty() {
+                title = format!("{title} [waiting on {}]", row.waiting_on.join(", "));
+            }
+            // A question outranks everything: the task is not working, it waits.
+            if let Some(question) = &row.question {
+                title = format!("{title} [? {question}]");
+            }
+            if let Some(review) = &row.review {
+                title = format!("{title} [review: {review}]");
+            }
+            if let Some(deployed) = &row.deployed {
+                title = format!("{title} [deploy: {deployed}]");
+            }
             table.push([
                 row.task.clone(),
                 row.phase.clone(),
@@ -211,6 +229,9 @@ fn row(
             progress: annex.progress.clone(),
             session: annex.session.clone(),
             waiting_on,
+            question: annex.questions.first().cloned(),
+            review: annex.review.clone(),
+            deployed: annex.deployed.clone(),
             not_in_plan,
         },
         None => Row {
@@ -223,6 +244,9 @@ fn row(
             progress: None,
             session: annex::session_name(task),
             waiting_on,
+            question: None,
+            review: None,
+            deployed: None,
             not_in_plan,
         },
     }

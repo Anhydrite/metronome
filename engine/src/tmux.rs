@@ -46,10 +46,28 @@ pub fn has_session(session: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The `METRONOME_*` variables the engine carries, handed to the session.
+///
+/// A session is not a fork: tmux starts it from the server's environment, so a
+/// variable the launcher exports never reaches the agent on its own, and an
+/// agent that cannot find its state directory can neither ask a question nor
+/// report. Passing them explicitly is the only honest way across that boundary.
+pub fn carried_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(key, _)| key.starts_with("METRONOME_"))
+        .collect()
+}
+
 /// Start a detached session running `command` (a shell string) in `cwd`.
 pub fn spawn(session: &str, cwd: &str, command: &str) -> Result<(), String> {
+    let mut args: Vec<String> = vec!["new-session".into(), "-d".into(), "-s".into(), session.into()];
+    for (key, value) in carried_env() {
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
+    }
+    args.extend(["-c".into(), cwd.into(), command.into()]);
     let status = Command::new("tmux")
-        .args(["new-session", "-d", "-s", session, "-c", cwd, command])
+        .args(&args)
         .status()
         .map_err(|err| format!("cannot run tmux: {err}"))?;
     if status.success() {

@@ -78,6 +78,12 @@ jobs:
       - name: engine (end to end delivery)
         run: bash scripts/e2e-engine.sh
 
+      # Twenty tasks on a throwaway shop: sessions outliving the launcher, one
+      # question answered mid-flight, one review cycle each, delivery with merge
+      # and a deployment verified from the merged base. The backend is a script.
+      - name: engine (twenty tasks, questions, reviews, deployment)
+        run: bash scripts/e2e-shop-engine.sh
+
   # The unit and integration suite runs inside maki's Lua host (tests/run-lua.sh)
   # and needs a `maki` binary, which this workflow does not install. Enable the
   # job by setting the repository variable METRONOME_LUA_SUITE=on once the

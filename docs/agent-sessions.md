@@ -163,6 +163,69 @@ When no session is listening, `send` exits non-zero and says so: the message sta
 queued, and the next `tick` will report the task `dead`. A queued message is never
 presented as delivered.
 
+## A question is not a failure
+
+A turn that cannot decide must not guess and must not sit silently: it asks, and
+the annex carries the question until a human answers.
+
+```bash
+metronome ask --task T-20261202-bbbb --question "should feature 07 bill in EUR or USD?"
+metronome answer --task T-20261202-bbbb --text "EUR, and say so in the code"
+```
+
+`ask` parks the task `blocked` with its question, and the board prints it in the
+row (`[? …]`), because a task waiting on a human and a task that crashed are not
+the same wait. `answer` records the text and wakes the parked session with it: the
+next prompt carries `answer to \`…\`: …`, so the agent reads the decision in the
+turn it resumes. An unanswered question outranks the convergence verdict — a turn
+that asked and stopped is waiting, not failed, and the engine reports it as such.
+
+## One review cycle, never two
+
+The checks prove behaviour; a reviewer reads the diff. It gets exactly one cycle
+per task, so a review can never become an unbounded loop of opinions:
+
+```bash
+metronome review --task T-20261202-bbbb --repo . --command ./scripts/reviewer.sh
+```
+
+The reviewer's last `REVIEW: pass|fail <why>` line is the verdict and lands in the
+annex and on the board (`[review: pass]`). A second call is refused by name: the
+task already has its cycle.
+
+## Deployment happens on the merged base
+
+```bash
+metronome deploy --task T-20261202-bbbb --repo .
+```
+
+`[deploy] command` from `.metronome/config.toml` runs in the repository, after the
+checkout has been fetched and fast-forwarded to `origin/<base_ref>`: a deployment
+that ran on the commit the tree was cut from would prove the previous state. A
+dirty tracked tree is refused rather than stashed, and the annex records
+`deploy: ok at <sha>`, which the board shows as `[deploy: ok]`.
+
+## The prompts are the repository's, not the engine's
+
+`.metronome/prompts.json` frames every turn without touching the contract the
+engine renders:
+
+```json
+{
+  "prefix": "You are working in the shop. Read AGENTS.md first.",
+  "suffix": "Stop when the checks are green.",
+  "roles": {
+    "reviewer": { "suffix": "A review needs nothing more than a verdict line." }
+  }
+}
+```
+
+The global prefix comes first, then the role's prefix, then the rendered task
+prompt (files, acceptance, checks, the ban on merging), then the suffixes. The
+contract is never replaced: a repository frames a turn, it does not rewrite what
+the engine guarantees. `metronome prompt --task T-… [--role reviewer]` prints the
+exact string, so a prompt is inspectable before an agent ever reads it.
+
 ## The worktree: one task, one branch, one tree
 
 A turn never writes in the repository the human is working in. With `--repo`, the

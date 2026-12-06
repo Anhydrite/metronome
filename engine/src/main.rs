@@ -18,6 +18,7 @@ mod deliver;
 mod config;
 mod converge;
 mod plan;
+mod prompts;
 mod recover;
 mod run;
 mod sched;
@@ -47,6 +48,7 @@ fn usage(code: i32) -> ! {
                  [--command TEMPLATE] [--dry-run] [--deliver] [--deliver-merge]
                  [--repo DIR] [--base-ref BRANCH] [--gh CMD]
   metronome daemon [--interval SECS] (same options as tick)
+  metronome prompt --task ID [--role R] [--message TEXT] [--cwd DIR] [--plan PATH]
   metronome init [--cwd DIR] [--base-ref BRANCH] [--force]
   metronome doctor [--cwd DIR] [--plan PATH] [--maki-dir DIR] [--vibe-dir DIR]
   metronome config show [--config PATH] [--cwd DIR]
@@ -57,7 +59,11 @@ fn usage(code: i32) -> ! {
   metronome serve --task ID [--role R] [--command TEMPLATE] [--state-dir DIR]
                   [--plan PATH] [--cwd DIR] [--timeout-secs N] [--repo DIR]
                   [--base-ref BRANCH]
-  metronome send --task ID --message TEXT [--state-dir DIR]"
+  metronome send --task ID --message TEXT [--state-dir DIR]
+  metronome ask --task ID --question TEXT [--state-dir DIR]
+  metronome answer --task ID --text TEXT [--state-dir DIR]
+  metronome review --task ID --repo DIR [--command TEMPLATE] (one cycle, never two)
+  metronome deploy --task ID --repo DIR [--config PATH] [--base-ref BRANCH]"
     );
     std::process::exit(code)
 }
@@ -129,6 +135,7 @@ fn main() {
         Some("tick") => cmd_tick(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
+        Some("prompt") => cmd_prompt(&args[1..]),
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some("checks") => cmd_checks(&args[1..]),
@@ -136,6 +143,10 @@ fn main() {
         Some("deliver") => cmd_deliver(&args[1..]),
         Some("converge") => cmd_converge(&args[1..]),
         Some("send") => cmd_send(&args[1..]),
+        Some("ask") => cmd_ask(&args[1..]),
+        Some("answer") => cmd_answer(&args[1..]),
+        Some("review") => cmd_review(&args[1..]),
+        Some("deploy") => cmd_deploy(&args[1..]),
         _ => usage(2),
     };
     std::process::exit(code);
@@ -683,6 +694,292 @@ fn current_branch(root: &Path) -> Option<String> {
 /// `metronome init`: give a repository the two files that make it a Metronome
 /// project. Refuses to guess a branch, refuses to overwrite without `--force`,
 /// and writes nothing it does not print.
+/// `metronome prompt`: the exact words a turn for this task and role would be
+/// given, with the repository's paragraphs applied. Configuration that cannot be
+/// read without spending a model turn is configuration nobody verifies.
+/// `metronome ask`: the agent hits a question a human must answer. The annex
+/// carries it so the board shows a task waiting on a person, not a task working.
+fn cmd_ask(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let Some(question) = flags.get("question") else { usage(2) };
+    if question.trim().is_empty() {
+        eprintln!("FAIL an empty question asks nothing");
+        return 1;
+    }
+    let state = state_dir(&flags);
+    let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "running"));
+    record.questions.push(question.trim().to_string());
+    record.updated_at = annex::now();
+    record.progress = Some(format!("asks: {}", question.trim()));
+    if let Err(err) = annex::write(&state, &record) {
+        eprintln!("FAIL {err}");
+        return 1;
+    }
+    annex::set_tmux_options(&record.session, &record);
+    println!("asked {task_id}: {}", question.trim());
+    0
+}
+
+/// `metronome answer`: the human's answer goes into the annex and into the
+/// session's inbox, so a parked agent wakes with it instead of being restarted.
+fn cmd_answer(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let Some(text) = flags.get("text") else { usage(2) };
+    if text.trim().is_empty() {
+        eprintln!("FAIL an empty answer answers nothing");
+        return 1;
+    }
+    let state = state_dir(&flags);
+    let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "running"));
+    let question = record.questions.last().cloned();
+    record.answers.push(text.trim().to_string());
+    record.questions.clear();
+    record.updated_at = annex::now();
+    record.progress = Some("answered".to_string());
+    if let Err(err) = annex::write(&state, &record) {
+        eprintln!("FAIL {err}");
+        return 1;
+    }
+    annex::set_tmux_options(&record.session, &record);
+    let message = match question {
+        Some(question) => format!("answer to `{question}`: {}", text.trim()),
+        None => format!("answer: {}", text.trim()),
+    };
+    match serve::send(&state, task_id, &message) {
+        Ok(_) => println!("answered {task_id}"),
+        Err(err) => {
+            // An answer to a session that no longer exists is still recorded: the
+            // next turn reads it, so losing the wake is not losing the answer.
+            println!("answered {task_id} (no session to wake: {err})");
+        }
+    }
+    0
+}
+
+/// `metronome review`: one review cycle, on the exact commit the task left.
+/// A second call is refused by name -- the contract is one cycle, and a loop is
+/// not a review.
+fn cmd_review(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let Some(repo) = flags.get("repo") else { usage(2) };
+    let state = state_dir(&flags);
+    let path = plan_path(&flags);
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "verifying"));
+    if record.reviews >= 1 {
+        eprintln!(
+            "FAIL {task_id} already had its review cycle ({})",
+            record.review.clone().unwrap_or_else(|| "no verdict".to_string())
+        );
+        return 1;
+    }
+    let worktree = crate::worktree::path_for(&state, &task.id);
+    let place = if worktree.exists() {
+        worktree
+    } else {
+        PathBuf::from(repo)
+    };
+    let config = config::load(&config::path_for(flags.get("config"), repo)).ok().flatten().unwrap_or_default();
+    let role = flags
+        .get("role")
+        .cloned()
+        .or_else(|| config.review.role.clone())
+        .unwrap_or_else(|| "reviewer".to_string());
+    let command = flags
+        .get("command")
+        .cloned()
+        .or_else(|| config.engine.backend.clone())
+        .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+    let model = flags.get("model").cloned().or_else(|| config.role_model(&role));
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| plan.base_for(task))
+        .unwrap_or_else(|| "main".to_string());
+    let outcome = run::run(run::Turn {
+        state_dir: &state,
+        task,
+        role: &role,
+        command: &command,
+        model,
+        session: record.session.clone(),
+        cwd: place.to_str().unwrap_or("."),
+        timeout_secs: flags
+            .get("timeout-secs")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(checks::DEFAULT_TIMEOUT_SECS),
+        message: "This is the single review cycle for this task: read the diff, then print one last line `REVIEW: pass` or `REVIEW: fail <reason>`.",
+        repo: None,
+        base_ref: &base_ref,
+    });
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let text = std::fs::read_to_string(&outcome.log).unwrap_or_default();
+    let verdict = text
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("REVIEW:")?;
+            Some(rest.trim().to_string())
+        })
+        .unwrap_or_else(|| "fail no verdict line: the review named nothing".to_string());
+    record = annex::read(&state, task_id).unwrap_or(outcome.annex);
+    record.reviews = record.reviews.saturating_add(1);
+    let passed = verdict.to_lowercase().starts_with("pass");
+    record.review = Some(if passed { "pass".to_string() } else { verdict.clone() });
+    record.phase = if passed { "done".to_string() } else { "blocked".to_string() };
+    record.updated_at = annex::now();
+    record.progress = Some(format!("review: {verdict}"));
+    if let Err(err) = annex::write(&state, &record) {
+        eprintln!("FAIL {err}");
+        return 1;
+    }
+    annex::set_tmux_options(&record.session, &record);
+    println!("review {task_id} reviews={} verdict={verdict}", record.reviews);
+    if passed { 0 } else { 1 }
+}
+
+/// `metronome deploy`: run what this repository calls deployment, in the merged
+/// base, and record it. No command configured is a refusal, not a silent success.
+fn cmd_deploy(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let Some(repo) = flags.get("repo") else { usage(2) };
+    let state = state_dir(&flags);
+    let config = match config::load(&config::path_for(flags.get("config"), repo)) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            eprintln!("FAIL no configuration under {repo}: nothing says what deploying means");
+            return 1;
+        }
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(command) = flags.get("command").cloned().or_else(|| config.deploy.command.clone()) else {
+        eprintln!("FAIL no [deploy] command in the configuration: deploying would be a claim");
+        return 1;
+    };
+    // Deploying means deploying the *merged* base, so the checkout is brought up
+    // to the remote first. Without this the command runs on the commit the tree
+    // was cut from, passes for the wrong reason, and the board claims a
+    // deployment that predates the work.
+    let base_ref = flags
+        .get("base-ref")
+        .cloned()
+        .or_else(|| config.project.base_ref.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let synced = match crate::worktree::sync_base(Path::new(repo), &base_ref) {
+        Ok(sha) => sha,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let output = Command::new("sh").arg("-c").arg(&command).current_dir(repo).output();
+    let (status, text) = match output {
+        Ok(output) => (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ),
+        Err(err) => {
+            eprintln!("FAIL cannot run `{command}`: {err}");
+            return 1;
+        }
+    };
+    let mut record = annex::read(&state, task_id).unwrap_or_else(|_| annex::Annex::new(task_id, "done"));
+    let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_string();
+    record.deployed = Some(if status { "ok".to_string() } else { format!("fail: {last}") });
+    record.updated_at = annex::now();
+    record.progress = Some(format!(
+        "deploy: {}{}",
+        record.deployed.clone().unwrap_or_default(),
+        if synced.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", &synced[..7.min(synced.len())])
+        }
+    ));
+    if let Err(err) = annex::write(&state, &record) {
+        eprintln!("FAIL {err}");
+        return 1;
+    }
+    println!("deploy {task_id} {}", if status { "ok" } else { "FAIL" });
+    if status { 0 } else { 1 }
+}
+
+fn cmd_prompt(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let Some(task_id) = flags.get("task") else { usage(2) };
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    // `--cwd` names the checkout, so the plan is read from *that* checkout: the
+    // prompt a repository renders is the prompt its own plan describes, not one
+    // found relative to wherever the caller happened to stand.
+    let path = flags
+        .get("plan")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&cwd).join(".metronome/plan.json"));
+    let plan = match plan::Plan::load(&path) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let Some(task) = plan.task(task_id) else {
+        eprintln!("FAIL {task_id} is not a task in {}", path.display());
+        return 1;
+    };
+    let role = flags
+        .get("role")
+        .cloned()
+        .or_else(|| task.role.clone())
+        .unwrap_or_else(|| "implementer".to_string());
+    let prompts_path = crate::prompts::path_for(&cwd);
+    let prompts = match crate::prompts::load(&prompts_path) {
+        Ok(prompts) => prompts,
+        Err(err) => {
+            eprintln!("FAIL {err}");
+            return 1;
+        }
+    };
+    let message = flags.get("message").cloned().unwrap_or_default();
+    let prompt = run::render_prompt_with(task, &role, &message, prompts.as_ref());
+    print!("{prompt}");
+    match &prompts {
+        Some(prompts) if !prompts.is_empty() => {
+            eprintln!("-- {} applies to role {role}", prompts_path.display())
+        }
+        Some(_) => eprintln!("-- {} is empty", prompts_path.display()),
+        None => eprintln!("-- no {}: the shipped words", prompts_path.display()),
+    }
+    0
+}
+
 fn cmd_init(args: &[String]) -> i32 {
     let flags = flags(args);
     let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());

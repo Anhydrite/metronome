@@ -19,8 +19,29 @@ pub const DEFAULT_COMMAND: &str = "maki -p --output-format stream-json";
 
 /// The task as a prompt: what to change, what must be true, what proves it, and
 /// what a human said when they woke the session.
+#[cfg(test)]
 pub fn render_prompt(task: &Task, role: &str, message: &str) -> String {
+    render_prompt_with(task, role, message, None)
+}
+
+/// The same prompt, framed by what the repository decided to add for this role.
+/// The shipped words are never replaced -- a repository can say more, not less --
+/// so a hook that forgets the contract cannot hollow it out.
+pub fn render_prompt_with(
+    task: &Task,
+    role: &str,
+    message: &str,
+    prompts: Option<&crate::prompts::Prompts>,
+) -> String {
+    let (prefix, suffix) = match prompts {
+        Some(prompts) => prompts.for_role(role),
+        None => (None, None),
+    };
     let mut out = String::new();
+    if let Some(prefix) = &prefix {
+        out.push_str(prefix);
+        out.push_str("\n\n");
+    }
     out.push_str(&format!("You are the {role} for task {}.\n\n", task.id));
     out.push_str(&format!("Title: {}\n\n", task.title));
     out.push_str("Change these files:\n");
@@ -55,6 +76,11 @@ pub fn render_prompt(task: &Task, role: &str, message: &str) -> String {
     );
     if !message.trim().is_empty() {
         out.push_str(&format!("\nA human woke this session with:\n{}\n", message.trim()));
+    }
+    if let Some(suffix) = &suffix {
+        out.push_str("\n");
+        out.push_str(suffix);
+        out.push_str("\n");
     }
     out
 }
@@ -146,7 +172,8 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     };
     let cwd = cwd_path.as_str();
 
-    let prompt = render_prompt(task, role, message);
+    let prompts = crate::prompts::load(&crate::prompts::path_for(cwd)).map_err(|err| err.to_string())?;
+    let prompt = render_prompt_with(task, role, message, prompts.as_ref());
     let runs = state_dir.join("runs").join(&task.id);
     std::fs::create_dir_all(&runs).map_err(|err| format!("cannot create {}: {err}", runs.display()))?;
     let log = runs.join(format!("turn-{}.log", annex::now_millis()));
@@ -178,6 +205,13 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     let status = Command::new("sh")
         .arg("-c")
         .arg(command)
+        // The child needs to know which task it is and where the state lives, or
+        // an agent that calls `metronome ask` cannot: the session's environment is
+        // not the engine's, and a variable the engine knows is not a variable the
+        // backend has.
+        .env("METRONOME_STATE_DIR", state_dir)
+        .env("METRONOME_TASK", &task.id)
+        .env("METRONOME_PLAN", &prompt_file)
         // The backend must work in the task's worktree, not wherever `metronome`
         // happened to be started: a turn that writes into the wrong tree is a
         // turn whose checks are red for the wrong reason.
@@ -191,6 +225,20 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     record.updated_at = annex::now();
     record.tokens = parse_usage(&text);
+    // The child writes to the annex too -- it asks, it answers, it reports. This
+    // record was read before the turn started, so writing it back as it stands
+    // would erase the question the turn just asked, and the board would report a
+    // silent blocked task where a human is actually expected.
+    if let Ok(latest) = annex::read(state_dir, &task.id) {
+        record.questions = latest.questions;
+        record.answers = latest.answers;
+        record.reviews = latest.reviews;
+        record.review = latest.review;
+        record.deployed = latest.deployed;
+    }
+    // An open question is not a failure and not a finished task: the turn parked
+    // itself on purpose, and only an answer can move it.
+    let waiting = record.questions.len() > record.answers.len();
     let mut verdict = None;
     // The turn's work is committed on its own branch, with the task named, and
     // only when there is something to commit. The commit happens before the
@@ -201,7 +249,13 @@ pub fn run(turn: Turn) -> Result<Outcome, String> {
             commit = crate::worktree::commit_if_dirty(path, &task.id, message)?;
         }
     }
-    if status.success() {
+    if status.success() && waiting {
+        record.phase = "blocked".to_string();
+        record.progress = Some(format!(
+            "waiting on an answer to: {}",
+            record.questions.last().cloned().unwrap_or_default()
+        ));
+    } else if status.success() {
         // A finished turn is a claim; two things are the verdict, and both must
         // hold: the task's own checks, and the diff staying inside the plan. A
         // green check on a file nobody declared is not a finished task.
@@ -303,6 +357,31 @@ mod tests {
         assert!(prompt.contains("- true"), "{prompt}");
         assert!(prompt.contains("Do not merge, rebase onto or cherry-pick"), "{prompt}");
         assert!(prompt.contains("stop and say"), "the prompt says what to do instead: {prompt}");
+    }
+
+    #[test]
+    fn the_repository_can_frame_a_role_without_replacing_the_contract() {
+        let prompts = crate::prompts::Prompts {
+            prefix: Some("every turn reads this".to_string()),
+            suffix: None,
+            roles: [(
+                "reviewer".to_string(),
+                crate::prompts::RolePrompts {
+                    prefix: Some("reviewers read this".to_string()),
+                    suffix: Some("say `blocking` or `fine`".to_string()),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let prompt = render_prompt_with(&task(), "reviewer", "", Some(&prompts));
+        assert!(prompt.starts_with("every turn reads this\n\nreviewers read this\n\n"), "{prompt}");
+        assert!(prompt.contains("- engine/src/run.rs"), "the shipped contract survives: {prompt}");
+        assert!(prompt.trim_end().ends_with("say `blocking` or `fine`"), "{prompt}");
+        // A role with no paragraph of its own still gets the repository's.
+        let implementer = render_prompt_with(&task(), "implementer", "", Some(&prompts));
+        assert!(implementer.starts_with("every turn reads this\n\n"), "{implementer}");
+        assert!(!implementer.contains("reviewers read this"), "{implementer}");
     }
 
     #[test]

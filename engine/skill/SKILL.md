@@ -118,6 +118,30 @@ The message is queued first and then announced, so a lost wake-up costs one park
 `send` exits non-zero when no session is listening — the message stays queued and
 `tick` is about to call the task `dead`; do not pretend it was delivered.
 
+## Ask, do not guess
+
+When a decision is not yours, ask, and stop:
+
+```bash
+metronome ask --task T-… --question "which currency should the invoice use?"
+```
+
+The task parks `blocked` and the board shows the question (`[? …]`). A human
+answers with `metronome answer --task T-… --text "EUR"`, and the next turn's prompt
+carries the answer. Never invent the answer, and never report progress while a
+question is open: an unanswered question is the task's state.
+
+## One review, then deployment
+
+```bash
+metronome review --task T-… --repo .    # one cycle per task; a second is refused
+metronome deploy --task T-… --repo .    # runs [deploy] command on the merged base
+```
+
+The reviewer's last `REVIEW: pass|fail …` line is the verdict. `deploy` fetches and
+fast-forwards the base first, so the command proves the merged state; a dirty
+tracked tree is refused.
+
 ## What you must never do
 
 - **Never invent a plan field.** `files`, `acceptance` and `checks` come from a
@@ -152,6 +176,13 @@ The message is queued first and then announced, so a lost wake-up costs one park
 what a human wanted, `checks` is what proves it. When they disagree with the diff,
 the diff is the evidence and the plan is wrong — say so instead of adjusting the
 plan to the work.
+
+## The prompts the repository owns
+
+`.metronome/prompts.json` frames every turn: `prefix` and `suffix` apply to all
+turns, `roles.<role>.prefix/suffix` to one role. It frames, it never replaces, the
+contract the engine renders. `metronome prompt --task T-… [--role R]` prints the
+exact string an agent would receive.
 
 ## Where the truth lives
 
