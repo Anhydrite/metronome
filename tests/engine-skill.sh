@@ -35,6 +35,19 @@ ok named-subcommands
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# Dispatch, then stop: the skill forbids waiting, and the binary refuses to help
+# an agent wait. A turn that sleeps on the pipeline is the defect this gate
+# names, because it makes the human wait for a machine.
+for ban in 'Dispatch, then stop' 'Never wait for a task' 'for i in $(seq' 'status --watch'; do
+  grep -qF "$ban" "$SKILL" || fail "the skill does not forbid waiting: '$ban' is missing"
+done
+WATCH_REFUSAL="$("$BIN" status --watch --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state" 2>&1 || true)"
+printf '%s' "$WATCH_REFUSAL" | grep -q 'it holds the turn open' \
+  || fail "status --watch let a non-terminal caller wait on the pipeline"
+printf '%s' "$WATCH_REFUSAL" | grep -q 'reads .metronome board. once' \
+  || fail "status --watch did not tell the caller what to do instead"
+ok dispatch-then-stop
+
 # The commands the skill tells an agent to run, run for real.
 "$BIN" plan check "$ROOT/engine/examples/plan.json" >/dev/null || fail "plan check refused the example plan"
 "$BIN" board --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state" >/dev/null \

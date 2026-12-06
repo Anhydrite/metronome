@@ -37,7 +37,8 @@ fn usage(code: i32) -> ! {
         "usage:
   metronome plan check [PATH]                      (default .metronome/plan.json)
   metronome board [--json] [--plan PATH] [--state-dir DIR]
-  metronome status [--watch] [--interval SECS] [--json] [--plan PATH] [--state-dir DIR]
+  metronome status [--json] [--plan PATH] [--state-dir DIR]   (read the board once)
+  metronome status --watch [--interval SECS]                   (a human's terminal; --force)
   metronome annex report --task ID --phase PHASE [--role R] [--state-dir DIR]
                        [--session NAME] [--model M] [--progress TEXT]
                        [--tokens N] [--started-at EPOCH]
@@ -207,6 +208,18 @@ fn cmd_status(args: &[String]) -> i32 {
     let plan_file = plan_path(&flags);
     let state = state_dir(&flags);
     if flags.contains_key("watch") {
+        let interactive = std::io::stdout().is_terminal();
+        // `--watch` is a human's view: it holds a turn open until a phase moves,
+        // and that is exactly what an agent must never do on the human's behalf.
+        // A pipe is not an eye, so a non-terminal caller is refused by name.
+        if !interactive && !flags.contains_key("force") {
+            eprintln!(
+                "FAIL --watch is a view for a human at a terminal: it holds the turn open.\n\
+                 An agent reads `metronome board` once, reports the rows, and stops.\n\
+                 A script that really must follow the board passes --force."
+            );
+            return 1;
+        }
         let seconds = flags
             .get("interval")
             .and_then(|value| value.parse::<u64>().ok())
@@ -214,7 +227,6 @@ fn cmd_status(args: &[String]) -> i32 {
         let interval = board::watch_interval(seconds);
         WATCH_STOP.store(false, Ordering::SeqCst);
         install_watch_signals();
-        let interactive = std::io::stdout().is_terminal();
         board::watch(&plan_file, &state, interval, &WATCH_STOP, |board| {
             if interactive {
                 print!("\x1b[2J\x1b[H");
