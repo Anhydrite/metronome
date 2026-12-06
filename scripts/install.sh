@@ -2,7 +2,7 @@
 # install.sh — Install the Metronome maki plugin.
 #
 # Usage:
-#   ./scripts/install.sh [--dry-run] [--force] [--help]
+#   ./scripts/install.sh [--dry-run] [--force] [--install-deps] [--help]
 #
 # Target:
 #   $MAKI_CONFIG_DIR, else $XDG_CONFIG_HOME/maki, else ~/.config/maki.
@@ -22,6 +22,12 @@
 #
 # --force replaces init.lua and plugin.toml instead of merging them. The lua
 # modules are always updated, because they are the plugin itself.
+#
+# --install-deps installs what the engine needs before building it: git, curl,
+# python3 (+jsonschema), jq, tmux and a C toolchain from the system package
+# manager, then Rust from rustup when cargo is missing. It never runs unless
+# asked: an installer that silently changes the machine is a surprise, not a
+# convenience.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,6 +39,7 @@ END_MARK="-- <<< metronome <<<"
 DRY_RUN=false
 FORCE=false
 NO_ENGINE=false
+INSTALL_DEPS=false
 BINARY=""
 
 usage() {
@@ -42,6 +49,7 @@ Usage: $0 [--dry-run] [--force] [--help]
   --dry-run   Print what would change; write nothing.
   --force     Replace init.lua and plugin.toml instead of merging them.
   --no-engine Skip the metronome binary and the skill (plugin only).
+  --install-deps Install the system and Rust dependencies the engine needs.
   --binary PATH  Copy PATH as <prefix>/bin/metronome instead of building.
   --help      Show this help.
 
@@ -58,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=true ;;
     --force|-f) FORCE=true ;;
     --no-engine) NO_ENGINE=true ;;
+    --install-deps) INSTALL_DEPS=true ;;
     --binary)
       shift
       BINARY="${1:-}"
@@ -277,6 +286,104 @@ for retired in converge checks recover implement pipeline; do
   fi
 done
 
+# Everything the engine and the skill need, in one place. `missing` collects the
+# program names a caller would notice, so the advice is actionable rather than a
+# wall of checks.
+missing_deps() {
+  local name
+  for name in "$@"; do
+    command -v "$name" >/dev/null 2>&1 || echo "$name"
+  done
+}
+
+package_manager() {
+  local pm
+  for pm in apt-get dnf apk pacman zypper brew; do
+    command -v "$pm" >/dev/null 2>&1 && { echo "$pm"; return; }
+  done
+  echo ""
+}
+
+# Install a dependency set with the machine's own package manager. Only ever
+# called when --install-deps is passed.
+install_system_deps() {
+  local pm
+  pm="$(package_manager)"
+  if [[ -z "$pm" ]]; then
+    echo "error: no supported package manager (apt-get, dnf, apk, pacman, zypper, brew)" >&2
+    return 1
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    log "would install system dependencies with $pm"
+    return 0
+  fi
+  log "installing system dependencies with $pm"
+  case "$pm" in
+    apt-get)
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq && apt-get install -y -qq git curl ca-certificates build-essential python3 python3-jsonschema jq tmux
+      ;;
+    dnf) dnf install -y git curl ca-certificates gcc gcc-c++ make python3 python3-jsonschema jq tmux ;;
+    apk) apk add --no-cache git curl ca-certificates build-base python3 py3-jsonschema jq tmux ;;
+    pacman) pacman -Sy --noconfirm --needed git curl ca-certificates base-devel python3 python-jsonschema jq tmux ;;
+    zypper) zypper --non-interactive install git curl ca-certificates gcc gcc-c++ make python3 python3-jsonschema jq tmux ;;
+    brew) brew install git curl python@3 jq tmux rust ;;
+  esac
+}
+
+install_rust() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    log "would install Rust with rustup"
+    return 0
+  fi
+  log "installing Rust with rustup (cargo is missing)"
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "error: curl is missing too; install curl first" >&2
+    return 1
+  fi
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+  # The toolchain lands in ~/.cargo, which this shell has not read yet.
+  # shellcheck disable=SC1091
+  [[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
+  command -v cargo >/dev/null 2>&1
+}
+
+ensure_deps() {
+  local need="git python3"
+  # The engine cannot be built without Rust; a caller who brings a binary does
+  # not need it, and neither does --no-engine.
+  [[ "$NO_ENGINE" == true || -n "$BINARY" ]] || need="$need cargo"
+  local missing
+  missing="$(missing_deps $need tmux jq | tr '\n' ' ')"
+  missing="${missing% }"
+
+  if [[ "$INSTALL_DEPS" == true ]]; then
+    install_system_deps || return 1
+    if [[ "$need" == *cargo* ]] && ! install_rust; then
+      echo "error: Rust could not be installed; pass --binary PATH or install cargo" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  [[ -z "$missing" ]] && return 0
+  log "missing: $missing"
+  if [[ "$need" == *cargo* ]] && ! command -v cargo >/dev/null 2>&1; then
+    log "cargo is required to build the engine (or pass --binary PATH)"
+  fi
+  log "fix: ./scripts/install.sh --install-deps   (system packages + rustup)"
+  # tmux and jq are for the pipeline at run time, not to build it: say so and go
+  # on rather than refusing the plugin install because a runtime tool is absent.
+  for name in $missing; do
+    [[ "$name" == cargo ]] && return 1
+  done
+  return 0
+}
+
 install_engine() {
   local prefix="${PREFIX:-$HOME/.local}"
   local bindir="$prefix/bin"
@@ -339,6 +446,8 @@ install_engine() {
     *) log "warning: $bindir is not on PATH; add it so the metronome command resolves in a session" ;;
   esac
 }
+
+ensure_deps || exit 1
 
 install_engine
 

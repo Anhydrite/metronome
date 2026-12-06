@@ -31,7 +31,7 @@ A model saying "done" is not done. Metronome makes the pipeline the source of tr
 ## Quick start
 
 ```bash
-./scripts/install.sh                    # binary, skill, plugin (see Installation)
+./scripts/install.sh --install-deps     # apt/dnf/apk/pacman/brew + rustup, then binary, skill, plugin
 metronome init                          # writes .metronome/plan.json and .metronome/config.toml
 metronome doctor                        # is this checkout usable from a session? every gap is named
 ```
@@ -93,7 +93,10 @@ back with `metronome status` — a new session, another terminal, the next day.
 
 ## Installation
 
-Requirements: `maki`, `git`, `gh` (authenticated), and `python3` for the validators.
+Requirements: `git`, `gh` (authenticated for delivery), `tmux`, `python3` with `jsonschema`
+for the validators, and `cargo` to build the engine -- the installer can fetch all of them
+(`--install-deps` uses the machine's own package manager, then rustup). A machine without
+Rust can still install from a binary: `./scripts/install.sh --binary PATH`.
 
 ```bash
 git clone https://github.com/Anhydrite/metronome.git
