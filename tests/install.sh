@@ -165,9 +165,14 @@ chmod +x "$FAKEBIN/apt-get"
 for tool in bash sh env dirname pwd cat cp chmod mkdir rm grep sed tr mv date; do
   [[ -x "$(command -v "$tool" 2>/dev/null || true)" ]] && ln -sf "$(command -v "$tool")" "$FAKEBIN/$tool"
 done
-PATH="$FAKEBIN" "$INSTALL" --dry-run --binary "$STUB" >/dev/null 2>&1 || true
+AUTO_PREFIX="$TMP/auto-prefix"
+AUTO_VIBE="$TMP/auto-vibe"
+AUTO_TARGET="$TMP/auto-target"
+PATH="$FAKEBIN" PREFIX="$AUTO_PREFIX" VIBE_DIR="$AUTO_VIBE" MAKI_CONFIG_DIR="$AUTO_TARGET" \
+  "$INSTALL" --dry-run --binary "$STUB" >/dev/null 2>&1 || true
 # --dry-run stops at the advice, so nothing is installed; without it the fake is called.
-PATH="$FAKEBIN" "$INSTALL" --binary "$STUB" >"$TMP/auto.out" 2>&1 || true
+PATH="$FAKEBIN" PREFIX="$AUTO_PREFIX" VIBE_DIR="$AUTO_VIBE" MAKI_CONFIG_DIR="$AUTO_TARGET" \
+  "$INSTALL" --binary "$STUB" >"$TMP/auto.out" 2>&1 || true
 [[ -f "$TMP/apt.log" ]] || fail "the installer did not install a missing dependency by default"
 grep -q 'install' "$TMP/apt.log" || fail "the package manager was called without an install"
 ok dependencies
