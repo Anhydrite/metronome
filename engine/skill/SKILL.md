@@ -31,32 +31,17 @@ metronome run --task T-… --repo PATH      # one turn in the task's own worktre
 metronome deliver --task T-… --repo PATH  # push the branch and open the PR
 ```
 
-`metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
-`docs/agent-sessions.md`.
-
-## Driving it from Vibe or maki
-
-A session drives the pipeline through this binary; nothing else has to be
-installed:
-
-```bash
-metronome status                      # the board, in one screen
-metronome tick --max-parallel 4       # one launcher pass: one tmux session per agent
-metronome tick --deliver-merge        # ... and deliver what is green
-```
-
-That is the whole surface. There is no plugin to load and no server to run: the
-plan is a file, the work is tmux sessions, and every answer is a command.
+Any session that can run a shell drives it: Vibe, maki, a script. No plugin and no
+server sit in between -- the plan is a file, the work is tmux sessions, and every
+answer is a command. The contract is `docs/agent-sessions.md`; the build is
+`scripts/test-engine.sh`.
 
 ## Opening a session
 
-Two commands are all a new checkout needs. `metronome init` writes
-`.metronome/plan.json` and `.metronome/config.toml` -- it refuses a directory that
-is not a git work tree, never overwrites what is already there without `--force`,
-and prints every file it wrote. Then `metronome doctor` answers the only question
-that matters before work starts: is this usable from a session? It names each gap
--- no tmux, no plan, a backend that is not on PATH, no plugin, no skill -- and its
-exit code is the verdict. It writes nothing.
+`metronome init` writes the plan and the config (refusing a non-git directory, and
+never overwriting without `--force`); `metronome doctor` then names every gap that
+would stop a session -- no tmux, no plan, a backend missing from PATH, no skill --
+and its exit code is the verdict. It writes nothing.
 
 ## What to do, in order
 
@@ -77,10 +62,8 @@ exit code is the verdict. It writes nothing.
 3. **To answer "where are we"**, run `metronome board` (or `--json` when you need
    to parse). Report the rows as they are: `queued` is not "in progress", `dead`
    is not "running", and a token count of `0` means the backend reported none, not
-   that the turn was free. To keep looking without touching anything, run
-   `metronome status --watch` (optionally `--interval SECS`, floor one second):
-   it refreshes the same board, decides nothing and writes nothing, and exits 0
-   on `Ctrl-C` or `SIGTERM`.
+   that the turn was free. `metronome status --watch` refreshes the same board
+   without deciding or writing anything, and exits 0 on `Ctrl-C`/`SIGTERM`.
 4. **To prove a task**, run `metronome checks run --task T-…`. It runs the
    task's declared `checks` and writes `<state>/checks/<task>.json`; a red report
    exits non-zero and names the failing command with its last printed line. A
@@ -165,13 +148,12 @@ tracked tree is refused.
 - **Never call a turn finished because its checks are green.** The checks prove the
   behaviour; `converge check` proves the blast radius. A green run that touched a
   file the plan never declared is a `blocked` task, named by the file.
-- **Never retry a `blocked` task yourself.** Its typed `failure` decides: a
-  `quota`/`timeout`/`network` cause carries `next_attempt_at`, and `tick` wakes the
-  parked session when that moment passes. `unknown` means a human must decide.
+- **Never restart a `blocked` or `dead` task yourself.** Its typed `failure`
+  decides: a `quota`/`timeout`/`network` cause carries `next_attempt_at` and `tick`
+  wakes the parked session then; `unknown`, `blocked` and `dead` mean a human --
+  say what you changed before you touch it.
 - **Never poll with `sleep`** in a foreground turn: `board` answers instantly, and
   the loop is `tick`/`daemon`'s business, not yours.
-- **Never restart a `blocked` or `dead` task yourself.** Those phases mean a human
-  is expected. If you are that human, say what you changed first.
 - **Never kill a session to "free" a slot.** `tick` declares a vanished session
   `dead` and frees the slot, which is the only path that keeps the annex honest.
 
