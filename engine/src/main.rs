@@ -812,6 +812,7 @@ fn cmd_review(args: &[String]) -> i32 {
     let command = flags
         .get("command")
         .cloned()
+        .or_else(|| config.review.command.clone())
         .or_else(|| config.engine.backend.clone())
         .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
     let model = flags.get("model").cloned().or_else(|| config.role_model(&role));
@@ -844,12 +845,17 @@ fn cmd_review(args: &[String]) -> i32 {
         }
     };
     let text = std::fs::read_to_string(&outcome.log).unwrap_or_default();
+    // The verdict is found anywhere in the transcript, scanned from the end: a
+    // reviewer that prints JSON puts the line inside a string, and a reviewer
+    // that says something afterwards must not bury it. The last `REVIEW:` wins.
     let verdict = text
         .lines()
         .rev()
         .find_map(|line| {
-            let trimmed = line.trim();
-            let rest = trimmed.strip_prefix("REVIEW:")?;
+            let at = line.find("REVIEW:")?;
+            let rest = &line[at + "REVIEW:".len()..];
+            // Stop at the end of the quoted string a JSON transcript wraps it in.
+            let rest = rest.split(['"', '\\']).next().unwrap_or(rest);
             Some(rest.trim().to_string())
         })
         .unwrap_or_else(|| "fail no verdict line: the review named nothing".to_string());

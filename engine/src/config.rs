@@ -38,6 +38,11 @@ pub struct Review {
     /// the same commit is a loop, not a review.
     #[serde(default)]
     pub role: Option<String>,
+    /// The command the review turn runs. A repository that wraps its reviewer --
+    /// to grep a verdict out of a chatty transcript -- names the wrapper here
+    /// instead of on every call.
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -194,6 +194,29 @@ PY
 printf 'dirty\n' >> "$WORK/marker"
 "$BIN" deploy --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-review" --plan "$WORK/.metronome/plan.json" >/dev/null 2>&1 \
   && fail "deploy shipped a dirty tracked tree"
+# A verdict wrapped in a transcript line still counts, and `[review] command` in
+# the configuration names the reviewer without a flag on every call.
+cat > "$WORK/reviewer.sh" <<'SH'
+#!/bin/sh
+echo '{"type":"text","text":"one sentence, then REVIEW: pass the config named the reviewer"}'
+SH
+chmod +x "$WORK/reviewer.sh"
+python3 - "$WORK/.metronome/config.toml" "$WORK/reviewer.sh" <<'PY'
+import sys
+path, reviewer = sys.argv[1], sys.argv[2]
+text = open(path).read()
+if "[review]" not in text:
+    text += f'\n[review]\ncommand = "sh {reviewer}"\n'
+    open(path, "w").write(text)
+PY
+"$BIN" annex report --task T-skill-ask --phase done --state-dir "$TMP/state-cfgreview" >/dev/null \
+  || fail "annex report refused the configured reviewer's task"
+"$BIN" review --task T-skill-ask --repo "$WORK" --state-dir "$TMP/state-cfgreview" \
+  --plan "$WORK/.metronome/plan.json" >/dev/null \
+  || fail "review did not use the configured [review] command, or missed a wrapped verdict"
+grep -q '"review": "pass"' "$TMP/state-cfgreview/agents/T-skill-ask.json" \
+  || fail "the wrapped verdict was not recorded as pass"
+ok review-verdict-anywhere
 ok review-and-deploy
 
 # A per-project state directory reaches the CLI by environment too: the engine

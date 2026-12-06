@@ -63,6 +63,31 @@ never overwriting without `--force`); `metronome doctor` then names every gap th
 would stop a session -- no tmux, no plan, a backend missing from PATH, no skill --
 and its exit code is the verdict. It writes nothing.
 
+## The whole job, from one sentence
+
+A human says what they want and nothing else. You do the rest, in this order, and
+you report what the board says:
+
+1. **Is the project bound?** No `.metronome/` yet -> `metronome init`, then
+   `metronome doctor`. A gap doctor names is fixed before anything is dispatched.
+2. **Read the project, not the human.** `README`, the test command, how it deploys.
+   Write `.metronome/config.toml`: `[engine].backend`, `[checks].default` (the
+   project's real suite -- the one `init` guessed is this repository's, not theirs),
+   `[deploy].command` (what "deployed" means here). Say what you chose.
+3. **Turn the sentence into sheets**: one task per change, disjoint files, an
+   acceptance line per promise, a check that proves it. Anything you cannot decide
+   is a question to the human, not a guess.
+4. **`metronome plan check`**, then `metronome tick --max-parallel N`. Do not sleep:
+   `tick` again, or read `metronome status`.
+5. **Answer what blocks**: a row with `[? …]` waits on the human. Ask it in your
+   reply, then `metronome answer --task T-… --text "…"` with their words.
+6. **Close the loop**: `metronome review --task T-… --repo .` once per task,
+   `metronome tick --deliver-merge`, `metronome deploy --task T-…`, then report the
+   board's `[review: pass]` and `[deploy: ok]`.
+
+You never ask the human to edit a file: the plan, the config and the deploy command
+are yours to write, and every choice you made is in the report.
+
 ## Dispatching what a human asked for
 
 A human states intentions; you turn them into sheets and run the pipeline. One
