@@ -13,7 +13,12 @@
 #     preserving any code the user already has;
 #   - merges the permissions of maki/plugin.toml into <target>/plugin.toml,
 #     preserving existing keys, values and sections. A key the user already
-#     set is never overwritten; a key set to false is left alone with a warning.
+#     set is never overwritten; a key set to false is left alone with a warning;
+#   - removes the modules this version retired (converge, checks, recover,
+#     implement, pipeline): a stale copy is a second implementation;
+#   - installs the `metronome` binary into <prefix>/bin and the skill into
+#     <target>/skills/metronome-engine and <vibe>/skills/metronome-engine, so a
+#     fresh maki or vibe session is enough to drive the repository.
 #
 # --force replaces init.lua and plugin.toml instead of merging them. The lua
 # modules are always updated, because they are the plugin itself.
@@ -27,6 +32,8 @@ END_MARK="-- <<< metronome <<<"
 
 DRY_RUN=false
 FORCE=false
+NO_ENGINE=false
+BINARY=""
 
 usage() {
   cat <<EOF
@@ -34,24 +41,36 @@ Usage: $0 [--dry-run] [--force] [--help]
 
   --dry-run   Print what would change; write nothing.
   --force     Replace init.lua and plugin.toml instead of merging them.
+  --no-engine Skip the metronome binary and the skill (plugin only).
+  --binary PATH  Copy PATH as <prefix>/bin/metronome instead of building.
   --help      Show this help.
 
 Environment:
   MAKI_CONFIG_DIR   Target directory (default: \$XDG_CONFIG_HOME/maki or ~/.config/maki)
+  VIBE_DIR          Vibe home (default: ~/.vibe); the skill goes to its skills/
+  PREFIX            Where the binary goes (default: ~/.local, so ~/.local/bin)
+  SKIP_BUILD        true: install the existing engine/target/release/metronome
 EOF
 }
 
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --dry-run) DRY_RUN=true ;;
     --force|-f) FORCE=true ;;
+    --no-engine) NO_ENGINE=true ;;
+    --binary)
+      shift
+      BINARY="${1:-}"
+      [[ -n "$BINARY" ]] || { echo "error: --binary needs a path" >&2; exit 2; }
+      ;;
     --help|-h) usage; exit 0 ;;
     *)
-      echo "error: unknown option: $arg" >&2
+      echo "error: unknown option: $1" >&2
       usage >&2
       exit 2
       ;;
   esac
+  shift
 done
 
 log() {
@@ -243,5 +262,85 @@ fi
 merge_init "$SRC/init.lua" "$TARGET/init.lua"
 merge_toml "$SRC/plugin.toml" "$TARGET/plugin.toml"
 
+# A module this version no longer ships must not survive an upgrade: a copy of the
+# old `converge.lua` next to the engine would be a second implementation of the
+# same rule, and the one nobody reads wins.
+for retired in converge checks recover implement pipeline; do
+  stale="$TARGET/lua/metronome/$retired.lua"
+  if [[ -f "$stale" ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+      log "would remove retired $stale"
+    else
+      rm -f "$stale"
+      log "removed retired $stale"
+    fi
+  fi
+done
+
+install_engine() {
+  local prefix="${PREFIX:-$HOME/.local}"
+  local bindir="$prefix/bin"
+  local vibe="${VIBE_DIR:-$HOME/.vibe}"
+  local skill_src="$ROOT/engine/skill/SKILL.md"
+
+  if [[ "$NO_ENGINE" == true ]]; then
+    log "skipping the engine and the skill (--no-engine)"
+    return
+  fi
+  [[ -f "$skill_src" ]] || {
+    echo "error: missing $skill_src" >&2
+    exit 1
+  }
+
+  local source="$BINARY"
+  if [[ -n "$source" ]]; then
+    [[ -f "$source" ]] || {
+      echo "error: $source is not a file" >&2
+      exit 1
+    }
+  else
+    source="$ROOT/engine/target/release/metronome"
+    if [[ "${SKIP_BUILD:-false}" != true ]]; then
+      if [[ "$DRY_RUN" == true ]]; then
+        log "would build engine/ with cargo"
+      else
+        ( cd "$ROOT/engine" && cargo build --quiet --release ) || {
+          echo "error: the engine did not build" >&2
+          exit 1
+        }
+      fi
+    fi
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    log "would install $source -> $bindir/metronome"
+  else
+    mkdir -p "$bindir"
+    cp "$source" "$bindir/metronome"
+    chmod +x "$bindir/metronome"
+    log "installed binary -> $bindir/metronome"
+  fi
+
+  # The skill is what a session reads; both hosts load <home>/skills/<name>/SKILL.md
+  # and both are installed, because the point is that either one is enough.
+  local dir
+  for dir in "$TARGET" "$vibe"; do
+    if [[ "$DRY_RUN" == true ]]; then
+      log "would install skill -> $dir/skills/metronome-engine/SKILL.md"
+      continue
+    fi
+    mkdir -p "$dir/skills/metronome-engine"
+    cp "$skill_src" "$dir/skills/metronome-engine/SKILL.md"
+    log "installed skill -> $dir/skills/metronome-engine/SKILL.md"
+  done
+
+  case ":$PATH:" in
+    *":$bindir:"*) ;;
+    *) log "warning: $bindir is not on PATH; add it so the metronome command resolves in a session" ;;
+  esac
+}
+
+install_engine
+
 echo ""
-echo "Done. Run /reload in maki to load the plugin."
+echo "Done. Run /reload in maki, then: metronome doctor"

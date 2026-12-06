@@ -25,7 +25,7 @@ fi
 ok skill-document
 
 # Every subcommand the skill names exists and answers its usage.
-for sub in "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver"; do
+for sub in "init" "doctor" "plan check" "board" "tick" "daemon" "annex report" "config show" "checks run" "converge check" "serve" "send" "deliver"; do
   # shellcheck disable=SC2086
   "$BIN" $sub --help >/dev/null 2>&1 || "$BIN" $sub 2>&1 | grep -qi 'usage' \
     || fail "the skill names '$sub', which the binary does not accept"
@@ -58,6 +58,25 @@ CONFIG="$ROOT/engine/examples/config.toml"
 # parked task is exactly what a pass must not start.
 "$BIN" tick --plan "$ROOT/engine/examples/plan.json" --state-dir "$TMP/state-config" --config "$CONFIG" --dry-run \
   | grep -q 'would start' || fail "tick did not read the plan with a repository config"
+# The two commands a new checkout needs: init makes the files, doctor judges the
+# surface. The install is faked here -- placement is tests/install.sh's job.
+SREPO="$TMP/setup/repo"
+mkdir -p "$SREPO"
+git -C "$SREPO" init -q -b main
+git -C "$SREPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+"$BIN" init --cwd "$SREPO" | grep -q "wrote $SREPO/.metronome/plan.json" \
+  || fail "init did not report the plan it wrote"
+"$BIN" init --cwd "$SREPO" | grep -q "kept $SREPO/.metronome/plan.json" \
+  || fail "init overwrote a plan it should have kept"
+mkdir -p "$TMP/setup/maki/lua/metronome" "$TMP/setup/maki/skills/metronome-engine" "$TMP/setup/vibe/skills/metronome-engine"
+: > "$TMP/setup/maki/lua/metronome/engine.lua"
+: > "$TMP/setup/maki/skills/metronome-engine/SKILL.md"
+: > "$TMP/setup/vibe/skills/metronome-engine/SKILL.md"
+"$BIN" doctor --cwd "$SREPO" --maki-dir "$TMP/setup/maki" --vibe-dir "$TMP/setup/vibe" \
+  | grep -q 'PASS this checkout is usable from a fresh maki or vibe session' \
+  || fail "doctor refused a checkout that is ready"
+ok setup-commands
+
 # The convergence the skill tells an agent to run: the diff against the plan, in
 # a throwaway repository, in both directions -- inside the plan and outside it.
 CVERSE="$TMP/converge"

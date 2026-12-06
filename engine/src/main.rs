@@ -27,6 +27,7 @@ mod tmux;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn usage(code: i32) -> ! {
     eprintln!(
@@ -43,6 +44,8 @@ fn usage(code: i32) -> ! {
                  [--command TEMPLATE] [--dry-run] [--deliver] [--deliver-merge]
                  [--repo DIR] [--base-ref BRANCH] [--gh CMD]
   metronome daemon [--interval SECS] (same options as tick)
+  metronome init [--cwd DIR] [--base-ref BRANCH] [--force]
+  metronome doctor [--cwd DIR] [--plan PATH] [--maki-dir DIR] [--vibe-dir DIR]
   metronome config show [--config PATH] [--cwd DIR]
   metronome checks run --task ID [--state-dir DIR] [--cwd DIR] [--timeout-secs N]
   metronome converge check --task ID --repo DIR [--base-ref BRANCH] [--plan PATH]
@@ -121,6 +124,8 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("tick") => cmd_tick(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
+        Some("init") => cmd_init(&args[1..]),
+        Some("doctor") => cmd_doctor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some("checks") => cmd_checks(&args[1..]),
         Some("serve") => cmd_serve(&args[1..]),
@@ -597,6 +602,217 @@ fn cmd_converge(args: &[String]) -> i32 {
             eprintln!("FAIL {err}");
             1
         }
+    }
+}
+
+/// The configuration a fresh project gets: the schema's required keys, the roles
+/// the pipeline knows, and nothing invented. `repo` is absolute because a
+/// generated file knows exactly where it was generated.
+const CONFIG_TEMPLATE: &str = "[project]\nrepo = \"{repo}\"\nbase_ref = \"{base}\"\nmax_parallel = 2\nmax_parallel_qualifiers = 1\n\n[roles.qualifier]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"high\"\n\n[roles.analyst]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[roles.implementer]\nmodel = \"opencode-go/kimi-k3\"\nthinking = \"max\"\n\n[roles.reviewer]\nmodel = \"ocgo/deepseek-v4-pro\"\nthinking = \"high\"\n\n[roles.deployer]\nmodel = \"ocgo/deepseek-v4.1-flash\"\nthinking = \"medium\"\n\n[checks]\ndefault = [\"bash scripts/validate.sh\"]\nre_run_after_merge = true\ntimeout_secs = 900\n\n[engine]\nbackend = \"maki -p --output-format stream-json\"\n";
+
+fn current_branch(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() || name == "HEAD" {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// `metronome init`: give a repository the two files that make it a Metronome
+/// project. Refuses to guess a branch, refuses to overwrite without `--force`,
+/// and writes nothing it does not print.
+fn cmd_init(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let root = match std::path::absolute(Path::new(&cwd)) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("FAIL cannot resolve {cwd}: {err}");
+            return 1;
+        }
+    };
+    if !crate::worktree::is_repository(&root) {
+        eprintln!("FAIL {} is not a git work tree: Metronome forks every task from a branch", root.display());
+        return 1;
+    }
+    let base_ref = match flags.get("base-ref").cloned().or_else(|| current_branch(&root)) {
+        Some(branch) => branch,
+        None => {
+            eprintln!("FAIL no branch to fork from: pass --base-ref BRANCH");
+            return 1;
+        }
+    };
+    let force = flags.contains_key("force");
+    let dir = root.join(".metronome");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("FAIL cannot create {}: {err}", dir.display());
+        return 1;
+    }
+    let plan_path = dir.join("plan.json");
+    let config_path = dir.join("config.toml");
+    let mut wrote = Vec::new();
+    let mut refused = Vec::new();
+    for (path, body) in [
+        (
+            &plan_path,
+            format!("{{\n  \"version\": 1,\n  \"base_ref\": \"{base_ref}\",\n  \"epics\": [],\n  \"tasks\": []\n}}\n"),
+        ),
+        (
+            &config_path,
+            CONFIG_TEMPLATE
+                .replace("{repo}", &root.display().to_string())
+                .replace("{base}", &base_ref),
+        ),
+    ] {
+        if path.exists() && !force {
+            refused.push(path.display().to_string());
+            continue;
+        }
+        if let Err(err) = std::fs::write(path, body) {
+            eprintln!("FAIL cannot write {}: {err}", path.display());
+            return 1;
+        }
+        wrote.push(path.display().to_string());
+    }
+    for path in &wrote {
+        println!("wrote {path}");
+    }
+    for path in &refused {
+        println!("kept {path} (already there; --force rewrites it)");
+    }
+    if wrote.is_empty() && !refused.is_empty() {
+        println!("nothing to do: {base_ref} is already a Metronome project");
+    } else {
+        println!("base {base_ref} · next: metronome doctor, then write the plan's tasks");
+    }
+    0
+}
+
+/// Resolve a command the way a shell would: the first PATH entry that holds an
+/// executable file. A backend that only exists in the config is not a backend.
+fn on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `metronome doctor`: is this checkout usable from a fresh session? Every line
+/// answers one question, a `FAIL` line names what to fix, and the exit code is
+/// the verdict. It writes nothing -- a doctor that treats is not a doctor.
+fn cmd_doctor(args: &[String]) -> i32 {
+    let flags = flags(args);
+    let cwd = flags.get("cwd").cloned().unwrap_or_else(|| ".".to_string());
+    let root = std::path::absolute(Path::new(&cwd)).unwrap_or_else(|_| PathBuf::from(&cwd));
+    let mut failures = 0;
+    let ok = |line: String| println!("ok {line}");
+    let mut fail = |line: String| {
+        println!("FAIL {line}");
+        failures += 1;
+    };
+
+    // The two things a task needs from the place it is started in.
+    if crate::worktree::is_repository(&root) {
+        ok(format!("repository {}", root.display()));
+    } else {
+        fail(format!("{} is not a git work tree", root.display()));
+    }
+    match on_path("tmux") {
+        Some(path) => ok(format!("tmux {}", path.display())),
+        None => fail("tmux is not on PATH: one agent, one session needs it".to_string()),
+    }
+    match on_path("git") {
+        Some(path) => ok(format!("git {}", path.display())),
+        None => fail("git is not on PATH".to_string()),
+    }
+
+    // The plan and the configuration this repository carries. Both are read from
+    // the directory the doctor was pointed at, never from where it was started.
+    let plan_path = match flags.get("plan") {
+        Some(path) => PathBuf::from(path),
+        None => root.join(".metronome/plan.json"),
+    };
+    match plan::Plan::load(&plan_path) {
+        Ok(plan) => {
+            let findings: Vec<String> = plan
+                .validate()
+                .into_iter()
+                .filter(|finding| finding.blocking())
+                .map(|finding| finding.render())
+                .collect();
+            if findings.is_empty() {
+                ok(format!("plan {} ({} task(s))", plan_path.display(), plan.tasks.len()));
+            } else {
+                fail(format!("plan {}: {}", plan_path.display(), findings.join("; ")));
+            }
+        }
+        Err(err) => fail(err),
+    }
+    let config_path = config::path_for(flags.get("config"), &root.display().to_string());
+    match config::load(&config_path) {
+        Ok(Some(config)) => {
+            ok(format!(
+                "config {} (base_ref = {})",
+                config_path.display(),
+                config.project.base_ref.clone().unwrap_or_else(|| "unset".to_string())
+            ));
+            let backend = config
+                .engine
+                .backend
+                .clone()
+                .unwrap_or_else(|| run::DEFAULT_COMMAND.to_string());
+            let program = backend.split_whitespace().next().unwrap_or("");
+            if on_path(program).is_some() {
+                ok(format!("backend {backend}"));
+            } else {
+                fail(format!("backend `{program}` is not on PATH: {backend}"));
+            }
+        }
+        Ok(None) => fail(format!("no configuration at {}: run metronome init", config_path.display())),
+        Err(err) => fail(err),
+    }
+
+    // What a session loads: the plugin for maki, the skill for both.
+    let maki_dir = flags.get("maki-dir").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("MAKI_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/maki"))
+    });
+    if maki_dir.join("lua/metronome/engine.lua").is_file() {
+        ok(format!("maki plugin {}", maki_dir.join("lua/metronome").display()));
+    } else {
+        fail(format!("no maki plugin under {}: run scripts/install.sh", maki_dir.display()));
+    }
+    let vibe_dir = flags.get("vibe-dir").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".vibe")
+    });
+    for (program, dir) in [("maki", &maki_dir), ("vibe", &vibe_dir)] {
+        if dir.join("skills/metronome-engine/SKILL.md").is_file() {
+            ok(format!("{program} skill {}", dir.join("skills/metronome-engine").display()));
+        } else {
+            fail(format!("no {program} skill under {}: run scripts/install.sh", dir.display()));
+        }
+    }
+
+    if failures == 0 {
+        println!("PASS this checkout is usable from a fresh maki or vibe session");
+        0
+    } else {
+        println!("FAIL {failures} thing(s) to fix before a session can drive this repository");
+        1
     }
 }
 

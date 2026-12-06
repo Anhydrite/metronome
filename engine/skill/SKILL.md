@@ -13,6 +13,8 @@ engine holds it: a plan in the repository, one annex per agent, one tmux session
 per agent. Your job is to call the engine and tell the truth it returns.
 
 ```bash
+metronome init                       # make this checkout a project: plan + config
+metronome doctor                     # is a fresh session enough? every gap is named
 metronome plan check                 # is .metronome/plan.json sound?
 metronome board                      # where is every task? (text)
 metronome board --json               # the same, for a script
@@ -30,6 +32,16 @@ metronome deliver --task T-… --repo PATH  # push the branch and open the PR
 
 `metronome` is built from `engine/` with `scripts/test-engine.sh`; the contract is
 `docs/agent-sessions.md`.
+
+## Opening a session
+
+Two commands are all a new checkout needs. `metronome init` writes
+`.metronome/plan.json` and `.metronome/config.toml` -- it refuses a directory that
+is not a git work tree, never overwrites what is already there without `--force`,
+and prints every file it wrote. Then `metronome doctor` answers the only question
+that matters before work starts: is this usable from a session? It names each gap
+-- no tmux, no plan, a backend that is not on PATH, no plugin, no skill -- and its
+exit code is the verdict. It writes nothing.
 
 ## What to do, in order
 

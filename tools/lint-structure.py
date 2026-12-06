@@ -78,7 +78,10 @@ DECLARED_IDENTICAL = [("AGENTS.md", "system-prompt.md")]
 # A duplicate is worth failing only when both copies carry real prose.
 DUPLICATE_MIN_LINES = 20
 MAX_SCAN_BYTES = 512 * 1024
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".mypy_cache"}
+# Build output is not source: `cargo build --release` writes a second copy of the
+# same files under engine/target, and a linter that judges them judges the
+# compiler, not the tree.
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".mypy_cache", "target"}
 
 
 def fail(msg: str) -> None:

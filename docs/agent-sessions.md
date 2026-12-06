@@ -62,6 +62,19 @@ plan that drifts from its schema, or a config that loses its base branch, stops 
 build instead of a run. The task that removes the last Lua decision from the
 pipeline is in that plan, not in a conversation.
 
+### Starting a repository: `init`, then `doctor`
+
+```bash
+metronome init            # .metronome/plan.json + .metronome/config.toml, printed
+metronome doctor          # is a fresh session enough?
+```
+
+`init` refuses a directory that is not a git work tree, refuses to guess a branch
+(it reads the one checked out), and keeps any file already there unless `--force`.
+`doctor` checks the repository, tmux, git, the plan, the configuration, the backend
+command on `PATH`, the maki plugin and the skill of both hosts, one line each; a
+`FAIL` line says what to fix, and the exit code is the verdict.
+
 ## The runtime: one annex per sub-agent
 
 ```text
