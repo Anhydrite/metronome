@@ -464,6 +464,40 @@
         "bash scripts/e2e.sh"
       ],
       "role": "implementer"
+    },
+    {
+      "id": "T-20261205-w4tc",
+      "title": "a read-only watch of the board",
+      "epic": "E-20261205-v1e0",
+      "depends_on": [
+        "T-20261205-p1an"
+      ],
+      "base_ref": "metronome/engine-portable-skill-driven",
+      "files": [
+        "engine/src/board.rs",
+        "engine/src/main.rs",
+        "docs/agent-sessions.md",
+        "engine/skill/SKILL.md"
+      ],
+      "may_change": [
+        "engine/examples/plan.json"
+      ],
+      "unchanged_files": [
+        "AGENTS.md",
+        ".metronome/plan.json",
+        ".metronome/config.toml"
+      ],
+      "acceptance": [
+        "`metronome status --watch` renders the board and refreshes it, and decides nothing",
+        "it writes nothing: the state directory is byte-identical before and after a watch, and a test proves it",
+        "the interval is a flag with a floor, and a closed watch exits 0 on a signal",
+        "the skill documents it as the way to look without touching"
+      ],
+      "checks": [
+        "bash scripts/test-engine.sh",
+        "bash tests/engine-skill.sh"
+      ],
+      "role": "implementer"
     }
   ]
 }

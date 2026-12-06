@@ -121,6 +121,16 @@ convergence and recovery are already the engine's (`metronome run`, `checks
 run`, `converge check`, the typed annex). T-20261205-lu4a in `.metronome/plan.json`
 is the last cut, with its acceptance spelled out.
 
+### Scope, decided
+
+The Rust engine replaces the Lua pipeline for **every** project Metronome drives --
+not only this checkout. The tools the plugin exposes keep their names
+(`metronome_submit`, `metronome_status`, `metronome_answer`, `metronome_retry`,
+`metronome_proceed`, `metronome_logs`, `metronome_wait`) and are implemented over
+the CLI, so a habit and a prompt do not break when the machinery under them does.
+And a sheet owns its checks: `tests/docs.sh` belongs to one task, never to a
+neighbour that happens to run it.
+
 ### 5. Language
 
 Rust, single static-ish binary (`metronome`) installed by `scripts/install.sh`: no runtime
